@@ -16,6 +16,7 @@
 #include <linux/pagemap.h>
 #include <linux/mpage.h>
 #include <linux/xattr.h>
+#include <linux/mm.h>
 #include "engram.h"
 #include "engram_parse.h"
 #include "btree.h"
@@ -89,7 +90,7 @@ void engram_free_inode(struct inode *inode)
 {
 	struct engram_inode_info *ei = ENGRAM_I(inode);
 
-	kfree(ei->extents);
+	kvfree(ei->extents);
 	kfree(ei);
 }
 
@@ -119,7 +120,16 @@ static int engram_load_overflow_extents(struct super_block *sb,
 	 * bound never fires. A legit chain needs ceil(total/254) hops. */
 	u32 hops = 0, max_hops = total_count / 254 + 8;
 
-	extents = kmalloc_array(total_count, sizeof(*extents), GFP_KERNEL);
+	/* total_count comes off disk. Cap it at what the container could
+	 * possibly describe (one extent per block) so a crafted inode cannot
+	 * ask for a multi-gigabyte contiguous kernel allocation. */
+	if (total_count == 0 ||
+	    total_count > ENGRAM_SB(sb)->esb.block_count) {
+		pr_err("engram: overflow chain: bogus extent count %u\n",
+		       total_count);
+		return -EINVAL;
+	}
+	extents = kvmalloc_array(total_count, sizeof(*extents), GFP_KERNEL);
 	if (!extents)
 		return -ENOMEM;
 
@@ -128,7 +138,7 @@ static int engram_load_overflow_extents(struct super_block *sb,
 
 		if (++hops > max_hops) {
 			pr_err("engram: overflow chain too long — cycle?\n");
-			kfree(extents);
+			kvfree(extents);
 			return -ELOOP;
 		}
 
@@ -139,7 +149,7 @@ static int engram_load_overflow_extents(struct super_block *sb,
 
 		bh = sb_bread(sb, addr);
 		if (!bh) {
-			kfree(extents);
+			kvfree(extents);
 			return -EIO;
 		}
 
@@ -151,14 +161,14 @@ static int engram_load_overflow_extents(struct super_block *sb,
 		if (stored != computed) {
 			pr_err("engram: overflow block %llu: Fletcher-64 mismatch\n", addr);
 			brelse(bh);
-			kfree(extents);
+			kvfree(extents);
 			return -EINVAL;
 		}
 
 		if (engram_parse_overflow_header(data, ENGRAM_BLOCK_SIZE, &oh) != 0) {
 			pr_err("engram: overflow block %llu: bad header\n", addr);
 			brelse(bh);
-			kfree(extents);
+			kvfree(extents);
 			return -EINVAL;
 		}
 
@@ -293,7 +303,17 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 	set_nlink(inode, disk_ino.link_count);
 	i_uid_write(inode, disk_ino.uid);
 	i_gid_write(inode, disk_ino.gid);
-	inode->i_size = disk_ino.size;
+	/* The on-disk size is attacker-controlled (the v4 CRC is opt-in via the
+	 * marker byte, and a crafted image simply recomputes it). Assigning it
+	 * unchecked to the SIGNED loff_t let a size of U64_MAX become -1, which
+	 * slipped past every `size > LIMIT` guard downstream. */
+	if (disk_ino.size > (u64)sb->s_maxbytes) {
+		pr_err("engram: iget: inode %llu size %llu exceeds s_maxbytes\n",
+		       ino, disk_ino.size);
+		err = -EINVAL;
+		goto fail;
+	}
+	inode->i_size = (loff_t)disk_ino.size;
 	inode_set_atime_to_ts(inode, ns_to_timespec(disk_ino.accessed));
 	inode_set_mtime_to_ts(inode, ns_to_timespec(disk_ino.modified));
 	inode_set_ctime_to_ts(inode, ns_to_timespec(disk_ino.changed));
@@ -405,13 +425,22 @@ static int engram_readfolio(struct file *file, struct folio *folio)
 			memset(kaddr + i * blocksize, 0, blocksize);
 		} else {
 			struct buffer_head *bh = sb_bread(sb, phys);
+			unsigned int valid = blocksize;
 
 			if (!bh) {
 				kunmap_local(kaddr);
 				folio_unlock(folio);
 				return -EIO;
 			}
-			memcpy(kaddr + i * blocksize, bh->b_data, blocksize);
+			/* The last block of the file is only partly valid: the
+			 * bytes past i_size are whatever the block still holds
+			 * (a previous file's data). mmap would expose them. */
+			if (block_start + blocksize > isize)
+				valid = (unsigned int)(isize - block_start);
+			memcpy(kaddr + i * blocksize, bh->b_data, valid);
+			if (valid < blocksize)
+				memset(kaddr + i * blocksize + valid, 0,
+				       blocksize - valid);
 			brelse(bh);
 		}
 	}
@@ -434,6 +463,7 @@ static const char *engram_get_link(struct dentry *dentry,
 	u64 remaining;
 	size_t offset = 0;
 	u32 i;
+	u64 len;
 
 	if (!dentry)
 		return ERR_PTR(-ECHILD); /* RCU walk, can't block */
@@ -441,14 +471,21 @@ static const char *engram_get_link(struct dentry *dentry,
 	ei = ENGRAM_I(inode);
 	sb = inode->i_sb;
 
-	if (inode->i_size == 0 || inode->i_size > PATH_MAX)
+	/* Unsigned comparison: a negative i_size must not read as "small".
+	 * (engram_iget now rejects oversized sizes, but this is the last line
+	 * of defence before a kmalloc and a memcpy.) */
+	len = (u64)inode->i_size;
+	if (len == 0 || len > PATH_MAX)
 		return ERR_PTR(-EINVAL);
 
-	target = kmalloc(inode->i_size + 1, GFP_KERNEL);
+	/* kzalloc, not kmalloc: a symlink whose extents cover fewer bytes than
+	 * its size leaves the tail uncopied, and readlink() would hand that
+	 * uninitialised kernel heap to userspace. */
+	target = kzalloc(len + 1, GFP_KERNEL);
 	if (!target)
 		return ERR_PTR(-ENOMEM);
 
-	remaining = inode->i_size;
+	remaining = len;
 
 	for (i = 0; i < ei->num_extents && remaining > 0; i++) {
 		struct engram_extent *ext = &ei->extents[i];
@@ -484,7 +521,7 @@ static const char *engram_get_link(struct dentry *dentry,
 		}
 	}
 
-	target[inode->i_size] = '\0';
+	target[len] = '\0';
 	set_delayed_call(done, kfree_link, target);
 	return target;
 }
@@ -710,10 +747,29 @@ struct engram_listxattr_ctx {
 	int overflow;
 };
 
+/*
+ * Namespaces an unprivileged listxattr() may see. trusted.* is
+ * CAP_SYS_ADMIN-only per VFS policy, and engram.* is filesystem-internal
+ * (the FEK id, the compression block table) — neither belongs in a listing
+ * we hand to any caller. security.* and system.* are owned by LSMs/ACLs,
+ * which this read-only driver does not implement.
+ */
+static bool engram_xattr_listable(const u8 *key, u16 klen)
+{
+	static const char user_prefix[] = "user.";
+
+	if (klen <= sizeof(user_prefix) - 1)
+		return false;
+	return memcmp(key, user_prefix, sizeof(user_prefix) - 1) == 0;
+}
+
 static int engram_listxattr_cb(const u8 *key, u16 klen,
 			       const u8 *val, u16 vlen, void *ctx_v)
 {
 	struct engram_listxattr_ctx *ctx = ctx_v;
+
+	if (!engram_xattr_listable(key, klen))
+		return 0; /* skip: not visible to this caller */
 
 	if (ctx->buf) {
 		if (ctx->used + klen + 1 > ctx->size) {
