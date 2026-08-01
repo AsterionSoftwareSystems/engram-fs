@@ -3201,7 +3201,9 @@ pub fn populate_test_data(image_path: &str) -> Result<(), String> {
 
     // Load volume from catalog or legacy superblock.
     let (record, omap) = load_volume(&dev, &sb, "root", false)?;
-    let mut vol = Volume::open(record);
+    // Versioned tree: every omap-routed mutation must CoW its nodes, or the
+    // old ones are freed while the volume catalog still points at them.
+    let mut vol = Volume::open_versioned(record);
     let mut omap = omap;
 
     // 1) /hello.txt — small text file
@@ -3273,6 +3275,24 @@ pub fn populate_test_data(image_path: &str) -> Result<(), String> {
         .map_err(|e| format!("flush omap: {}", e))?;
     sb.omap_root = omap.root();
     sb.next_oid = omap.next_oid();
+
+    // The volume catalog is the authority on multi-volume images: leaving it
+    // pointing at the pre-mutation roots makes those blocks reachable to fsck
+    // while the omap flush has already freed them (use-after-free), and the
+    // written data invisible on the next mount.
+    if sb.volume_catalog_root != 0 {
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        let mut container_omap = load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record)
+            .map_err(|e| format!("update volume catalog: {}", e))?;
+        container_omap.flush(&dev, &mut alloc)
+            .map_err(|e| format!("flush container omap: {}", e))?;
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.volume_catalog_root = catalog.root();
+    }
 
     alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
     sb.refcount_tree_root = alloc.refcount_tree_root();
