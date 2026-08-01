@@ -1862,7 +1862,7 @@ fn report_merge() {
     assert_eq!(a.refcount_mismatches, 1);
     assert_eq!(a.bitmap_errors, 3);
     assert_eq!(a.snapshot_count, 3);
-    assert!(a.superblock_ok, "AND: both true → true");
+    assert!(a.superblock_ok, "phase-1 field, owned by the receiver");
     assert!(a.has_omap, "OR: false || true → true");
     assert_eq!(a.data_checksum_errors, 2);
     assert_eq!(a.root_checksum_errors, 1);
@@ -1873,13 +1873,35 @@ fn report_merge() {
     assert_eq!(a.fragmented_file_count, 1);
     assert_eq!(a.findings.len(), 2, "findings combined");
 
-    // Test superblock_ok AND semantics: if one is false, result is false.
+    // `superblock_ok` survives a merge. Only phase 1 sets it, and every
+    // report merged in is a parallel worker's `Default` — which is false.
+    // AND-ing those made every clean image report "Superblock: ERRORS".
     let mut c = FsckReport::default();
     c.superblock_ok = true;
-    let mut d = FsckReport::default();
-    d.superblock_ok = false;
-    c.merge(d);
-    assert!(!c.superblock_ok, "AND: true && false → false");
+    c.merge(FsckReport::default());
+    assert!(c.superblock_ok, "a worker's default must not clear phase 1's verdict");
+}
+
+/// The end-to-end version of the above: a clean image must not accuse its own
+/// superblock. Needs a volume catalog, because it is the per-volume walk whose
+/// merged report used to clear the flag.
+#[test]
+fn clean_filesystem_reports_superblock_ok() {
+    let (_dir, mut dev, mut alloc) = setup(500);
+    reserve_meta(&mut alloc);
+
+    let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+    let inode = vol.create_entry(
+        &mut dev, &mut alloc, ROOT_INODE, "f.txt", InodeType::File,
+    ).unwrap();
+    vol.write_at(&mut dev, &mut alloc, inode.id, 0, b"payload").unwrap();
+
+    let sb = make_sb(500, vol.inode_tree_root());
+    let report = fsck(&mut dev, &alloc, &sb);
+
+    assert!(report.is_clean(), "should be clean:\n{}", report);
+    assert!(report.superblock_ok, "clean image reported superblock errors:\n{}", report);
+    assert!(!format!("{}", report).contains("Superblock:          ERRORS"));
 }
 
 #[test]

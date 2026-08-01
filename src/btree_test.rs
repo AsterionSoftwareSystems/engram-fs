@@ -408,3 +408,27 @@ fn bogus_num_keys_is_rejected() {
         other => panic!("expected Format error, got {:?}", other),
     }
 }
+
+/// Collapsing the root must release the old root's OID *and* its block.
+/// While the omap entry survives, fsck reads the block as reachable metadata
+/// and the leak is invisible — one block per collapse, for the life of the
+/// image.
+#[test]
+fn delete_with_omap_releases_collapsed_root() {
+    let (_dir, dev, mut alloc) = setup(200);
+    reserve_metadata(&mut alloc, 8);
+
+    let mut omap = ObjectMap::new(1000);
+    let mut tree = BTree::new();
+    tree.insert_with_omap(&dev, &mut alloc, &mut omap, b"k".to_vec(), b"v".to_vec()).unwrap();
+    let root_oid = tree.root();
+    omap.flush(&dev, &mut alloc).unwrap();
+    let phys = omap.lookup(&dev, root_oid).unwrap();
+
+    tree.delete_with_omap(&dev, &mut alloc, &mut omap, b"k").unwrap();
+    assert!(tree.is_empty(), "removing the only key empties the tree");
+    assert!(omap.lookup(&dev, root_oid).is_err(), "collapsed root keeps no mapping");
+
+    omap.flush(&dev, &mut alloc).unwrap();
+    assert!(alloc.is_free(phys).unwrap(), "collapsed root block must be freed");
+}

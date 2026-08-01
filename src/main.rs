@@ -12,10 +12,10 @@ fn usage() {
     eprintln!("  engram-fs mount-ro            <image> <mountpoint> [--volume <name>] [--passphrase <p>]");
     eprintln!("  engram-fs fsck                <image> [--passphrase <pass>]   Offline verification");
     eprintln!("  engram-fs checkpoint list     <image>                         List valid checkpoints");
-    eprintln!("  engram-fs checkpoint rollback <image> <seq>                   Rollback to checkpoint");
+    eprintln!("  engram-fs checkpoint rollback <image> <seq> --dry-run|--yes  Rollback to checkpoint (destructive)");
     eprintln!("  engram-fs snapshot create     <image> <name> [--volume <vol>] Create a snapshot");
     eprintln!("  engram-fs snapshot list       <image> [--volume <vol>]        List snapshots");
-    eprintln!("  engram-fs snapshot delete     <image> <name>                  Delete a snapshot");
+    eprintln!("  engram-fs snapshot delete     <image> <name> --dry-run|--yes  Delete a snapshot (destructive)");
     eprintln!("  engram-fs snapshot space      <image> <name>                  Show exclusive space");
     eprintln!("  engram-fs mount-snap          <image> <mp> <name>             Mount snapshot read-only");
     eprintln!("  engram-fs clone               <image> <src> <dest>            Clone file or directory");
@@ -60,6 +60,11 @@ fn mutating_target(args: &[String]) -> Option<&str> {
     let image_at = |i: usize| args.get(i).map(|s| s.as_str());
 
     match verb {
+        // mkfs reformats in place. Run against a mounted image it hands the
+        // live FUSE server a superblock and bitmap describing a different
+        // filesystem — the mount then allocates over its own data.
+        // `mkfs [--encrypt] <image> ...`: the image is the first non-flag arg.
+        "mkfs" => args.iter().skip(2).find(|a| !a.starts_with("--")).map(|s| s.as_str()),
         // <verb> <image> ...
         "populate" | "restore" | "receive" | "rekey" | "compress" | "decompress"
         | "move" | "clone" => image_at(2),
@@ -281,8 +286,8 @@ fn main() {
                     }
                 }
                 "rollback" => {
-                    if args.len() != 5 {
-                        eprintln!("Error: checkpoint rollback requires <image> <seq>");
+                    if args.len() < 5 {
+                        eprintln!("Error: checkpoint rollback requires <image> <seq> [--dry-run] [--yes]");
                         usage();
                         process::exit(1);
                     }
@@ -294,7 +299,24 @@ fn main() {
                             process::exit(1);
                         }
                     };
-                    match run_checkpoint_rollback(image, seq) {
+                    if let Some(bad) = args[5..].iter()
+                        .find(|a| a.as_str() != "--dry-run" && a.as_str() != "--yes")
+                    {
+                        eprintln!("Error: unknown checkpoint rollback flag '{}'", bad);
+                        process::exit(1);
+                    }
+                    let dry_run = args[5..].iter().any(|a| a == "--dry-run");
+                    let yes = args[5..].iter().any(|a| a == "--yes");
+                    // Rollback discards every checkpoint newer than the target and
+                    // frees the blocks only they referenced. There is no undo, so a
+                    // bare invocation must not be the one that does it.
+                    if !dry_run && !yes {
+                        eprintln!("Error: checkpoint rollback is irreversible — everything written \
+                                   after seq {} is discarded.", seq);
+                        eprintln!("Preview it with --dry-run, then re-run with --yes to apply.");
+                        process::exit(1);
+                    }
+                    match run_checkpoint_rollback(image, seq, dry_run) {
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!("checkpoint rollback failed: {}", e);
@@ -372,12 +394,28 @@ fn main() {
                     }
                 }
                 "delete" => {
-                    if args.len() != 5 {
-                        eprintln!("Error: snapshot delete requires <image> <name>");
+                    if args.len() < 5 {
+                        eprintln!("Error: snapshot delete requires <image> <name> [--dry-run] [--yes]");
                         usage();
                         process::exit(1);
                     }
-                    match run_snapshot_delete(&args[3], &args[4]) {
+                    if let Some(bad) = args[5..].iter()
+                        .find(|a| a.as_str() != "--dry-run" && a.as_str() != "--yes")
+                    {
+                        eprintln!("Error: unknown snapshot delete flag '{}'", bad);
+                        process::exit(1);
+                    }
+                    let dry_run = args[5..].iter().any(|a| a == "--dry-run");
+                    let yes = args[5..].iter().any(|a| a == "--yes");
+                    // Deleting a snapshot frees the blocks only it referenced.
+                    // Nothing else in the image still points at that state.
+                    if !dry_run && !yes {
+                        eprintln!("Error: snapshot delete is irreversible — the point-in-time \
+                                   state of '{}' cannot be recovered.", args[4]);
+                        eprintln!("Preview it with --dry-run, then re-run with --yes to apply.");
+                        process::exit(1);
+                    }
+                    match run_snapshot_delete(&args[3], &args[4], dry_run) {
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!("snapshot delete failed: {}", e);
@@ -1096,7 +1134,67 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
     Ok((dev, alloc, sb))
 }
 
+/// The `encryption_mode` of the first volume-wide-encrypted volume, if any.
+///
+/// Opens its own read-only view of the image so the answer never depends on
+/// whether a VEK is already installed on the caller's device — the catalog it
+/// reads is plaintext only while no key is active.
+fn volume_wide_encryption_mode(image: &str) -> Result<Option<u8>, String> {
+    use std::path::Path;
+    use engram_fs::block::BlockDevice;
+    use engram_fs::checkpoint::checkpoint_recover;
+    use engram_fs::volume::VolumeCatalog;
+
+    let mut dev = BlockDevice::open(Path::new(image))
+        .map_err(|e| format!("open image: {}", e))?;
+    let sb = checkpoint_recover(&mut dev)
+        .map_err(|e| format!("recover checkpoint: {}", e))?;
+
+    // Pre-catalog images have no volume records, so no per-volume encryption.
+    if sb.volume_catalog_root == 0 {
+        return Ok(None);
+    }
+
+    let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let volumes = catalog.list(&dev, &container_omap)
+        .map_err(|e| format!("list volumes: {}", e))?;
+    // Mirror `unlock_volume`'s own test rather than `== 1`: it installs a device
+    // key for every encrypted volume whose mode is not 2, and `mkfs --encrypt`
+    // leaves the mode byte at 0. Keying off `== 1` would miss those images.
+    Ok(volumes.iter()
+        .find(|v| v.encrypted && v.encryption_mode != 2)
+        .map(|v| v.encryption_mode))
+}
+
+/// Refuse offline verification of a volume-wide-encrypted image.
+///
+/// Under mode 1 the VEK is one global switch on the BlockDevice, but above
+/// `encrypt_start` the image holds two classes of block: container metadata
+/// (volume catalog, container omap, refcount and checksum trees, bitmap),
+/// written plaintext with the key taken, and volume metadata plus data,
+/// written as ciphertext. fsck and scrub walk both in a single pass, so
+/// whichever way the switch is set roughly half their reads decode to noise
+/// and they report corruption that does not exist. That report is not merely
+/// useless: acting on it with `--repair --yes` frees live blocks it misread as
+/// orphans. Reading each class with the right key state is a change inside
+/// fsck/scrub, not something the CLI can arrange, so the CLI refuses instead
+/// of printing a verdict nobody should trust.
+fn reject_volume_wide_encryption(image: &str, verb: &str) -> Result<(), String> {
+    if let Some(mode) = volume_wide_encryption_mode(image)? {
+        return Err(format!(
+            "{} cannot verify '{}': it uses volume-wide encryption (encryption_mode={}). \
+             Container metadata is stored plaintext while volume metadata is ciphertext, \
+             and the device key is all-or-nothing, so any verdict would be noise — and \
+             `fsck --repair` would free live blocks it misread as orphans. \
+             Unencrypted and per-file-encrypted (encryption_mode=2) images verify normally.",
+            verb, image, mode));
+    }
+    Ok(())
+}
+
 fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
+    reject_volume_wide_encryption(image, "fsck")?;
     let (mut dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
     let report = engram_fs::fsck::fsck(&mut dev, &alloc, &sb);
     eprintln!("Image:               {} ({} blocks, {} bytes)",
@@ -1106,6 +1204,7 @@ fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
 }
 
 fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<bool, String> {
+    reject_volume_wide_encryption(image, "fsck --repair")?;
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
     eprintln!("Image:               {} ({} blocks, {} bytes)",
         image, sb.block_count, sb.block_count * 4096);
@@ -1139,6 +1238,7 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
 fn run_scrub(image: &str, full: bool, resume: bool, passphrase: Option<&str>) -> Result<bool, String> {
     use engram_fs::fsck::{ScrubState, scrub_resumable};
 
+    reject_volume_wide_encryption(image, "scrub")?;
     let (mut dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
     let mode = if full { "full" } else if resume { "resume" } else { "sampled" };
     eprintln!("Scrubbing {} ({} mode, sampling_factor={})",
@@ -1319,11 +1419,19 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_checkpoint_rollback(image: &str, target_seq: u64) -> Result<(), String> {
+/// Roll the image back to `target_seq`, or with `dry_run` report what that
+/// would cost without writing anything.
+///
+/// The dry-run path runs the real plan — slot validation, allocator load,
+/// orphan recovery — and stops before `alloc.flush`/`checkpoint_commit`.
+/// Everything before those two is memory-only: `recover_orphans` walks the
+/// device but mutates only the in-memory allocator, and BlockDevice writes
+/// nothing until `sync()`, which the dry-run path never reaches.
+fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Result<(), String> {
     use std::path::Path;
     use engram_fs::block::BlockDevice;
     use engram_fs::allocator::Allocator;
-    use engram_fs::checkpoint::{checkpoint_rollback, checkpoint_commit, recover_orphans};
+    use engram_fs::checkpoint::{checkpoint_rollback, checkpoint_commit, checkpoint_list, recover_orphans};
 
     let mut dev = BlockDevice::open(Path::new(image))
         .map_err(|e| format!("open image: {}", e))?;
@@ -1352,6 +1460,37 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64) -> Result<(), String> {
 
     let report = recover_orphans(&mut dev, &mut alloc, &sb)
         .map_err(|e| format!("orphan recovery: {}", e))?;
+
+    if dry_run {
+        let superseded: Vec<u64> = checkpoint_list(&mut dev)
+            .map_err(|e| format!("list checkpoints: {}", e))?
+            .into_iter()
+            .map(|(_slot, seq)| seq)
+            .filter(|&seq| seq > target_seq)
+            .collect();
+
+        eprintln!("Rollback plan for {} (dry-run — nothing written):", image);
+        eprintln!("  current checkpoint seq:   {}", current_max);
+        eprintln!("  rollback target seq:      {}", target_seq);
+        eprintln!("  checkpoints discarded:    {}{}",
+                  superseded.len(),
+                  if superseded.is_empty() {
+                      String::new()
+                  } else {
+                      format!(" (seq {})", superseded.iter()
+                          .map(|s| s.to_string()).collect::<Vec<_>>().join(", "))
+                  });
+        eprintln!("  blocks reclaimed:         {} ({} bytes)",
+                  report.blocks_reclaimed, report.bytes_freed);
+        eprintln!("  free blocks after:        {} of {}",
+                  alloc.free_count(), sb.block_count);
+        eprintln!("  would commit as seq:      {}", sb.checkpoint_seq + 1);
+        eprintln!();
+        eprintln!("Every file written after seq {} is lost. Re-run with --yes to apply.",
+                  target_seq);
+        return Ok(());
+    }
+
     if report.blocks_reclaimed > 0 {
         eprintln!("Orphan recovery: reclaimed {} blocks ({} bytes)",
                   report.blocks_reclaimed, report.bytes_freed);
@@ -1443,8 +1582,11 @@ fn run_snapshot_list(image: &str, volume_filter: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-fn run_snapshot_delete(image: &str, name: &str) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_delete};
+/// Delete a snapshot, or with `dry_run` report what it holds without touching
+/// the image. The dry-run path only reads: it resolves the record and asks for
+/// the snapshot's exclusive space, which is exactly what deletion would free.
+fn run_snapshot_delete(image: &str, name: &str, dry_run: bool) -> Result<(), String> {
+    use engram_fs::snapshot::{SnapshotCatalog, snapshot_delete, snapshot_exclusive_space};
     use engram_fs::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
@@ -1455,6 +1597,27 @@ fn run_snapshot_delete(image: &str, name: &str) -> Result<(), String> {
 
     let mut catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
     let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+
+    if dry_run {
+        let rec = catalog.lookup(&dev, &container_omap, name)
+            .map_err(|e| format!("{}", e))?;
+        let (blocks, bytes) =
+            snapshot_exclusive_space(&dev, &alloc, &catalog, &container_omap, name)
+                .map_err(|e| format!("{}", e))?;
+        eprintln!("Delete plan for snapshot '{}' (dry-run — nothing written):", name);
+        eprintln!("  volume id:                {}", rec.volume_id);
+        eprintln!("  snapshot used_blocks:     {}", rec.used_blocks);
+        eprintln!("  blocks freed:             {} ({} bytes)", blocks, bytes);
+        eprintln!("  snapshots after delete:   {}",
+                  catalog.list(&dev, &container_omap).map(|v| v.len().saturating_sub(1))
+                      .unwrap_or(0));
+        eprintln!();
+        eprintln!("Blocks still shared with the live volume or another snapshot are kept; \
+                   only the {} exclusive block(s) above are released.", blocks);
+        eprintln!("Re-run with --yes to apply.");
+        return Ok(());
+    }
+
     let report = snapshot_delete(&dev, &mut alloc, &mut catalog, &mut container_omap, name)
         .map_err(|e| format!("{}", e))?;
 

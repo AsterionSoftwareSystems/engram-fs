@@ -1,15 +1,34 @@
-/// Per-volume encryption — AES-256-XTS with Argon2id key derivation.
-///
-/// Encryption is transparent at the BlockDevice I/O boundary:
-/// - `read_block()` decrypts after disk read (before cache)
-/// - `sync()` encrypts before disk write (cache stores plaintext)
-/// - Superblock (block 0) and checkpoint ring (blocks 1..64) are NEVER encrypted.
-///
-/// Keybag: one per encrypted volume, stores the encrypted Volume Encryption Key (VEK).
-/// The VEK is a 64-byte AES-256-XTS key pair (key1 + key2).
-/// The keybag is encrypted/decrypted using a key derived from a user passphrase via Argon2id.
-///
-/// APFS reference: `apfsck/crypto.c` — simplified (no container keybag, no per-file keys).
+//! Per-volume encryption — AES-256-XTS with Argon2id key derivation.
+//!
+//! # CONFIDENTIALITY ONLY — NOTHING HERE IS AUTHENTICATED
+//!
+//! Every primitive in this module hides data. None of them proves who wrote it.
+//! There is no MAC on a block, no MAC on the keybag, and no authenticated root
+//! in the checkpoint. An attacker who can write to the raw image can reorder,
+//! replay, splice, truncate and forge without any of it being detected, and the
+//! Fletcher-64 / CRC32C checksums do not help: they are unkeyed, so whoever
+//! forges the bytes also forges the checksum.
+//!
+//! Callers must not read "encrypted" as "tamper-evident". Do not build a
+//! trust decision on the fact that a block decrypted successfully — under XTS
+//! every 4096-byte input decrypts to *something*, and garbage is indistinguishable
+//! from an attacker's chosen old version of the same block.
+//!
+//! `docs/SECURITY.md` is the operator-facing threat model: what an attacker with
+//! raw image access can and cannot do today, what the checksum tree actually
+//! buys, and which deployments this encryption is unsuitable for. Read it before
+//! extending this module or promising anything about it.
+//!
+//! Encryption is transparent at the BlockDevice I/O boundary:
+//! - `read_block()` decrypts after disk read (before cache)
+//! - `sync()` encrypts before disk write (cache stores plaintext)
+//! - Superblock (block 0) and checkpoint ring (blocks 1..64) are NEVER encrypted.
+//!
+//! Keybag: one per encrypted volume, stores the encrypted Volume Encryption Key (VEK).
+//! The VEK is a 64-byte AES-256-XTS key pair (key1 + key2).
+//! The keybag is encrypted/decrypted using a key derived from a user passphrase via Argon2id.
+//!
+//! APFS reference: `apfsck/crypto.c` — simplified (no container keybag, no per-file keys).
 
 use aes::Aes256;
 use aes::cipher::KeyInit;
@@ -76,9 +95,34 @@ impl std::error::Error for CryptoError {}
 ///
 /// key[0..32]  = AES-256 key 1 (data encryption)
 /// key[32..64] = AES-256 key 2 (tweak encryption)
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Vek {
     pub key: [u8; VEK_SIZE],
+}
+
+/// A derived `Debug` would print the raw key bytes, so a stray `{:?}` in a log
+/// line, an `unwrap_err()` or a panic message would put the volume key on disk
+/// or on a terminal. Redact it — nothing legitimate needs to format a key.
+impl std::fmt::Debug for Vek {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Vek([redacted; {}])", VEK_SIZE)
+    }
+}
+
+/// Best-effort scrub so a freed key is not left in the heap for a later
+/// allocation, a core dump or swap to pick up. `write_volatile` is what keeps
+/// the compiler from eliding a write to memory that is about to die.
+///
+/// This is not a guarantee: `Vek` is `Clone`, values get moved and copied, and
+/// nothing here pins pages against swap. It shrinks the window, it does not
+/// close it.
+impl Drop for Vek {
+    fn drop(&mut self) {
+        for byte in self.key.iter_mut() {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Vek {
@@ -164,6 +208,12 @@ impl Keybag {
     }
 
     /// Unlock a keybag with a passphrase. Returns the plaintext VEK on success.
+    ///
+    /// Success means "this passphrase reproduces the VEK this keybag commits
+    /// to". It does NOT mean the keybag is the one the volume was created with:
+    /// nothing signs the keybag, so an attacker can substitute a keybag of their
+    /// own and this returns Ok for *their* passphrase. Old data then reads as
+    /// garbage, but data written afterwards is encrypted under a key they know.
     pub fn unlock(&self, passphrase: &[u8]) -> Result<Vek, CryptoError> {
         if self.version != KEYBAG_VERSION {
             return Err(CryptoError::UnsupportedVersion { version: self.version });
@@ -200,6 +250,11 @@ impl Keybag {
     ///
     /// Decrypts VEK with old passphrase, re-encrypts with new passphrase.
     /// Data does not need to be re-encrypted (VEK is unchanged).
+    ///
+    /// Therefore rekey is NOT revocation. Anyone who learned the old passphrase
+    /// and kept a copy of the image still holds the VEK, which still decrypts
+    /// everything — including data written after the rekey. Revoking access
+    /// means a new VEK and a full re-encrypt, which this filesystem cannot do.
     pub fn rekey(
         &self,
         old_passphrase: &[u8],
@@ -322,6 +377,14 @@ impl Keybag {
 ///
 /// The tweak is the block address, providing position-dependent encryption
 /// (same plaintext at different addresses produces different ciphertext).
+///
+/// No tag, no nonce, no generation counter. Two consequences the callers have
+/// to live with: the same plaintext written twice to the same address produces
+/// byte-identical ciphertext, so an old version of a block can be put back at
+/// its address and will decrypt cleanly; and a block moved to a different
+/// address decrypts to garbage rather than being rejected. Anything that
+/// relocates a block must re-encrypt under the destination address — see the
+/// `*_encrypted` helpers in `cow.rs`. Threat model: `docs/SECURITY.md`.
 pub fn aes_xts_encrypt_block(vek: &Vek, block_addr: u64, block: &mut Block) {
     let cipher_1 = Aes256::new(GenericArray::from_slice(&vek.key[..32]));
     let cipher_2 = Aes256::new(GenericArray::from_slice(&vek.key[32..]));
@@ -371,6 +434,16 @@ fn derive_key(
 /// Since the wrapping key is derived from Argon2id (strong KDF with random salt),
 /// XOR is cryptographically sufficient — each wrapping key is unique and
 /// indistinguishable from random. Same operation encrypts and decrypts (XOR is involutory).
+///
+/// Sufficient for confidentiality of the VEK, not for its integrity: the wrap is
+/// bit-for-bit malleable, and the salt and Argon2 parameters sitting next to it
+/// are covered by nothing at all. `verify_hash` turns a flipped bit into a clean
+/// `InvalidPassphrase` rather than a silently wrong key, which is why this is a
+/// denial-of-service and not a corruption bug — but it is the only thing
+/// standing between a tampered keybag and the caller. A real wrap would derive
+/// a second subkey from the Argon2 output and MAC the whole serialized keybag;
+/// that costs 16 bytes and removes the 32-byte `verify_hash`. See
+/// `docs/SECURITY.md`, "Authenticated keybag".
 fn xor_encrypt_vek(vek_data: &[u8; VEK_SIZE], wrapping_key: &[u8; VEK_SIZE]) -> [u8; VEK_SIZE] {
     let mut result = [0u8; VEK_SIZE];
     for i in 0..VEK_SIZE {
@@ -408,6 +481,13 @@ pub fn generate_encryption_id() -> [u8; FEK_ID_SIZE] {
 ///
 /// Clones that share blocks must share the same encryption_id so they derive
 /// the same FEK and can read shared ciphertext blocks.
+///
+/// That sharing rule is enforced by an *unauthenticated plaintext xattr*
+/// (`engram.fek_id`). An attacker editing the image picks which files share a
+/// FEK, so "only clones share a key" is not a property the format can hold: they
+/// can copy one file's encryption_id onto another and then graft the first
+/// file's extents into the second, which decrypt correctly because the physical
+/// addresses (the XTS tweaks) are unchanged. See `docs/SECURITY.md`, "Splicing".
 pub fn derive_fek(vek: &Vek, encryption_id: &[u8; FEK_ID_SIZE]) -> Vek {
     let mut hasher = Sha512::new();
     hasher.update(FEK_DOMAIN);

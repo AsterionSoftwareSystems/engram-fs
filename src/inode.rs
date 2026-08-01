@@ -80,6 +80,54 @@ impl Extent {
     }
 }
 
+/// Reject extents that no container of `total_blocks` blocks could describe.
+///
+/// `count` comes straight off disk and is used as a loop bound that produces
+/// one `Vec` entry per block (`Inode::truncate_tail`, snapshot
+/// `ref_all_blocks`). A corrupt count of 2^50 is therefore not a wrong answer,
+/// it is an allocation the process cannot survive. The container is the only
+/// honest bound: a physical extent that runs past the end of the device is
+/// corruption whatever its size.
+///
+/// Only File and Symlink extents are checked. A Directory stores its entry
+/// B-tree root — an *OID*, not a block address — in `extents[0].start`, and
+/// OIDs are unrelated to the container's block count.
+pub fn validate_extents(
+    inode_type: InodeType,
+    extents: &[Extent],
+    total_blocks: u64,
+) -> Result<(), String> {
+    if matches!(inode_type, InodeType::Directory) {
+        return Ok(());
+    }
+    let mut physical: u64 = 0;
+    for (i, ext) in extents.iter().enumerate() {
+        // Holes have no physical storage: their count is a logical length and
+        // a sparse file may legitimately be far larger than the container.
+        if ext.is_hole() {
+            continue;
+        }
+        let end = ext.start.checked_add(ext.count).ok_or_else(|| {
+            format!("extent {} wraps the address space: start={} count={}",
+                    i, ext.start, ext.count)
+        })?;
+        if end > total_blocks {
+            return Err(format!(
+                "extent {} runs past the container: start={} count={} total_blocks={}",
+                i, ext.start, ext.count, total_blocks));
+        }
+        // Only the u64 overflow is an error here, not "more blocks than the
+        // container holds": reflinks let one inode reference the same block
+        // from several extents, so a dedup-heavy file may legitimately claim
+        // more block references than the image has blocks. Each individual
+        // extent still has to fit, which is what bounds the per-block loops.
+        physical = physical.checked_add(ext.count).ok_or_else(|| {
+            format!("extent {} overflows the physical block total", i)
+        })?;
+    }
+    Ok(())
+}
+
 // ── Extent overflow ─────────────────────────────────────────────────
 
 /// Maximum extents stored inline in the B-tree inode value.
@@ -142,6 +190,10 @@ pub fn write_extent_overflow(
 }
 
 /// Read extents from an overflow block chain starting at `first`.
+///
+/// The result is validated against the device's block count before it is
+/// handed back: an overflow chain is where a large extent list lives, and the
+/// callers turn those counts into per-block vectors.
 pub fn read_extent_overflow(
     dev: &BlockDevice,
     first: BlockAddress,
@@ -189,6 +241,10 @@ pub fn read_extent_overflow(
         }
         addr = next;
     }
+    // An overflow chain only ever belongs to a file or symlink; directories
+    // never spill their single extent.
+    validate_extents(InodeType::File, &result, dev.block_count())
+        .map_err(|e| format!("overflow chain at block {}: {}", first, e))?;
     Ok(result)
 }
 
@@ -814,6 +870,16 @@ impl Inode {
     /// Remove blocks from the tail, returning physical addresses of freed blocks.
     /// Keeps exactly `keep_blocks` logical blocks (including holes).
     /// Hole extents are removed but do not contribute physical addresses.
+    ///
+    /// PRECONDITION: the extents passed `validate_extents` when the inode was
+    /// read. `Volume::get_inode`/`get_inode_with_omap` establish this via
+    /// `from_bytes_checked` for inline extents and `read_extent_overflow` for
+    /// spilled ones — every path that reaches here goes through one of them.
+    /// The returned vector holds one entry per *physical* block removed,
+    /// so an unvalidated `count` off a corrupt disk is an allocation this
+    /// process cannot survive rather than a wrong result. Holes are free —
+    /// they contribute no entries, which is why a sparse file may be far
+    /// larger than the container without any cost here.
     pub fn truncate_tail(&mut self, keep_blocks: u64) -> Vec<BlockAddress> {
         let current = self.logical_blocks();
         if keep_blocks >= current {
@@ -1039,6 +1105,16 @@ impl Inode {
                 }
                 let start = read_u64(data, pos); pos += 8;
                 let count = read_u64(data, pos); pos += 8;
+                // A physical extent whose range wraps the address space cannot
+                // come from any allocation; letting it through hands a bogus
+                // count to the per-block loops in truncate_tail and
+                // ref_all_blocks. The container-sized bound needs the device
+                // block count — see `from_bytes_checked`.
+                if start != 0 && start.checked_add(count).is_none() {
+                    return Err(format!(
+                        "inode {} extent wraps the address space: start={} count={}",
+                        id, start, count));
+                }
                 exts.push(Extent { start, count });
             }
             (exts, None)
@@ -1049,6 +1125,22 @@ impl Inode {
             created, modified, changed, accessed,
             mode, uid, gid, xattr_tree_root, extents,
         }, overflow_addr))
+    }
+
+    /// `from_bytes_ext` plus the container bound on the inline extents.
+    ///
+    /// Prefer this wherever the device block count is at hand: it is what
+    /// stops a corrupt `count` from reaching `truncate_tail` — see
+    /// `validate_extents`. Overflow extents are validated by
+    /// `read_extent_overflow` when the caller loads the chain.
+    pub fn from_bytes_checked(
+        data: &[u8],
+        total_blocks: u64,
+    ) -> Result<(Self, Option<BlockAddress>), String> {
+        let (inode, ov) = Self::from_bytes_ext(data)?;
+        validate_extents(inode.inode_type, &inode.extents, total_blocks)
+            .map_err(|e| format!("inode {}: {}", inode.id, e))?;
+        Ok((inode, ov))
     }
 }
 

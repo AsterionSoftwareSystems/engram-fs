@@ -705,15 +705,7 @@ fn send_file<W: Write>(
     let payload = encode_mkfile(inode.id, inode.mode, inode.uid, inode.gid, name);
     write_record(w, RecordType::Mkfile, &payload)?;
 
-    // Emit data in 64KB chunks.
-    let mut offset = 0u64;
-    while offset < inode.size {
-        let chunk_len = std::cmp::min(DATA_CHUNK_SIZE as u64, inode.size - offset) as u64;
-        let data = vol.read_at_with_omap(dev, omap, inode.id, offset, chunk_len)?;
-        let payload = encode_data_chunk(inode.id, offset, &data);
-        write_record(w, RecordType::DataChunk, &payload)?;
-        offset += data.len() as u64;
-    }
+    send_data_chunks(dev, vol, omap, inode, w)?;
 
     // Xattrs (excluding internal).
     send_xattrs(dev, vol, omap, inode.id, w)?;
@@ -722,6 +714,39 @@ fn send_file<W: Write>(
     let payload = encode_set_attrs(inode.id, inode.modified, inode.accessed, inode.changed);
     write_record(w, RecordType::SetAttrs, &payload)?;
 
+    Ok(())
+}
+
+/// Emit a file's contents as DATA_CHUNK records.
+///
+/// The loop advances by however many bytes came back, so a short read is
+/// harmless — but a zero-length read never advances `offset`, and the sender
+/// then writes DATA_CHUNK records until the destination disk fills.
+/// `read_at_with_omap` returns nothing past a compressed file's block-table
+/// size, which is a separate on-disk number from `inode.size` and can be
+/// smaller when the inode or the xattr is damaged. Refuse the send instead of
+/// emitting an unbounded stream.
+fn send_data_chunks<W: Write>(
+    dev: &BlockDevice,
+    vol: &Volume,
+    omap: &ObjectMap,
+    inode: &crate::inode::Inode,
+    w: &mut W,
+) -> Result<(), SendRecvError> {
+    let mut offset = 0u64;
+    while offset < inode.size {
+        let chunk_len = std::cmp::min(DATA_CHUNK_SIZE as u64, inode.size - offset);
+        let data = vol.read_at_with_omap(dev, omap, inode.id, offset, chunk_len)?;
+        if data.is_empty() {
+            return Err(SendRecvError::Volume(format!(
+                "inode {}: read at offset {} returned 0 bytes but the inode size is \
+                 {} — inode and block table disagree; refusing to send",
+                inode.id, offset, inode.size)));
+        }
+        let payload = encode_data_chunk(inode.id, offset, &data);
+        write_record(w, RecordType::DataChunk, &payload)?;
+        offset += data.len() as u64;
+    }
     Ok(())
 }
 
@@ -987,14 +1012,7 @@ pub fn send_incremental<W: Write>(
         let inode = vol_child.get_inode_with_omap(dev, omap_child, entry.inode_id)?;
 
         // Re-send full data.
-        let mut offset = 0u64;
-        while offset < inode.size {
-            let chunk_len = std::cmp::min(DATA_CHUNK_SIZE as u64, inode.size - offset) as u64;
-            let data = vol_child.read_at_with_omap(dev, omap_child, inode.id, offset, chunk_len)?;
-            let payload = encode_data_chunk(inode.id, offset, &data);
-            write_record(&mut cw, RecordType::DataChunk, &payload)?;
-            offset += data.len() as u64;
-        }
+        send_data_chunks(dev, vol_child, omap_child, &inode, &mut cw)?;
 
         // Re-send xattrs.
         send_xattrs(dev, vol_child, omap_child, inode.id, &mut cw)?;
@@ -1128,14 +1146,26 @@ pub fn receive_incremental<R: Read>(
                     id_map.insert(stream_id, stream_id);
                 }
                 let local_id = *id_map.get(&stream_id).unwrap();
-                // Truncate: release old blocks, set size=0.
+                // Truncate: set size=0, then release the old blocks.
                 let inode = vol.get_inode_with_omap(dev, omap, local_id)?;
-                if inode.size > 0 {
-                    let _ = release_file_blocks(alloc, vol, &inode);
-                    let mut trunc = vol.get_inode_with_omap(dev, omap, local_id)?;
+                if inode.size > 0 || inode.is_compressed() {
+                    // The compression flag and the engram.compression xattr
+                    // describe the blocks we are about to free. If either
+                    // survives the truncation, the next read parses that block
+                    // table and decompresses whatever now owns those addresses.
+                    // Both must be gone before the blocks are handed back, and
+                    // the inode must be persisted first so a crash in between
+                    // only leaks blocks instead of publishing a stale table.
+                    let mut trunc = inode.clone();
                     trunc.size = 0;
                     trunc.extents.clear();
+                    trunc.set_compressed(false);
                     vol.update_inode_with_omap(dev, alloc, omap, &trunc)?;
+                    if inode.is_compressed() {
+                        let _ = vol.remove_xattr_with_omap(
+                            dev, alloc, omap, local_id, COMPRESSION_XATTR_NAME);
+                    }
+                    let _ = release_file_blocks(alloc, vol, &inode);
                 }
                 report.inodes_modified += 1;
             }

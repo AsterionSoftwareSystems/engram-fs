@@ -450,7 +450,11 @@ impl Volume {
         let key = id.to_le_bytes().to_vec();
         let data = self.inode_tree.search(dev, &key)?
             .ok_or(VolumeError::InodeNotFound { id })?;
-        let (mut inode, overflow_addr) = Inode::from_bytes_ext(&data)
+        // _checked, not _ext: this is the read that feeds `truncate_tail`,
+        // whose returned vector holds one entry per physical block removed.
+        // A corrupt extent count reaching it is an unsurvivable allocation,
+        // not a wrong answer.
+        let (mut inode, overflow_addr) = Inode::from_bytes_checked(&data, dev.block_count())
             .map_err(|e| VolumeError::Format(e))?;
         if let Some(addr) = overflow_addr {
             inode.extents = read_extent_overflow(dev, addr)
@@ -510,7 +514,8 @@ impl Volume {
         let key = id.to_le_bytes().to_vec();
         let data = self.inode_tree.delete(dev, alloc, &key)?
             .ok_or(VolumeError::InodeNotFound { id })?;
-        let (mut inode, overflow_addr) = Inode::from_bytes_ext(&data)
+        // Deletion frees every block these extents name, one per iteration.
+        let (mut inode, overflow_addr) = Inode::from_bytes_checked(&data, dev.block_count())
             .map_err(|e| VolumeError::Format(e))?;
         if let Some(addr) = overflow_addr {
             inode.extents = read_extent_overflow(dev, addr)
@@ -1627,7 +1632,9 @@ impl Volume {
         let key = id.to_le_bytes().to_vec();
         let data = self.inode_tree.search_with_omap(dev, omap, &key)?
             .ok_or(VolumeError::InodeNotFound { id })?;
-        let (mut inode, overflow_addr) = Inode::from_bytes_ext(&data)
+        // See `get_inode`: the container bound is what makes `truncate_tail`
+        // safe to call on whatever this returns.
+        let (mut inode, overflow_addr) = Inode::from_bytes_checked(&data, dev.block_count())
             .map_err(|e| VolumeError::Format(e))?;
         if let Some(addr) = overflow_addr {
             inode.extents = read_extent_overflow(dev, addr)

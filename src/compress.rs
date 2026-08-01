@@ -52,6 +52,8 @@ pub enum CompressError {
     TruncatedBlockTable { expected: usize, actual: usize },
     /// Chunk count does not match expected from uncompressed size.
     ChunkCountMismatch { expected: u32, actual: u32 },
+    /// A chunk's compressed_size is larger than a chunk can ever be.
+    ChunkSizeInvalid { chunk_index: u32, compressed_size: u32 },
     /// A chunk's physical_start is out of device bounds.
     ChunkOutOfBounds { chunk_index: u32, physical_start: BlockAddress },
     /// Decompression produced wrong size.
@@ -81,6 +83,9 @@ impl std::fmt::Display for CompressError {
                 write!(f, "compress: block table too short (expected {} bytes, got {})", expected, actual),
             CompressError::ChunkCountMismatch { expected, actual } =>
                 write!(f, "compress: chunk count mismatch (expected {}, got {})", expected, actual),
+            CompressError::ChunkSizeInvalid { chunk_index, compressed_size } =>
+                write!(f, "compress: chunk {} compressed_size {} exceeds chunk size {}",
+                       chunk_index, compressed_size, COMPRESSION_CHUNK_SIZE),
             CompressError::ChunkOutOfBounds { chunk_index, physical_start } =>
                 write!(f, "compress: chunk {} physical_start {} out of bounds", chunk_index, physical_start),
             CompressError::DecompressSizeMismatch { expected, actual } =>
@@ -209,12 +214,41 @@ pub fn block_table_from_bytes(data: &[u8]) -> Result<BlockTable, CompressError> 
         });
     }
 
+    // `uncompressed_size` is a bare u64 off disk and every reader uses it to
+    // size a buffer — `decompress_full` reserved it outright, so a crafted
+    // xattr claiming 2^63 bytes aborted the process before reading a block.
+    // The chunk table is the only thing that bounds it: `chunk_count` chunks
+    // can yield at most `chunk_count * COMPRESSION_CHUNK_SIZE` bytes, and the
+    // writer always derives one from the other, so require exact agreement.
+    // Compared in u64: a u32 comparison would accept any size whose chunk
+    // count is congruent to `chunk_count` mod 2^32 (e.g. 2^48 bytes against a
+    // zero-chunk table), leaving an unbounded `uncompressed_size` in a header
+    // that every read path treats as the file length.
+    let want_chunks = exact_chunk_count(uncompressed_size);
+    if want_chunks != chunk_count as u64 {
+        return Err(CompressError::ChunkCountMismatch {
+            expected: expected_chunk_count(uncompressed_size),
+            actual: chunk_count,
+        });
+    }
+
     let mut chunks = Vec::with_capacity(chunk_count as usize);
     for i in 0..chunk_count as usize {
         let off = HEADER_SIZE + i * CHUNK_ENTRY_SIZE;
         let physical_start = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
         let compressed_size = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
         let uncompressed_crc32c = u32::from_le_bytes(data[off + 12..off + 16].try_into().unwrap());
+
+        // A chunk is at most COMPRESSION_CHUNK_SIZE raw and compression only
+        // wins when it shrinks, so this bound always holds for tables we
+        // wrote. Without it, readers reserve compressed_size (up to 4 GiB)
+        // and walk that many blocks per chunk.
+        if compressed_size as usize > COMPRESSION_CHUNK_SIZE {
+            return Err(CompressError::ChunkSizeInvalid {
+                chunk_index: i as u32,
+                compressed_size,
+            });
+        }
 
         chunks.push(ChunkEntry {
             physical_start,
@@ -274,11 +308,48 @@ pub fn blocks_needed(byte_count: u64) -> u64 {
 }
 
 /// Calculate expected chunk count for a given uncompressed file size.
+///
+/// Saturates instead of truncating: a size whose true chunk count exceeds
+/// `u32::MAX` has no valid table, and returning the wrapped low 32 bits would
+/// let such a size pass an equality check against a small `chunk_count`.
 pub fn expected_chunk_count(uncompressed_size: u64) -> u32 {
-    if uncompressed_size == 0 {
-        return 0;
+    exact_chunk_count(uncompressed_size).try_into().unwrap_or(u32::MAX)
+}
+
+/// `expected_chunk_count` without the u32 clamp, in u64.
+///
+/// The rounding-up form `(n + CHUNK - 1) / CHUNK` overflows for sizes within
+/// one chunk of `u64::MAX`, and `uncompressed_size` is a bare u64 read off
+/// disk — a crafted xattr reaching this reached a panic instead of a parse
+/// error, on the live read path and inside fsck.
+fn exact_chunk_count(uncompressed_size: u64) -> u64 {
+    let whole = uncompressed_size / COMPRESSION_CHUNK_SIZE as u64;
+    let partial = (uncompressed_size % COMPRESSION_CHUNK_SIZE as u64) != 0;
+    whole + partial as u64
+}
+
+/// Upper bound on the bytes a chunk table can legitimately yield.
+///
+/// `header.uncompressed_size` is a disk value, and a `BlockTable` does not
+/// always come through `block_table_from_bytes` (fsck and callers build one by
+/// hand), so read paths clamp every reservation to this instead of trusting
+/// the header.
+fn table_capacity_bound(table: &BlockTable) -> u64 {
+    (table.chunks.len() as u64).saturating_mul(COMPRESSION_CHUNK_SIZE as u64)
+}
+
+/// Reject a chunk whose `compressed_size` exceeds what a chunk can hold.
+///
+/// Readers reserve and then walk `compressed_size` worth of blocks; a u32 off
+/// disk would otherwise buy a 4 GiB reservation and a million block reads.
+fn check_chunk_size(index: usize, entry: &ChunkEntry) -> Result<(), CompressError> {
+    if entry.compressed_size as usize > COMPRESSION_CHUNK_SIZE {
+        return Err(CompressError::ChunkSizeInvalid {
+            chunk_index: index as u32,
+            compressed_size: entry.compressed_size,
+        });
     }
-    ((uncompressed_size + COMPRESSION_CHUNK_SIZE as u64 - 1) / COMPRESSION_CHUNK_SIZE as u64) as u32
+    Ok(())
 }
 
 /// Maximum inline block table file size (with 16-byte ChunkEntry).
@@ -310,19 +381,22 @@ pub fn read_compressed_range(
         return Ok(Vec::new());
     }
 
-    let effective_end = std::cmp::min(offset + len, file_size);
+    // saturating: `len` reaches here straight from a read request.
+    let effective_end = std::cmp::min(offset.saturating_add(len), file_size);
     let effective_len = effective_end - offset;
 
     let first_chunk = (offset / COMPRESSION_CHUNK_SIZE as u64) as usize;
     let last_chunk = ((effective_end - 1) / COMPRESSION_CHUNK_SIZE as u64) as usize;
 
-    let mut result = Vec::with_capacity(effective_len as usize);
+    let mut result = Vec::with_capacity(
+        std::cmp::min(effective_len, table_capacity_bound(table)) as usize);
 
     for ci in first_chunk..=last_chunk {
         if ci >= table.chunks.len() {
             break;
         }
         let entry = &table.chunks[ci];
+        check_chunk_size(ci, entry)?;
 
         // Determine the uncompressed size of this chunk
         let chunk_start_offset = ci as u64 * COMPRESSION_CHUNK_SIZE as u64;
@@ -385,9 +459,11 @@ pub fn decompress_full(
         return Ok(Vec::new());
     }
 
-    let mut result = Vec::with_capacity(file_size as usize);
+    let mut result = Vec::with_capacity(
+        std::cmp::min(file_size, table_capacity_bound(table)) as usize);
 
     for (ci, entry) in table.chunks.iter().enumerate() {
+        check_chunk_size(ci, entry)?;
         let chunk_start_offset = ci as u64 * COMPRESSION_CHUNK_SIZE as u64;
         let chunk_uncompressed_size = std::cmp::min(
             COMPRESSION_CHUNK_SIZE as u64,

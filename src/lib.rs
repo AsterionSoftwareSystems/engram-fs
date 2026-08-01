@@ -22,6 +22,7 @@ pub mod compress;
 pub mod crypto;
 pub mod defrag;
 pub mod sendrecv;
+pub mod ctl;
 
 #[cfg(test)]
 mod crash_test;

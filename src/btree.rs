@@ -1052,14 +1052,39 @@ impl BTree {
         let (value, new_root_oid) = self.delete_recursive_omap(dev, alloc, omap, self.root, key, 0)?;
         self.root = new_root_oid;
 
-        // Collapse empty internal root (pointer update only, no block free).
+        // Collapse an empty root — either an internal node down to its only
+        // child, or an emptied leaf down to nothing.
+        //
+        // The old root's OID and its block must be released here. Nothing
+        // points at that OID afterwards, but its omap entry still names the
+        // block, so fsck counts the block as reachable metadata and the leak
+        // is invisible for the life of the image — one block per collapse,
+        // forever.
         if self.root != BLOCK_ADDR_INVALID {
-            let root_node = self.read_node_omap(dev, self.root, omap)?;
-            if !root_node.is_leaf && root_node.keys.is_empty() && root_node.children.len() == 1 {
-                self.root = root_node.children[0];
-            }
-            if root_node.is_leaf && root_node.keys.is_empty() {
-                self.root = BLOCK_ADDR_INVALID;
+            let old_root_oid = self.root;
+            let root_node = self.read_node_omap(dev, old_root_oid, omap)?;
+            let collapsed_to = if !root_node.is_leaf
+                && root_node.keys.is_empty()
+                && root_node.children.len() == 1
+            {
+                Some(root_node.children[0])
+            } else if root_node.is_leaf && root_node.keys.is_empty() {
+                Some(BLOCK_ADDR_INVALID)
+            } else {
+                None
+            };
+
+            if let Some(new_root) = collapsed_to {
+                self.root = new_root;
+                // Drop the mapping and queue the block; both land in
+                // omap.flush(), i.e. only after the new tree state is durable.
+                // Freeing before that point would hand a block the previous
+                // checkpoint still reads back to the allocator. unref_block()
+                // then picks immediate vs deferred release from the txn set.
+                let stale_phys = omap.delete(dev, alloc, old_root_oid)
+                    .map_err(|e| BTreeError::Format(
+                        format!("omap delete collapsed root OID {}: {}", old_root_oid, e)))?;
+                omap.register_stale(stale_phys);
             }
         }
 

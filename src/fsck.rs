@@ -95,11 +95,67 @@ pub struct FsckReport {
     pub inode_checksums_verified: u64,
     /// Inodes missing per-inode CRC32C checksum (v3 legacy format).
     pub inode_checksums_missing: u64,
+    /// Findings that were counted but not retained, because the report had
+    /// already reached `FSCK_MAX_FINDINGS`.
+    pub suppressed_findings: u64,
+    /// How many of the suppressed findings were Error or Critical. Kept
+    /// separately so a truncated report can never be mistaken for a clean one.
+    pub suppressed_errors: u64,
 }
 
+/// Findings retained in a single report before only the count is kept.
+///
+/// A rolled-back or structurally corrupt image produces one finding per block.
+/// Each finding owns a heap-allocated message, so an uncapped report exhausts
+/// memory and fsck dies without telling anyone anything. Past this cap the
+/// findings are counted and summarised by `seal()` instead of stored.
+pub const FSCK_MAX_FINDINGS: usize = 10_000;
+
 impl FsckReport {
+    /// Record a finding, building its message only once we know there is room
+    /// for it. The per-block verification loops reach here millions of times on
+    /// a corrupt image; formatting a message that will be dropped is pure waste.
+    fn add_lazy(
+        &mut self,
+        limit: usize,
+        severity: Severity,
+        category: &'static str,
+        message: impl FnOnce() -> String,
+    ) {
+        if self.findings.len() >= limit {
+            self.suppressed_findings += 1;
+            if severity == Severity::Error || severity == Severity::Critical {
+                self.suppressed_errors += 1;
+            }
+            return;
+        }
+        self.findings.push(Finding { severity, category, message: message() });
+    }
+
     fn add(&mut self, severity: Severity, category: &'static str, message: String) {
-        self.findings.push(Finding { severity, category, message });
+        self.add_lazy(FSCK_MAX_FINDINGS, severity, category, || message);
+    }
+
+    /// Append the "and N more" summary. Call once, on the final merged report:
+    /// a capped report has to state how much it is not showing, otherwise a
+    /// truncated fsck is indistinguishable from a complete one.
+    fn seal(&mut self) {
+        if self.suppressed_findings == 0 {
+            return;
+        }
+        let severity = if self.suppressed_errors > 0 {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        self.findings.push(Finding {
+            severity,
+            category: "truncated",
+            message: format!(
+                "and {} more finding(s) not shown ({} of them error(s)) — \
+                 report capped at {} findings",
+                self.suppressed_findings, self.suppressed_errors, FSCK_MAX_FINDINGS),
+        });
     }
 
     /// True if no errors or critical findings.
@@ -107,7 +163,7 @@ impl FsckReport {
         !self.findings.iter().any(|f|
             f.severity == Severity::Error || f.severity == Severity::Critical
         ) && self.data_checksum_errors == 0 && self.root_checksum_errors == 0
-            && self.cib_errors == 0
+            && self.cib_errors == 0 && self.suppressed_errors == 0
     }
 
     /// Count findings by severity.
@@ -129,14 +185,28 @@ impl FsckReport {
     /// Merge another report's findings and counters into this one.
     /// Used to combine results from parallel fsck phases.
     fn merge(&mut self, other: FsckReport) {
-        self.findings.extend(other.findings);
+        self.suppressed_findings += other.suppressed_findings;
+        self.suppressed_errors += other.suppressed_errors;
+        // The cap has to survive the merge: the parallel phases each build
+        // their own report, and concatenating them unbounded would put the
+        // memory back exactly where the cap removed it.
+        for finding in other.findings {
+            let (severity, category) = (finding.severity, finding.category);
+            self.add_lazy(FSCK_MAX_FINDINGS, severity, category, || finding.message);
+        }
         self.nodes_checked += other.nodes_checked;
         self.inodes_checked += other.inodes_checked;
         self.data_blocks_counted += other.data_blocks_counted;
         self.refcount_mismatches += other.refcount_mismatches;
         self.bitmap_errors += other.bitmap_errors;
         self.snapshot_count += other.snapshot_count;
-        self.superblock_ok = self.superblock_ok && other.superblock_ok;
+        // NOT merged. `superblock_ok` is set once, by phase 1, on the report
+        // that owns it; every report merged in here comes from a parallel
+        // worker that never ran `check_superblock`, so it carries the derived
+        // `Default` value of false. AND-ing that in drove the field to false
+        // on every image with at least one volume — a perfectly clean
+        // filesystem printed "Superblock: ERRORS", and a genuine superblock
+        // error was indistinguishable from the noise.
         self.has_omap = self.has_omap || other.has_omap;
         self.data_checksum_errors += other.data_checksum_errors;
         self.root_checksum_errors += other.root_checksum_errors;
@@ -169,6 +239,10 @@ impl std::fmt::Display for FsckReport {
         }
         if n_warnings > 0 {
             writeln!(f, "Warnings:            {}", n_warnings)?;
+        }
+        if self.suppressed_findings > 0 {
+            writeln!(f, "Not shown:           {} finding(s) ({} error(s)) — capped at {}",
+                self.suppressed_findings, self.suppressed_errors, FSCK_MAX_FINDINGS)?;
         }
 
         // ── Filesystem summary ──
@@ -681,6 +755,10 @@ pub(crate) fn fsck_inner(
             format!("{} file(s) with >4 extents (consider defrag)", report.fragmented_file_count));
     }
 
+    // Last thing before handing the report out: every merge is in, so this is
+    // the only point where the suppressed totals are final.
+    report.seal();
+
     (report, computed_refs, reachable)
 }
 
@@ -910,6 +988,31 @@ fn verify_sparse_flag(inode: &Inode, report: &mut FsckReport) {
     }
 }
 
+/// How many of an extent's blocks actually lie inside the container, reporting
+/// an overrun once.
+///
+/// `count` is an unvalidated u64 straight off the disk. Iterating it before
+/// checking means a single corrupt extent claiming 2^44 blocks makes fsck spin
+/// for hours allocating one heap-backed Finding per out-of-range block, until
+/// the process is killed. The extent is one defect and reads as one finding;
+/// the in-bounds prefix is still accounted for, so refcount and bitmap
+/// verification see exactly what they saw before.
+fn extent_in_bounds(
+    ext: &crate::inode::Extent,
+    sb: &Superblock,
+    inode_id: u64,
+    category: &'static str,
+    report: &mut FsckReport,
+) -> u64 {
+    let usable = sb.block_count.saturating_sub(ext.start).min(ext.count);
+    if usable < ext.count {
+        report.add(Severity::Critical, category,
+            format!("inode {} extent {}+{} out of bounds (max {}), {} block(s) unaccounted",
+                inode_id, ext.start, ext.count, sb.block_count, ext.count - usable));
+    }
+    usable
+}
+
 fn verify_file_extents(
     inode: &Inode,
     overflow_addr: Option<BlockAddress>,
@@ -926,14 +1029,9 @@ fn verify_file_extents(
     // Inline extents
     for ext in &inode.extents {
         if ext.is_hole() { continue; } // Sparse gap: no physical block
-        for b in 0..ext.count {
+        let in_bounds = extent_in_bounds(ext, sb, inode.id, "extent", report);
+        for b in 0..in_bounds {
             let addr = ext.start + b;
-            if addr >= sb.block_count {
-                report.add(Severity::Critical, "extent",
-                    format!("inode {} extent addr {} out of bounds (max {})",
-                        inode.id, addr, sb.block_count));
-                continue;
-            }
             *computed_refs.entry(addr).or_insert(0) += 1;
             reachable.insert(addr);
             report.data_blocks_counted += 1;
@@ -951,14 +1049,10 @@ fn verify_file_extents(
                     }
                     for ext in extents {
                         if ext.is_hole() { continue; }
-                        for b in 0..ext.count {
+                        let in_bounds = extent_in_bounds(
+                            &ext, sb, inode.id, "overflow-extent", report);
+                        for b in 0..in_bounds {
                             let addr = ext.start + b;
-                            if addr >= sb.block_count {
-                                report.add(Severity::Critical, "overflow-extent",
-                                    format!("inode {} overflow extent addr {} out of bounds",
-                                        inode.id, addr));
-                                continue;
-                            }
                             *computed_refs.entry(addr).or_insert(0) += 1;
                             reachable.insert(addr);
                             report.data_blocks_counted += 1;
@@ -1075,14 +1169,15 @@ fn verify_compressed_file(
             continue;
         }
 
-        // Verify physical blocks are in bounds
-        for b in 0..num_blocks {
-            let addr = entry.physical_start + b;
-            if addr >= sb.block_count {
-                report.add(Severity::Error, "compress",
-                    format!("inode {} chunk {} block {} out of bounds (addr {} >= {})",
-                        inode.id, ci, b, addr, sb.block_count));
-            }
+        // Verify physical blocks are in bounds. Checked as a span rather than
+        // per block: a chunk with a corrupt physical_start is one defect, and
+        // per-block findings put a u32-sized block count worth of them in the
+        // report.
+        let end = entry.physical_start.saturating_add(num_blocks);
+        if end > sb.block_count {
+            report.add(Severity::Error, "compress",
+                format!("inode {} chunk {} blocks {}..{} out of bounds (max {})",
+                    inode.id, ci, entry.physical_start, end, sb.block_count));
         }
 
         total_compressed_bytes += entry.compressed_size as u64;
@@ -1215,18 +1310,20 @@ fn check_refcounts(
     computed_refs: &HashMap<BlockAddress, u32>,
     report: &mut FsckReport,
 ) {
-    // For every block with computed_refs, verify against on-disk refcount
+    // For every block with computed_refs, verify against on-disk refcount.
+    // A rolled-back refcount table mismatches on every block at once, so the
+    // findings are capped while `refcount_mismatches` keeps the true total.
     for (&addr, &expected_rc) in computed_refs {
         match alloc.refcount(addr) {
             Ok(actual_rc) => {
                 if actual_rc != expected_rc {
-                    report.add(Severity::Error, "refcount",
+                    report.add_lazy(FSCK_MAX_FINDINGS, Severity::Error, "refcount", ||
                         format!("block {}: on-disk rc={}, computed rc={}", addr, actual_rc, expected_rc));
                     report.refcount_mismatches += 1;
                 }
             }
             Err(e) => {
-                report.add(Severity::Error, "refcount",
+                report.add_lazy(FSCK_MAX_FINDINGS, Severity::Error, "refcount", ||
                     format!("block {}: cannot read refcount: {}", addr, e));
                 report.refcount_mismatches += 1;
             }
@@ -1244,7 +1341,7 @@ fn check_refcounts(
             if rc > 1 {
                 // refcount=1 for metadata nodes is normal (not in computed_refs for data)
                 // but rc > 1 without computed references is suspicious
-                report.add(Severity::Warning, "refcount",
+                report.add_lazy(FSCK_MAX_FINDINGS, Severity::Warning, "refcount", ||
                     format!("block {}: on-disk rc={} but no data extent references it", addr, rc));
             }
         }
@@ -1262,6 +1359,12 @@ fn check_bitmap_parallel(
 ) -> FsckReport {
     const CHUNK: u64 = 8192;
     let chunks = (sb.block_count + CHUNK - 1) / CHUNK;
+    // Every chunk report exists at once before the merge, so a per-report cap
+    // alone would still scale with the device: a rolled-back bitmap disagrees
+    // on every block of every chunk. Splitting one global budget across the
+    // chunks bounds the peak, and spreads the retained examples over the whole
+    // image instead of exhausting them on the first few chunks.
+    let quota = (FSCK_MAX_FINDINGS / (chunks.max(1) as usize)).max(1);
     let partials: Vec<FsckReport> = (0..chunks).into_par_iter().map(|i| {
         let start = i * CHUNK;
         let end = (start + CHUNK).min(sb.block_count);
@@ -1270,18 +1373,18 @@ fn check_bitmap_parallel(
             let used = match alloc.is_used(addr) {
                 Ok(u) => u,
                 Err(e) => {
-                    r.add(Severity::Error, "bitmap",
+                    r.add_lazy(quota, Severity::Error, "bitmap", ||
                         format!("block {}: cannot read bitmap: {}", addr, e));
                     r.bitmap_errors += 1;
                     continue;
                 }
             };
             if used && !reachable.contains(&addr) {
-                r.add(Severity::Error, "bitmap",
+                r.add_lazy(quota, Severity::Error, "bitmap", ||
                     format!("block {}: allocated in bitmap but unreachable (orphan)", addr));
                 r.bitmap_errors += 1;
             } else if !used && reachable.contains(&addr) {
-                r.add(Severity::Critical, "bitmap",
+                r.add_lazy(quota, Severity::Critical, "bitmap", ||
                     format!("block {}: reachable but NOT allocated in bitmap (use-after-free)", addr));
                 r.bitmap_errors += 1;
             }
@@ -1912,27 +2015,10 @@ pub fn scrub_resumable(
     let inode_tree = BTree::with_root(sb.volume_root);
     let has_omap = sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID;
 
-    let mut inode_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut node_blocks: Vec<BlockAddress> = Vec::new();
 
-    let walk_result = if has_omap {
-        let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
-        inode_tree.walk_all_with_omap(dev, &omap, &mut node_blocks, |key, value| {
-            inode_entries.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        })
-    } else {
-        inode_tree.walk_all(dev, &mut node_blocks, |key, value| {
-            inode_entries.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        })
-    };
-
-    if walk_result.is_err() {
-        return report;
-    }
-
-    // Merge cumulative counters from previous state.
+    // Merge cumulative counters from previous state. Done before the walk
+    // because the walk now updates `report` as it goes.
     report.blocks_scanned = scrub_state.blocks_scanned;
     report.blocks_verified = scrub_state.blocks_verified;
     report.checksum_errors = scrub_state.checksum_errors;
@@ -1942,28 +2028,33 @@ pub fn scrub_resumable(
     let checkpoint_interval = 1000u64;
     let mut inodes_since_checkpoint = 0u64;
 
-    // For each inode, verify CRC32C on its data extents.
-    for (key, value) in &inode_entries {
+    // Scrub each inode inside the walk callback. Buffering every (key, value)
+    // pair first held a copy of the whole inode tree in RAM — two heap
+    // allocations per inode — only to replay it in the order the walk already
+    // produced it. The block reads below share `dev` with the walk, which is
+    // why it is reborrowed as a shared reference here.
+    let dev: &BlockDevice = dev;
+    let mut visit = |key: &[u8], value: &[u8]| -> Result<(), crate::btree::BTreeError> {
         // Parse inode ID from key.
         if key.len() < 8 {
-            continue;
+            return Ok(());
         }
         let inode_id = u64::from_le_bytes(key[..8].try_into().unwrap());
 
         // Skip already-verified inodes when resuming.
         if inode_id <= resume_after {
-            continue;
+            return Ok(());
         }
 
         let (inode, overflow_addr) = match Inode::from_bytes_ext(value) {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(_) => return Ok(()),
         };
 
         if inode.is_dir() {
             scrub_state.last_inode_id = inode_id;
             scrub_state.inodes_verified += 1;
-            continue;
+            return Ok(());
         }
 
         let mut inode_has_error = false;
@@ -2101,6 +2192,20 @@ pub fn scrub_resumable(
                 inodes_since_checkpoint = 0;
             }
         }
+        Ok(())
+    };
+
+    let walk_result = if has_omap {
+        let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
+        inode_tree.walk_all_with_omap(dev, &omap, &mut node_blocks, &mut visit)
+    } else {
+        inode_tree.walk_all(dev, &mut node_blocks, &mut visit)
+    };
+
+    // A broken tree stops the scrub where it broke; the counters keep whatever
+    // was verified before that point rather than reporting nothing at all.
+    if walk_result.is_err() {
+        return report;
     }
 
     // Final state save.

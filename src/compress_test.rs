@@ -116,6 +116,51 @@ fn block_table_truncated_chunks() {
     assert!(result.is_err());
 }
 
+/// A 14-byte crafted xattr must not reach the overflow in the chunk-count
+/// round-up. This is the whole record: header only, chunk_count 0.
+#[test]
+fn block_table_huge_size_does_not_overflow() {
+    for size in [u64::MAX, u64::MAX - 1, u64::MAX - COMPRESSION_CHUNK_SIZE as u64] {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[0] = ALGO_ZSTD;
+        bytes[1] = TABLE_INLINE;
+        bytes[2..10].copy_from_slice(&size.to_le_bytes());
+        bytes[10..14].copy_from_slice(&0u32.to_le_bytes());
+        match block_table_from_bytes(&bytes) {
+            Err(CompressError::ChunkCountMismatch { .. }) => {}
+            other => panic!("size {} gave {:?}", size, other),
+        }
+    }
+}
+
+/// The chunk-count agreement check must not be satisfiable by wrapping.
+/// 2^48 bytes is exactly 2^32 chunks, which truncates to 0 in a u32.
+#[test]
+fn block_table_chunk_count_congruence_rejected() {
+    let size = 1u64 << 48;
+    assert_eq!(size / COMPRESSION_CHUNK_SIZE as u64, 1u64 << 32);
+
+    let mut bytes = vec![0u8; HEADER_SIZE];
+    bytes[0] = ALGO_ZSTD;
+    bytes[1] = TABLE_INLINE;
+    bytes[2..10].copy_from_slice(&size.to_le_bytes());
+    bytes[10..14].copy_from_slice(&0u32.to_le_bytes());
+    match block_table_from_bytes(&bytes) {
+        Err(CompressError::ChunkCountMismatch { .. }) => {}
+        other => panic!("2^48-byte header accepted against a 0-chunk table: {:?}", other),
+    }
+}
+
+/// Saturate rather than wrap: the clamped value must never look like a small,
+/// satisfiable chunk count.
+#[test]
+fn expected_chunk_count_saturates() {
+    assert_eq!(expected_chunk_count(u64::MAX), u32::MAX);
+    assert_eq!(expected_chunk_count(1u64 << 48), u32::MAX);
+    // Still exact everywhere a real file lands.
+    assert_eq!(expected_chunk_count(COMPRESSION_CHUNK_SIZE as u64 * 7 + 1), 8);
+}
+
 #[test]
 fn block_table_external_mode_rejected() {
     let mut bytes = vec![0u8; HEADER_SIZE];

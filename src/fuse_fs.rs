@@ -21,14 +21,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory,
     ReplyEntry, ReplyOpen, ReplyStatfs, Request,
 };
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 
 use crate::allocator::Allocator;
 use crate::block::{BlockAddress, BlockDevice, BLOCK_SIZE};
@@ -573,9 +574,20 @@ pub struct EngramFs {
     /// Lock file path (only set for read-write mounts).
     lock_file: Option<PathBuf>,
     /// Online defrag status (independent of FsState RwLock).
-    defrag_status: std::sync::Mutex<DefragStatus>,
+    defrag_status: Mutex<DefragStatus>,
     /// Online fsck status (independent of FsState RwLock).
-    fsck_status: std::sync::Mutex<OnlineFsckStatus>,
+    fsck_status: Mutex<OnlineFsckStatus>,
+    /// Set once the state lock has been observed poisoned.
+    poisoned: AtomicBool,
+}
+
+/// Recover a poisoned `Mutex` guard.
+///
+/// The status mutexes only ever hold a short enum; a panic while one is held
+/// leaves no invariant broken, and propagating the poison would turn a single
+/// failed defrag/fsck into a mount that panics on every later status read.
+fn lock_status<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl EngramFs {
@@ -608,8 +620,46 @@ impl EngramFs {
             auto_snapshot,
             max_auto_snapshots: DEFAULT_MAX_AUTO_SNAPSHOTS,
             lock_file: None,
-            defrag_status: std::sync::Mutex::new(DefragStatus::Idle),
-            fsck_status: std::sync::Mutex::new(OnlineFsckStatus::Idle),
+            defrag_status: Mutex::new(DefragStatus::Idle),
+            fsck_status: Mutex::new(OnlineFsckStatus::Idle),
+            poisoned: AtomicBool::new(false),
+        }
+    }
+
+    /// Note a poisoned state lock, loudly, but only the first time.
+    fn note_poison(&self) {
+        if !self.poisoned.swap(true, Ordering::SeqCst) {
+            error!("FsState lock POISONED: a FUSE operation panicked while holding it. \
+                    Continuing with the recovered state so the mount can still be \
+                    checkpointed and unmounted — run `engram-fs fsck` on this image, \
+                    the in-memory metadata may be half-updated.");
+        }
+    }
+
+    /// Acquire the shared state lock, recovering from poison.
+    ///
+    /// Propagating the poison would be worse than the inconsistency it warns
+    /// about: one panicking operation would make every later operation panic,
+    /// `destroy()` would never run, and every metadata mutation since the last
+    /// checkpoint would be lost. Recovering keeps the unmount path alive.
+    fn read_state(&self) -> RwLockReadGuard<'_, FsState> {
+        match self.state.read() {
+            Ok(g) => g,
+            Err(e) => {
+                self.note_poison();
+                e.into_inner()
+            }
+        }
+    }
+
+    /// Acquire the exclusive state lock, recovering from poison. See `read_state`.
+    fn write_state(&self) -> RwLockWriteGuard<'_, FsState> {
+        match self.state.write() {
+            Ok(g) => g,
+            Err(e) => {
+                self.note_poison();
+                e.into_inner()
+            }
         }
     }
 
@@ -628,13 +678,13 @@ impl EngramFs {
     fn run_online_defrag(&self, threshold: usize, analyze_only: bool) {
         // Phase 1: Analyze under read lock.
         {
-            let mut ds = self.defrag_status.lock().unwrap();
+            let mut ds = lock_status(&self.defrag_status);
             *ds = DefragStatus::Analyzing;
         }
 
         let file_list: Vec<(u64, usize)>; // (inode_id, extent_count)
         {
-            let st = self.state.read().unwrap();
+            let st = self.read_state();
             let report = crate::defrag::analyze_fragmentation(
                 &st.dev, st.vol.inode_tree_root(), &st.omap, threshold,
             );
@@ -642,7 +692,7 @@ impl EngramFs {
                 Ok(r) => {
                     if analyze_only {
                         let summary = format!("{}", r);
-                        let mut ds = self.defrag_status.lock().unwrap();
+                        let mut ds = lock_status(&self.defrag_status);
                         *ds = DefragStatus::Complete(summary);
                         return;
                     }
@@ -652,7 +702,7 @@ impl EngramFs {
                         .collect();
                 }
                 Err(e) => {
-                    let mut ds = self.defrag_status.lock().unwrap();
+                    let mut ds = lock_status(&self.defrag_status);
                     *ds = DefragStatus::Error(e);
                     return;
                 }
@@ -660,7 +710,7 @@ impl EngramFs {
         }
 
         if file_list.is_empty() {
-            let mut ds = self.defrag_status.lock().unwrap();
+            let mut ds = lock_status(&self.defrag_status);
             *ds = DefragStatus::Complete("no fragmented files".to_string());
             return;
         }
@@ -670,11 +720,11 @@ impl EngramFs {
         let mut defragged = 0u64;
         for (i, (inode_id, _)) in file_list.iter().enumerate() {
             {
-                let mut ds = self.defrag_status.lock().unwrap();
+                let mut ds = lock_status(&self.defrag_status);
                 *ds = DefragStatus::Running { files_done: i as u64, files_total: total };
             }
 
-            let mut st = self.state.write().unwrap();
+            let mut st = self.write_state();
             let FsState { ref dev, ref mut alloc, ref mut vol, ref mut omap, ref sb, .. } = *st;
             let sampling = sb.sampling_factor;
             let result = crate::defrag::defrag_file(
@@ -700,25 +750,27 @@ impl EngramFs {
             // Write lock released when `st` goes out of scope.
         }
 
-        let mut ds = self.defrag_status.lock().unwrap();
+        let mut ds = lock_status(&self.defrag_status);
         *ds = DefragStatus::Complete(format!("defragged {} of {} files", defragged, total));
     }
 
     /// Run online fsck. Called from the setxattr handler.
     ///
-    /// Phase 1: write lock (snapshot), Phase 2: read lock (verify),
+    /// Phases 1+2: write lock (snapshot, checkpoint, verify — the verification
+    /// only means anything on state that no writer can move under it),
     /// Phase 3: optional write lock (scrub), Phase 4: write lock (cleanup).
     fn run_online_fsck(&self, include_scrub: bool) {
         let fsck_snap_name: String;
+        let fsck_report: crate::fsck::FsckReport;
 
         // ── Phase 1: Take temporary snapshot (write lock, brief) ──
         {
-            let mut fs = self.fsck_status.lock().unwrap();
+            let mut fs = lock_status(&self.fsck_status);
             *fs = OnlineFsckStatus::Snapshotting;
         }
 
         {
-            let mut st = self.state.write().unwrap();
+            let mut st = self.write_state();
 
             // Snapshot phase: destructure to avoid borrow conflicts.
             {
@@ -730,7 +782,7 @@ impl EngramFs {
                 // Sync volume state (same pattern as try_auto_snapshot_mount).
                 vol.sync_record();
                 if let Err(e) = omap.flush(dev, alloc) {
-                    let mut fs = self.fsck_status.lock().unwrap();
+                    let mut fs = lock_status(&self.fsck_status);
                     *fs = OnlineFsckStatus::Error(format!("flush omap: {}", e));
                     return;
                 }
@@ -764,7 +816,7 @@ impl EngramFs {
                         sb.snapshot_catalog_root = catalog.root();
                     }
                     Err(e) => {
-                        let mut fs = self.fsck_status.lock().unwrap();
+                        let mut fs = lock_status(&self.fsck_status);
                         *fs = OnlineFsckStatus::Error(format!("snapshot: {}", e));
                         return;
                     }
@@ -774,37 +826,42 @@ impl EngramFs {
             // Checkpoint to persist snapshot.
             if let Err(e) = st.checkpoint() {
                 warn!("online fsck: checkpoint after snapshot failed: {}", e);
-                let mut fs = self.fsck_status.lock().unwrap();
+                let mut fs = lock_status(&self.fsck_status);
                 *fs = OnlineFsckStatus::Error(format!("checkpoint: {}", e));
                 return;
             }
-        } // write lock released
 
-        // ── Phase 2: Run fsck_inner under read lock ──
-        let fsck_report: crate::fsck::FsckReport;
-        {
-            let mut fs = self.fsck_status.lock().unwrap();
-            *fs = OnlineFsckStatus::Verifying { phase: "tree walk + refcount + bitmap" };
-        }
-
-        {
-            let st = self.state.read().unwrap();
-            // fsck_inner takes &BlockDevice (shared ref) — safe under read lock.
+            // ── Phase 2: verify, still under the SAME write lock ──
+            //
+            // fsck_inner cross-checks the tree roots in `sb` against the
+            // allocator bitmap, so the two must describe the same instant.
+            // `sb.volume_root`/`omap_root`/`refcount_tree_root` are only
+            // refreshed by checkpoint(); the bitmap is mutated by every
+            // allocation. Verifying after releasing the lock let writes land
+            // in between, and the walk of the stale roots then reported every
+            // newly allocated block as an orphan and every CoW'd node as a
+            // refcount mismatch. Dropping the lock here would reopen exactly
+            // that window, so the checkpoint above and the walk below stay
+            // inside one exclusive section.
+            {
+                let mut fs = lock_status(&self.fsck_status);
+                *fs = OnlineFsckStatus::Verifying { phase: "tree walk + refcount + bitmap" };
+            }
             let (report, _computed_refs, _reachable) =
                 crate::fsck::fsck_inner(&st.dev, &st.alloc, &st.sb);
             fsck_report = report;
-        } // read lock released
+        } // write lock released
 
         // ── Phase 3: Optional scrub (write lock — scrub takes &mut BlockDevice) ──
         let scrub_report: Option<crate::fsck::ScrubReport> = if include_scrub {
             {
-                let mut fs = self.fsck_status.lock().unwrap();
+                let mut fs = lock_status(&self.fsck_status);
                 *fs = OnlineFsckStatus::Scrubbing;
             }
             // NOTE: scrub() takes &mut BlockDevice. BlockDevice uses interior
             // mutability, but Rust requires &mut syntactically. Hold write lock.
             // Future improvement: change scrub_resumable() to take &BlockDevice.
-            let mut st = self.state.write().unwrap();
+            let mut st = self.write_state();
             let FsState { ref mut dev, ref sb, .. } = *st;
             let report = crate::fsck::scrub(dev, sb, false);
             Some(report)
@@ -814,7 +871,7 @@ impl EngramFs {
 
         // ── Phase 4: Delete temporary snapshot (write lock, brief) ──
         {
-            let mut st = self.state.write().unwrap();
+            let mut st = self.write_state();
 
             {
                 let FsState {
@@ -826,7 +883,7 @@ impl EngramFs {
                     SnapshotCatalog::with_root(sb.snapshot_catalog_root)
                 } else {
                     // Should not happen — we just created the catalog in Phase 1.
-                    let mut fs = self.fsck_status.lock().unwrap();
+                    let mut fs = lock_status(&self.fsck_status);
                     *fs = OnlineFsckStatus::Error("snapshot catalog vanished".to_string());
                     return;
                 };
@@ -863,7 +920,7 @@ impl EngramFs {
 
         info!("online fsck complete: {}", summary);
 
-        let mut fs = self.fsck_status.lock().unwrap();
+        let mut fs = lock_status(&self.fsck_status);
         *fs = OnlineFsckStatus::Complete(summary);
     }
 }
@@ -878,14 +935,14 @@ impl Filesystem for EngramFs {
     ) -> Result<(), libc::c_int> {
         // Log restored integrity level from superblock.
         {
-            let st = self.state.read().unwrap();
+            let st = self.read_state();
             let level = st.integrity.level();
             if level != crate::integrity::IntegrityLevel::Normal {
                 warn!("init: restored integrity level {:?} from previous session", level);
             }
         }
         if !self.read_only && self.auto_snapshot {
-            let mut st = self.state.write().unwrap();
+            let mut st = self.write_state();
             if let Err(e) = try_auto_snapshot_mount(&mut st) {
                 warn!("init: auto-snapshot on mount failed: {}", e);
                 // Non-fatal: continue mount even if auto-snapshot fails.
@@ -911,7 +968,7 @@ impl Filesystem for EngramFs {
         };
 
         debug!("lookup: parent={} name={:?}", parent, name_str);
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
 
         let entry_result = {
             let FsState { ref dev, ref vol, ref omap, .. } = *st;
@@ -959,7 +1016,7 @@ impl Filesystem for EngramFs {
 
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         debug!("getattr: ino={}", ino);
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
 
         match st.get_inode_cached(ino) {
             Ok(inode) => reply.attr(&TTL, &inode_to_attr(&inode)),
@@ -979,7 +1036,7 @@ impl Filesystem for EngramFs {
         mut reply: ReplyDirectory,
     ) {
         debug!("readdir: ino={} offset={}", ino, offset);
-        let st = self.state.read().unwrap();
+        let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
         // Build entry list: "." and ".." first, then real entries.
@@ -1027,7 +1084,7 @@ impl Filesystem for EngramFs {
             return;
         }
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
 
         match st.get_inode_cached(ino) {
             Ok(inode) => {
@@ -1063,7 +1120,7 @@ impl Filesystem for EngramFs {
         reply: ReplyData,
     ) {
         debug!("read: ino={} offset={} size={}", ino, offset, size);
-        let st = self.state.read().unwrap();
+        let st = self.read_state();
 
         let result = {
             let FsState { ref dev, ref vol, ref omap, .. } = *st;
@@ -1087,7 +1144,7 @@ impl Filesystem for EngramFs {
 
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
         debug!("statfs");
-        let st = self.state.read().unwrap();
+        let st = self.read_state();
 
         // Per-volume quota: if quota > 0, report quota as total, quota-used as free.
         // Otherwise report container-level stats minus other volumes' reserves.
@@ -1116,7 +1173,7 @@ impl Filesystem for EngramFs {
 
     fn opendir(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
         debug!("opendir: ino={}", ino);
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         match st.get_inode_cached(ino) {
             Ok(inode) => {
                 if !inode.is_dir() {
@@ -1143,7 +1200,7 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
 
         // Handle truncate (size change).
         if let Some(new_size) = size {
@@ -1249,7 +1306,7 @@ impl Filesystem for EngramFs {
         };
         debug!("create: parent={} name={:?} flags={:#x} mode={:#o}", parent, name_str, flags, mode);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         // Create file inode with mode/uid/gid from request.
@@ -1327,7 +1384,7 @@ impl Filesystem for EngramFs {
             return;
         }
         debug!("write: ino={} offset={} len={}", ino, offset, data.len());
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         match vol.write_at_with_omap(dev, alloc, omap, ino, offset as u64, data) {
@@ -1351,7 +1408,7 @@ impl Filesystem for EngramFs {
         reply: fuser::ReplyEmpty,
     ) {
         debug!("fsync: ino={}", ino);
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         match st.checkpoint() {
             Ok(()) => reply.ok(),
             Err(e) => {
@@ -1391,7 +1448,7 @@ impl Filesystem for EngramFs {
         };
         debug!("mkdir: parent={} name={:?} mode={:#o}", parent, name_str, mode);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         let mut inode = match vol.create_inode_with_omap(dev, alloc, omap, InodeType::Directory) {
@@ -1447,7 +1504,7 @@ impl Filesystem for EngramFs {
         };
         debug!("unlink: parent={} name={:?}", parent, name_str);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         // Remove dir entry first.
@@ -1523,7 +1580,7 @@ impl Filesystem for EngramFs {
         };
         debug!("rmdir: parent={} name={:?}", parent, name_str);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         // Lookup to get inode_id and verify it's a directory.
@@ -1612,7 +1669,7 @@ impl Filesystem for EngramFs {
         };
         debug!("rename: {}/{} → {}/{}", parent, old_name, newparent, new_name);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let mut replaced_target: Option<u64> = None;
 
         {
@@ -1743,7 +1800,7 @@ impl Filesystem for EngramFs {
             return;
         }
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, ref sb, .. } = *st;
 
         // Unsupported flags → EINVAL (argument error, not capability gap).
@@ -1850,7 +1907,7 @@ impl Filesystem for EngramFs {
         }
         debug!("symlink: parent={} name={:?} target={:?}", parent, name_str, target);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         // Create symlink inode.
@@ -1909,7 +1966,7 @@ impl Filesystem for EngramFs {
 
     fn readlink(&mut self, _req: &Request, ino: u64, reply: fuser::ReplyData) {
         debug!("readlink: ino={}", ino);
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
 
         let inode = match st.get_inode_cached(ino) {
             Ok(i) => i,
@@ -1948,7 +2005,7 @@ impl Filesystem for EngramFs {
         };
         debug!("link: ino={} newparent={} newname={:?}", ino, newparent, new_name_str);
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         // Read existing inode.
@@ -2017,7 +2074,7 @@ impl Filesystem for EngramFs {
 
         // Virtual xattr: engram.shared_blocks
         if name_str == VIRTUAL_XATTR_SHARED_BLOCKS {
-            let st = self.state.read().unwrap();
+            let st = self.read_state();
             let FsState { ref dev, ref alloc, ref vol, ref omap, .. } = *st;
             match vol.get_inode_with_omap(dev, omap, ino) {
                 Ok(inode) => {
@@ -2047,7 +2104,7 @@ impl Filesystem for EngramFs {
 
         // Virtual xattr: engram.defrag_status (root inode only)
         if name_str == VIRTUAL_XATTR_DEFRAG_STATUS && ino == 1 {
-            let ds = self.defrag_status.lock().unwrap();
+            let ds = lock_status(&self.defrag_status);
             let value = format!("{}", *ds);
             let value_bytes = value.as_bytes();
             if size == 0 {
@@ -2062,7 +2119,7 @@ impl Filesystem for EngramFs {
 
         // Virtual xattr: engram.fsck_status (root inode only)
         if name_str == VIRTUAL_XATTR_FSCK_STATUS && ino == 1 {
-            let fs = self.fsck_status.lock().unwrap();
+            let fs = lock_status(&self.fsck_status);
             let value = format!("{}", *fs);
             let value_bytes = value.as_bytes();
             if size == 0 {
@@ -2075,7 +2132,7 @@ impl Filesystem for EngramFs {
             return;
         }
 
-        let st = self.state.read().unwrap();
+        let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
         match vol.get_xattr_with_omap(dev, omap, ino, name_str) {
@@ -2158,7 +2215,7 @@ impl Filesystem for EngramFs {
             return;
         }
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         if let Err(e) = vol.set_xattr_with_omap(dev, alloc, omap, ino, name_str, value, flags as u32) {
@@ -2183,7 +2240,7 @@ impl Filesystem for EngramFs {
     fn listxattr(&mut self, _req: &Request, ino: u64, size: u32, reply: fuser::ReplyXattr) {
         debug!("listxattr: ino={} size={}", ino, size);
 
-        let st = self.state.read().unwrap();
+        let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
         match vol.list_xattrs_with_omap(dev, omap, ino) {
@@ -2242,7 +2299,7 @@ impl Filesystem for EngramFs {
             return;
         }
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
         if let Err(e) = vol.remove_xattr_with_omap(dev, alloc, omap, ino, name_str) {
@@ -2266,23 +2323,45 @@ impl Filesystem for EngramFs {
 
     fn destroy(&mut self) {
         info!("destroy: final checkpoint on unmount");
-        let mut st = self.state.write().unwrap();
-        st.inode_cache.clear();
-        if !self.read_only {
-            // Auto-snapshot before final checkpoint.
-            if self.auto_snapshot {
-                if let Err(e) = try_auto_snapshot_unmount(&mut st) {
-                    warn!("destroy: auto-snapshot on unmount failed: {}", e);
-                    // Non-fatal: continue with final checkpoint.
+        let mut checkpoint_failed: Option<String> = None;
+        {
+            let mut st = self.write_state();
+            st.inode_cache.clear();
+            if !self.read_only {
+                // Auto-snapshot before final checkpoint.
+                if self.auto_snapshot {
+                    if let Err(e) = try_auto_snapshot_unmount(&mut st) {
+                        warn!("destroy: auto-snapshot on unmount failed: {}", e);
+                        // Non-fatal: continue with final checkpoint.
+                    }
+                }
+                if let Err(e) = st.checkpoint() {
+                    checkpoint_failed = Some(e);
                 }
             }
-            if let Err(e) = st.checkpoint() {
-                warn!("destroy: final checkpoint failed: {}", e);
-            }
         }
-        // Release lock file (best-effort).
+
+        // Release lock file (best-effort). Must happen before the exit below,
+        // otherwise a failed unmount leaves a stale lock that blocks every
+        // later offline command.
         if let Some(ref lock_path) = self.lock_file {
             release_lock_file(lock_path);
+        }
+
+        // A failed final checkpoint silently discards every metadata mutation
+        // since the last one. Exiting 0 here told the supervisor/script that
+        // the unmount was clean; it must see a failure instead.
+        if let Some(reason) = checkpoint_failed {
+            error!("destroy: FINAL CHECKPOINT FAILED: {} — all metadata written \
+                    since the last checkpoint is LOST. Run `engram-fs fsck` before \
+                    remounting.", reason);
+            eprintln!("engram-fs: final checkpoint on unmount failed: {}", reason);
+            eprintln!("engram-fs: metadata since the last checkpoint was NOT persisted");
+            std::process::exit(3);
+        }
+        if self.poisoned.load(Ordering::SeqCst) {
+            eprintln!("engram-fs: a FUSE operation panicked during this mount — \
+                       run `engram-fs fsck` on the image");
         }
     }
 }
@@ -3752,10 +3831,71 @@ pub struct TrimReport {
     pub runs_punched: u64,
 }
 
+/// Invalidate every checkpoint ring slot except the newest valid one.
+///
+/// The bitmap describes the newest checkpoint only. Older slots in the ring
+/// are still fully valid superblocks whose trees reference blocks that have
+/// since been freed — those blocks are free in the bitmap, so trim is about to
+/// punch them. Recovery falling back to such a slot (newest slot torn) or an
+/// explicit `checkpoint rollback` would then mount a checksum-clean superblock
+/// over holes and read zeroes as file data, with nothing detecting it.
+///
+/// Their data is gone either way once the holes are punched, so retire the
+/// slots first: an honest "checkpoint not found" beats silent zeroes. Ordering
+/// matters — the slots must be durably dead BEFORE the first hole is punched,
+/// or a crash mid-trim leaves live slots pointing at punched blocks.
+fn retire_stale_checkpoints(dev: &BlockDevice) -> Result<(), String> {
+    use crate::block::zero_block;
+    use crate::checkpoint::CHECKPOINT_AREA_BLOCKS;
+    use crate::checksum::fletcher64;
+
+    const CK_SUM_OFF: usize = BLOCK_SIZE - 8;
+
+    // Mirrors checkpoint::read_slot (private): Fletcher-64 + parse + validate.
+    let slot_seq = |slot: BlockAddress| -> Option<u64> {
+        let mut buf = zero_block();
+        dev.read_block(slot, &mut buf).ok()?;
+        let stored = u64::from_le_bytes(buf[CK_SUM_OFF..].try_into().ok()?);
+        if stored != fletcher64(&buf[..CK_SUM_OFF]) {
+            return None;
+        }
+        let sb = Superblock::from_block(&buf).ok()?;
+        sb.validate(dev.block_count()).ok()?;
+        Some(sb.checkpoint_seq)
+    };
+
+    let valid: Vec<(BlockAddress, u64)> = (0..CHECKPOINT_AREA_BLOCKS)
+        .filter_map(|slot| slot_seq(slot).map(|seq| (slot, seq)))
+        .collect();
+    let keep = match valid.iter().max_by_key(|&&(_, seq)| seq) {
+        Some(&(slot, _)) => slot,
+        None => return Ok(()), // nothing valid to protect
+    };
+
+    let mut retired = 0u64;
+    for &(slot, seq) in &valid {
+        if slot == keep {
+            continue;
+        }
+        dev.zero_block_at(slot).map_err(|e| format!("retire checkpoint slot {}: {}", slot, e))?;
+        debug!("trim: retired stale checkpoint slot {} (seq {})", slot, seq);
+        retired += 1;
+    }
+    if retired > 0 {
+        dev.sync().map_err(|e| format!("sync after retiring checkpoints: {}", e))?;
+        warn!("trim: retired {} stale checkpoint(s); only the newest remains \
+               recoverable (trim punches the blocks the older ones reference)", retired);
+    }
+    Ok(())
+}
+
 /// Walk bitmap, find all free blocks, punch holes in the backing file.
 ///
 /// This is the offline trim tool — reclaims backing-file space for blocks
 /// that are free in the bitmap but still occupy physical storage.
+///
+/// Refuses to run against a live read-write mount via the `ensure_not_mounted`
+/// gate in the CLI (`mutating_target` routes non-`--dry-run` trim through it).
 pub fn trim_image(
     dev: &BlockDevice,
     alloc: &Allocator,
@@ -3791,7 +3931,8 @@ pub fn trim_image(
     let bytes_reclaimed = blocks_trimmed * BLOCK_SIZE as u64;
     let runs_punched = runs.len() as u64;
 
-    if !dry_run {
+    if !dry_run && blocks_trimmed > 0 && dev.trim_supported() {
+        retire_stale_checkpoints(dev)?;
         for (start, count) in &runs {
             dev.queue_trim(*start, *count);
         }

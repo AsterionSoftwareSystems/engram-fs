@@ -547,8 +547,10 @@ fn inode_crc32c_with_overflow() {
 fn extent_overflow_fletcher64_roundtrip() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("overflow.img");
-    let dev = BlockDevice::create(&path, 100).unwrap();
-    let mut alloc = crate::allocator::Allocator::new(2, 3, 100, 0);
+    // The device has to actually hold blocks 10..270: read_extent_overflow
+    // now rejects a chain whose extents run past the end of the container.
+    let dev = BlockDevice::create(&path, 400).unwrap();
+    let mut alloc = crate::allocator::Allocator::new(2, 3, 400, 0);
     for _ in 0..5 { alloc.alloc().unwrap(); } // reserve some blocks
 
     // Create enough extents to need overflow (> MAX_INLINE_EXTENTS)
@@ -607,4 +609,64 @@ fn extent_overflow_bogus_count_rejected() {
 
     assert!(collect_overflow_blocks(&dev, first).is_err(), "bogus count must be an error");
     assert!(read_extent_overflow(&dev, first).is_err());
+}
+
+/// A `count` off a corrupt disk drives the per-block loops in truncate_tail and
+/// snapshot ref_all_blocks. The container is the bound: anything past it is
+/// corruption, and it has to be an error before it becomes a Vec.
+#[test]
+fn extent_past_container_is_rejected() {
+    let exts = vec![Extent { start: 10, count: 1 << 50 }];
+    let err = validate_extents(InodeType::File, &exts, 1000).unwrap_err();
+    assert!(err.contains("runs past the container"), "got: {}", err);
+
+    let wrap = vec![Extent { start: u64::MAX - 1, count: 8 }];
+    assert!(validate_extents(InodeType::File, &wrap, 1000).is_err());
+}
+
+/// Holes are logical length, not storage — a sparse file is allowed to be far
+/// larger than the container it lives in.
+#[test]
+fn hole_extents_are_not_bounded_by_the_container() {
+    let exts = vec![
+        Extent { start: 0, count: 1 << 40 },
+        Extent { start: 10, count: 4 },
+    ];
+    validate_extents(InodeType::File, &exts, 1000).unwrap();
+}
+
+/// A directory keeps its entry B-tree *OID* in extents[0].start; OIDs have
+/// nothing to do with block addresses, so the container bound cannot apply.
+#[test]
+fn directory_extents_skip_the_container_bound() {
+    let exts = vec![Extent { start: 1_000_000, count: 1 }];
+    validate_extents(InodeType::Directory, &exts, 1000).unwrap();
+}
+
+/// A reflink lets one inode reference the same block from several extents, so
+/// the block references may legitimately outnumber the container's blocks.
+/// Only the individual extents have to fit.
+#[test]
+fn shared_blocks_may_outnumber_the_container() {
+    let exts = vec![
+        Extent { start: 10, count: 600 },
+        Extent { start: 10, count: 600 },
+    ];
+    validate_extents(InodeType::File, &exts, 1000).unwrap();
+}
+
+/// An inline extent whose range wraps the address space never came from an
+/// allocation; from_bytes_ext must not hand it on.
+#[test]
+fn inline_extent_wrapping_address_space_is_rejected() {
+    let mut inode = Inode::new_file(7);
+    inode.extents = vec![Extent { start: 4, count: 1 }];
+    let mut bytes = inode.to_bytes();
+    // Overwrite the single extent with a wrapping range.
+    let ext_off = bytes.len() - 16;
+    bytes[ext_off..ext_off + 8].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+    bytes[ext_off + 8..ext_off + 16].copy_from_slice(&8u64.to_le_bytes());
+
+    let err = Inode::from_bytes_ext(&bytes).unwrap_err();
+    assert!(err.contains("wraps the address space"), "got: {}", err);
 }

@@ -26,6 +26,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::crypto::{self, Vek};
@@ -93,14 +94,24 @@ impl From<io::Error> for BlockError {
 
 // ── Block Device ────────────────────────────────────────────────────
 
-/// Safety valve: if cache exceeds this, flush dirty and clear.
-/// 32768 entries × 4KB = 128MB max memory. Not expected in normal use.
+/// Cache capacity. 32768 entries × 4KB = 128MB max memory.
 const MAX_CACHE_ENTRIES: usize = 32768;
 
-/// Cached block with dirty tracking.
+/// Entries reclaimed per pressure event. The valve used to evict the ENTIRE
+/// cache, so the working set was destroyed every time it tripped and the hit
+/// rate restarted from zero. Reclaiming a batch keeps the hot set resident and
+/// amortises the sweep over the next EVICT_BATCH misses.
+const EVICT_BATCH: usize = MAX_CACHE_ENTRIES / 16;
+
+/// Cached block with dirty tracking and a CLOCK reference bit.
 struct CacheEntry {
     data: Block,
     dirty: bool,
+    /// Second-chance bit: set by a hit, cleared by the eviction sweep, so an
+    /// entry survives one sweep per hit it took. Atomic because hits are
+    /// served under a SHARED cache lock — a plain bool could not be touched
+    /// there without giving up the concurrent read path.
+    referenced: AtomicBool,
 }
 
 /// Block device with integrated read cache and write-back buffer.
@@ -181,6 +192,9 @@ impl BlockDevice {
 
         let total_bytes = block_count * BLOCK_SIZE as u64;
         file.set_len(total_bytes)?;
+        // The one place the file's length changes. Making it durable here is
+        // what lets every later barrier use fdatasync instead of fsync.
+        file.sync_all()?;
 
         let trim_supported = Self::detect_trim_support(&file);
         Ok(BlockDevice {
@@ -299,6 +313,11 @@ impl BlockDevice {
             let cache = self.cache.read().unwrap();
             if let Some(entry) = cache.get(&addr) {
                 *buf = entry.data;
+                // Re-storing an already-set bit would bounce the cache line
+                // between cores on every hit of a hot block.
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
                 return Ok(());
             }
         } // read-lock dropped here — no upgrade deadlock
@@ -327,7 +346,13 @@ impl BlockDevice {
         if cache.len() >= MAX_CACHE_ENTRIES {
             self.relieve_pressure_locked(&mut cache)?;
         }
-        cache.entry(addr).or_insert(CacheEntry { data: disk_buf, dirty: false });
+        // Inserted cold: a block read once has not yet earned protection, so a
+        // streaming scan cannot evict the hot set out from under itself.
+        cache.entry(addr).or_insert(CacheEntry {
+            data: disk_buf,
+            dirty: false,
+            referenced: AtomicBool::new(false),
+        });
         Ok(())
     }
 
@@ -341,12 +366,17 @@ impl BlockDevice {
         if let Some(entry) = cache.get_mut(&addr) {
             entry.data = *buf;
             entry.dirty = true;
+            entry.referenced.store(true, Ordering::Relaxed);
             return Ok(());
         }
         if cache.len() >= MAX_CACHE_ENTRIES {
             self.relieve_pressure_locked(&mut cache)?;
         }
-        cache.insert(addr, CacheEntry { data: *buf, dirty: true });
+        cache.insert(addr, CacheEntry {
+            data: *buf,
+            dirty: true,
+            referenced: AtomicBool::new(true),
+        });
         Ok(())
     }
 
@@ -355,20 +385,69 @@ impl BlockDevice {
         self.write_block(addr, &zero_block())
     }
 
-    /// Cache pressure relief: flush dirty entries, then evict CLEAN ones only.
+    /// Cache pressure relief: reclaim a bounded batch of CLEAN entries.
     ///
-    /// The old valve did `let _ = flush(); cache.clear()` — if the flush
-    /// failed (ENOSPC, EIO), the error was discarded and the still-dirty
-    /// entries were dropped anyway: acknowledged writes vanished with no
-    /// error path anywhere. Now a failed flush propagates, and eviction never
-    /// touches an entry whose contents are not yet on disk.
+    /// Two invariants survive from the earlier fix and must keep holding: a
+    /// dirty entry is never evicted (its contents are not on disk yet) and a
+    /// flush error is never swallowed (acknowledged writes must not vanish
+    /// silently). What changed is the scope — the valve used to flush
+    /// everything and then clear the whole map, destroying the working set on
+    /// every trip.
+    ///
+    /// Flushing is now the fallback, not the default: it only runs when the
+    /// cache holds too few clean victims, which is the only case where it buys
+    /// anything (a flush makes entries evictable by turning them clean).
     fn relieve_pressure_locked(
         &self,
         cache: &mut HashMap<BlockAddress, CacheEntry>,
     ) -> Result<(), BlockError> {
-        self.flush_dirty_locked(cache)?;
-        cache.retain(|_, e| e.dirty);
+        let evicted = Self::evict_clean_locked(cache, EVICT_BATCH);
+        if evicted < EVICT_BATCH {
+            self.flush_dirty_locked(cache)?;
+            Self::evict_clean_locked(cache, EVICT_BATCH - evicted);
+        }
         Ok(())
+    }
+
+    /// CLOCK second chance: remove up to `want` clean entries whose reference
+    /// bit is clear, demoting the referenced ones as the sweep passes them.
+    ///
+    /// Runs on the read path, so the work is capped at two sweeps regardless
+    /// of how few victims are found — an unbounded search for the coldest
+    /// entry would turn a cache miss into an O(cache) stall.
+    fn evict_clean_locked(
+        cache: &mut HashMap<BlockAddress, CacheEntry>,
+        want: usize,
+    ) -> usize {
+        if want == 0 {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        // First sweep demotes the entries that were hit since the last one;
+        // the second collects whatever stayed cold.
+        for _ in 0..2 {
+            let mut victims: Vec<BlockAddress> = Vec::new();
+            for (&addr, entry) in cache.iter() {
+                if entry.dirty {
+                    continue;
+                }
+                if entry.referenced.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                victims.push(addr);
+                if evicted + victims.len() >= want {
+                    break;
+                }
+            }
+            for addr in &victims {
+                cache.remove(addr);
+            }
+            evicted += victims.len();
+            if evicted >= want {
+                break;
+            }
+        }
+        evicted
     }
 
     /// Flush dirty blocks to disk. Caller must hold cache write-lock.
@@ -420,7 +499,13 @@ impl BlockDevice {
             self.flush_dirty_locked(&mut cache)?;
         }
         let file = self.file.lock().unwrap();
-        file.sync_all()?;
+        // fdatasync, not fsync. The backing file's length is fixed at create
+        // time (and synced there), so the only metadata fsync would add is
+        // timestamps, which no read path consults — while every piece of
+        // metadata a later read DOES need (block mapping for a block rewritten
+        // after a TRIM hole punch) is still flushed. On a journalling host
+        // that removes one journal commit from each checkpoint barrier.
+        file.sync_data()?;
         Ok(())
     }
 

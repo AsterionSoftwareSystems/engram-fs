@@ -185,6 +185,23 @@ fn refresh_root_crcs(dev: &mut BlockDevice, sb: &mut Superblock) {
 /// can persist the slot (whose Fletcher-64 validates) while the bitmap or tree
 /// nodes it references never reached the disk — recovery then mounts a valid-
 /// looking superblock over stale metadata.
+///
+/// Cost of one commit, counted honestly:
+///   barrier 1 — one fdatasync   (metadata the new slot will point at)
+///   barrier 2 — one fdatasync   (the slot itself)
+///   drain     — one fdatasync, ONLY when the drain released blocks
+/// It used to be four, because the drain ran a full follow-up commit: flush,
+/// fdatasync, a second ring slot, fdatasync. That slot carried a superblock
+/// byte-identical to the one just committed (the drain empties the refcount
+/// dirty set, so the follow-up flush rewrites bitmap + CIB and no root moves),
+/// and it was not protecting anything: the drain releases only blocks the
+/// just-committed checkpoint does not reference, so persisting those bitmap
+/// bits cannot invalidate it. Dropping it also stops each commit from burning
+/// two of the 64 ring slots, which had halved the rollback history.
+///
+/// Not reduced: the CIB is rewritten in full by every `Allocator::flush`, even
+/// when no chunk count moved. Making that conditional belongs in the SpaceHerd
+/// (dirty-chunk tracking), not here.
 pub fn checkpoint_commit(
     dev: &mut BlockDevice,
     sb: &mut Superblock,
@@ -211,19 +228,19 @@ pub fn checkpoint_commit(
     // during this transaction — NOW they may return to the free pool.
     // Taking `alloc` here makes it impossible to commit without draining.
     if alloc.end_transaction() > 0 {
-        // Persist the updated bitmap under a follow-up commit. Without this,
-        // one-shot processes (CLI commands, the final unmount checkpoint)
-        // would strand every block they freed as a used-but-unreachable
-        // orphan — the on-disk bitmap still says "used" and there is no next
-        // checkpoint to reconcile it. A crash between the two commits is
-        // safe: recovery reads the first slot, whose trees don't reference
-        // the released blocks (orphans at worst).
+        // Persist the released bitmap bits, but WITHOUT a second ring slot:
+        // the durable checkpoint written above references none of these
+        // blocks, so freeing them on disk cannot contradict it.
+        //
+        // The flush is still mandatory. Without it, one-shot processes (CLI
+        // commands, the final unmount checkpoint) would strand every block
+        // they freed as a used-but-unreachable orphan — the on-disk bitmap
+        // still says "used" and there is no next checkpoint to reconcile it.
+        // A crash anywhere inside this block is safe in both directions: bits
+        // that reached the disk describe unreferenced blocks, bits that did
+        // not are orphans, reclaimed by recovery.
         alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
             format!("post-commit bitmap flush: {}", e)))?;
-        dev.sync()?;
-        sb.checkpoint_seq += 1;
-        let slot = slot_for_seq(sb.checkpoint_seq);
-        write_slot(dev, slot, sb)?;
         if let Err(e) = dev.sync() {
             alloc.abort_transaction();
             return Err(e.into());

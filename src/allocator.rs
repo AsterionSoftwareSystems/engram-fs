@@ -36,6 +36,16 @@ pub fn refcount_blocks_needed(total_blocks: u64) -> u64 {
     (total_blocks + REFCOUNTS_PER_BLOCK - 1) / REFCOUNTS_PER_BLOCK
 }
 
+/// Rough resident cost of one `refcount_cache` entry: an 8-byte key, a 4-byte
+/// value, and the HashMap's own slack (hash + control byte + the ~1/8 of the
+/// table left empty). Used only to make the mount log readable.
+const REFCOUNT_CACHE_BYTES_PER_ENTRY: usize = 24;
+
+/// Entry count above which the mount says so out loud. Roughly 100 MiB of
+/// resident cache — not a limit, a threshold for "this image is expensive to
+/// mount and here is why". See `Allocator::load`.
+const REFCOUNT_CACHE_WARN_ENTRIES: usize = 4 * 1024 * 1024;
+
 // ── Refcount errors ─────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -220,6 +230,7 @@ impl Allocator {
         // Sparse cache: only load entries with rc >= 2 from B-tree.
         // Default derivation (rc=1 if used, rc=0 if free) happens in cache_get().
         let mut cache: HashMap<BlockAddress, u32> = HashMap::new();
+        let mut out_of_range = 0u64;
 
         let tree = if refcount_tree_root != 0 && refcount_tree_root != BLOCK_ADDR_INVALID {
             let t = BTree::with_root(refcount_tree_root);
@@ -234,6 +245,8 @@ impl Allocator {
                 let rc = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
                 if addr < total_blocks {
                     cache.insert(addr, rc);
+                } else {
+                    out_of_range += 1;
                 }
                 true
             }).map_err(|e| AllocatorError::Inconsistent {
@@ -244,6 +257,34 @@ impl Allocator {
         } else {
             BTree::new()
         };
+
+        // The whole rc>=2 population is resident before the first I/O. There is
+        // no bound to enforce here — the entry count is bounded only by the
+        // container, and refusing to mount an image because it shares too many
+        // blocks would be worse than the memory. So it is measured instead: a
+        // mount that stalls or an RSS spike after heavy snapshot/clone use has
+        // its explanation in the log rather than in a profiler.
+        log::info!(
+            "allocator: refcount cache {} entries (~{} KiB) over {} blocks",
+            cache.len(),
+            (cache.len() * REFCOUNT_CACHE_BYTES_PER_ENTRY) / 1024,
+            total_blocks,
+        );
+        if cache.len() >= REFCOUNT_CACHE_WARN_ENTRIES {
+            log::warn!(
+                "allocator: refcount cache holds {} shared blocks (~{} MiB resident); \
+                 mount time and RSS scale with this count",
+                cache.len(),
+                (cache.len() * REFCOUNT_CACHE_BYTES_PER_ENTRY) / (1024 * 1024),
+            );
+        }
+        if out_of_range > 0 {
+            log::warn!(
+                "allocator: refcount B-tree has {} entries past the container end \
+                 ({} blocks) — dropped; run fsck",
+                out_of_range, total_blocks,
+            );
+        }
 
         Ok(Allocator {
             bitmap,
