@@ -1,0 +1,444 @@
+use super::*;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+fn temp_device(blocks: u64) -> (TempDir, BlockDevice) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.img");
+    let dev = BlockDevice::create(&path, blocks).unwrap();
+    (dir, dev)
+}
+
+#[test]
+fn create_and_open() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.img");
+
+    let dev = BlockDevice::create(&path, 10).unwrap();
+    assert_eq!(dev.block_count(), 10);
+    assert_eq!(dev.size_bytes(), 10 * BLOCK_SIZE as u64);
+    drop(dev);
+
+    let dev = BlockDevice::open(&path).unwrap();
+    assert_eq!(dev.block_count(), 10);
+}
+
+#[test]
+fn write_read_roundtrip() {
+    let (_dir, dev) = temp_device(4);
+
+    let mut write_buf = zero_block();
+    write_buf[0] = 0xAB;
+    write_buf[BLOCK_SIZE - 1] = 0xCD;
+    dev.write_block(2, &write_buf).unwrap();
+
+    let mut read_buf = zero_block();
+    dev.read_block(2, &mut read_buf).unwrap();
+    assert_eq!(read_buf[0], 0xAB);
+    assert_eq!(read_buf[BLOCK_SIZE - 1], 0xCD);
+}
+
+#[test]
+fn out_of_bounds_read() {
+    let (_dir, dev) = temp_device(4);
+    let mut buf = zero_block();
+    let result = dev.read_block(4, &mut buf);
+    assert!(result.is_err());
+}
+
+#[test]
+fn out_of_bounds_write() {
+    let (_dir, dev) = temp_device(4);
+    let buf = zero_block();
+    let result = dev.write_block(4, &buf);
+    assert!(result.is_err());
+}
+
+#[test]
+fn zero_block_at_works() {
+    let (_dir, dev) = temp_device(4);
+
+    // Write data first
+    let mut buf = zero_block();
+    buf[0] = 0xFF;
+    dev.write_block(1, &buf).unwrap();
+
+    // Zero it
+    dev.zero_block_at(1).unwrap();
+
+    // Verify it's zeroed
+    let mut read_buf = zero_block();
+    dev.read_block(1, &mut read_buf).unwrap();
+    assert_eq!(read_buf, zero_block());
+}
+
+#[test]
+fn create_zero_blocks_fails() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.img");
+    let result = BlockDevice::create(&path, 0);
+    assert!(result.is_err());
+}
+
+#[test]
+fn blocks_are_independent() {
+    let (_dir, dev) = temp_device(4);
+
+    // Write different data to each block
+    for i in 0..4u64 {
+        let mut buf = zero_block();
+        buf[0] = i as u8;
+        dev.write_block(i, &buf).unwrap();
+    }
+
+    // Verify each block has its own data
+    for i in 0..4u64 {
+        let mut buf = zero_block();
+        dev.read_block(i, &mut buf).unwrap();
+        assert_eq!(buf[0], i as u8);
+    }
+}
+
+// ── Concurrency tests ──────────────────────────────────────────────
+
+#[test]
+fn concurrent_reads() {
+    let (_dir, dev) = temp_device(16);
+    // Write distinct data to each block.
+    for i in 0..16u64 {
+        let mut buf = zero_block();
+        buf[0] = i as u8;
+        buf[1] = (i * 3) as u8;
+        dev.write_block(i, &buf).unwrap();
+    }
+    dev.sync().unwrap();
+
+    // Spawn 8 threads, each reading all 16 blocks concurrently.
+    let dev = Arc::new(dev);
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let dev = Arc::clone(&dev);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..16u64 {
+                let mut buf = zero_block();
+                dev.read_block(i, &mut buf).unwrap();
+                assert_eq!(buf[0], i as u8);
+                assert_eq!(buf[1], (i * 3) as u8);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn read_write_interleave() {
+    let (_dir, dev) = temp_device(32);
+    let dev = Arc::new(dev);
+
+    // Writer thread: writes blocks 0..16 with pattern.
+    let dev_w = Arc::clone(&dev);
+    let writer = std::thread::spawn(move || {
+        for i in 0..16u64 {
+            let mut buf = zero_block();
+            buf[0] = 0xAA;
+            buf[1] = i as u8;
+            dev_w.write_block(i, &buf).unwrap();
+        }
+    });
+
+    // Reader threads: read blocks 16..32 (pre-zeroed, safe to read concurrently).
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let dev_r = Arc::clone(&dev);
+        readers.push(std::thread::spawn(move || {
+            for i in 16..32u64 {
+                let mut buf = zero_block();
+                dev_r.read_block(i, &mut buf).unwrap();
+                // Blocks are zero-initialized; just verify no panic/deadlock.
+                assert_eq!(buf[0], 0);
+            }
+        }));
+    }
+
+    writer.join().unwrap();
+    for h in readers {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn cache_populate_concurrent() {
+    let (_dir, dev) = temp_device(64);
+    // Write data to all blocks, then sync to disk.
+    for i in 0..64u64 {
+        let mut buf = zero_block();
+        buf[0] = (i & 0xFF) as u8;
+        dev.write_block(i, &buf).unwrap();
+    }
+    dev.sync().unwrap();
+
+    // Drop cache by re-opening the device.
+    let path = {
+        let cache = dev.cache.read().unwrap();
+        // We can't easily re-open, so just verify concurrent cold reads.
+        drop(cache);
+        drop(dev);
+        // Re-create scenario: open fresh device.
+        _dir.path().join("test.img")
+    };
+    let dev = Arc::new(BlockDevice::open(&path).unwrap());
+
+    // 8 threads each reading all 64 blocks — cache misses will hit disk
+    // and populate cache concurrently.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let dev = Arc::clone(&dev);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..64u64 {
+                let mut buf = zero_block();
+                dev.read_block(i, &mut buf).unwrap();
+                assert_eq!(buf[0], (i & 0xFF) as u8);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    // All 64 blocks should now be cached.
+    assert_eq!(dev.cache_size(), 64);
+}
+
+// ── Encryption tests ─────────────────────────────────────────────
+
+/// Default encrypt start for tests (matches original ENCRYPT_START_BLOCK).
+const TEST_ENCRYPT_START: u64 = 64;
+
+#[test]
+fn encrypted_write_read_roundtrip() {
+    // Device needs >= TEST_ENCRYPT_START + some blocks to test encrypted range
+    let (_dir, dev) = temp_device(128);
+    let vek = crate::crypto::Vek::generate();
+    dev.set_encryption_key(vek, TEST_ENCRYPT_START);
+
+    assert!(dev.is_encrypted());
+
+    // Write to an encrypted block (addr >= 64)
+    let addr = 100;
+    let mut write_buf = zero_block();
+    write_buf[0] = 0xDE;
+    write_buf[1] = 0xAD;
+    write_buf[BLOCK_SIZE - 1] = 0xBE;
+    dev.write_block(addr, &write_buf).unwrap();
+
+    // Read back — should get plaintext
+    let mut read_buf = zero_block();
+    dev.read_block(addr, &mut read_buf).unwrap();
+    assert_eq!(read_buf[0], 0xDE);
+    assert_eq!(read_buf[1], 0xAD);
+    assert_eq!(read_buf[BLOCK_SIZE - 1], 0xBE);
+}
+
+#[test]
+fn encrypted_data_persists_across_sync() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("enc.img");
+    let dev = BlockDevice::create(&path, 128).unwrap();
+    let vek = crate::crypto::Vek::generate();
+    dev.set_encryption_key(vek.clone(), TEST_ENCRYPT_START);
+
+    let addr = 100;
+    let mut write_buf = zero_block();
+    write_buf[0] = 0xCA;
+    write_buf[42] = 0xFE;
+    dev.write_block(addr, &write_buf).unwrap();
+    dev.sync().unwrap();
+    drop(dev);
+
+    // Re-open and read with same key
+    let dev2 = BlockDevice::open(&path).unwrap();
+    dev2.set_encryption_key(vek, TEST_ENCRYPT_START);
+    let mut read_buf = zero_block();
+    dev2.read_block(addr, &mut read_buf).unwrap();
+    assert_eq!(read_buf[0], 0xCA);
+    assert_eq!(read_buf[42], 0xFE);
+}
+
+#[test]
+fn encrypted_on_disk_is_ciphertext() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("enc.img");
+    let dev = BlockDevice::create(&path, 128).unwrap();
+    let vek = crate::crypto::Vek::generate();
+    dev.set_encryption_key(vek, TEST_ENCRYPT_START);
+
+    let addr = 100;
+    let mut write_buf = zero_block();
+    for i in 0..BLOCK_SIZE {
+        write_buf[i] = (i % 256) as u8;
+    }
+    dev.write_block(addr, &write_buf).unwrap();
+    dev.sync().unwrap();
+    drop(dev);
+
+    // Re-open WITHOUT encryption key — raw disk read
+    let dev2 = BlockDevice::open(&path).unwrap();
+    let mut raw_buf = zero_block();
+    dev2.read_block(addr, &mut raw_buf).unwrap();
+
+    // Raw data on disk should NOT match plaintext (it's encrypted)
+    assert_ne!(&raw_buf[..], &write_buf[..]);
+}
+
+#[test]
+fn unencrypted_range_bypasses_encryption() {
+    let (_dir, dev) = temp_device(128);
+    let vek = crate::crypto::Vek::generate();
+    dev.set_encryption_key(vek, TEST_ENCRYPT_START);
+
+    // Block 0 (superblock) is in the unencrypted range
+    let addr = 0;
+    let mut write_buf = zero_block();
+    write_buf[0] = 0x45; // 'E' for ENFS magic
+    write_buf[1] = 0x4E;
+    dev.write_block(addr, &write_buf).unwrap();
+    dev.sync().unwrap();
+
+    // Read it back from cache — should be plaintext
+    let mut read_buf = zero_block();
+    dev.read_block(addr, &mut read_buf).unwrap();
+    assert_eq!(read_buf[0], 0x45);
+    assert_eq!(read_buf[1], 0x4E);
+}
+
+#[test]
+fn unencrypted_range_stored_as_plaintext_on_disk() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("enc.img");
+    let dev = BlockDevice::create(&path, 128).unwrap();
+    let vek = crate::crypto::Vek::generate();
+    dev.set_encryption_key(vek, TEST_ENCRYPT_START);
+
+    // Write to unencrypted block
+    let addr = 10; // Within 0..64 range
+    let mut write_buf = zero_block();
+    write_buf[0] = 0xAA;
+    write_buf[1] = 0xBB;
+    dev.write_block(addr, &write_buf).unwrap();
+    dev.sync().unwrap();
+    drop(dev);
+
+    // Re-open WITHOUT encryption — should still read plaintext
+    let dev2 = BlockDevice::open(&path).unwrap();
+    let mut read_buf = zero_block();
+    dev2.read_block(addr, &mut read_buf).unwrap();
+    assert_eq!(read_buf[0], 0xAA);
+    assert_eq!(read_buf[1], 0xBB);
+}
+
+#[test]
+fn no_encryption_key_means_no_encryption() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("plain.img");
+    let dev = BlockDevice::create(&path, 128).unwrap();
+    // No encryption key set
+    assert!(!dev.is_encrypted());
+
+    let addr = 100;
+    let mut write_buf = zero_block();
+    write_buf[0] = 0x99;
+    dev.write_block(addr, &write_buf).unwrap();
+    dev.sync().unwrap();
+    drop(dev);
+
+    // Re-open — data is plaintext on disk
+    let dev2 = BlockDevice::open(&path).unwrap();
+    let mut read_buf = zero_block();
+    dev2.read_block(addr, &mut read_buf).unwrap();
+    assert_eq!(read_buf[0], 0x99);
+}
+
+// ── TRIM tests ──────────────────────────────────────────────────────
+
+#[test]
+fn trim_queue_and_merge() {
+    let (_dir, dev) = temp_device(256);
+
+    // Queue several runs, some adjacent, some overlapping, some disjoint.
+    dev.queue_trim(10, 5);   // blocks 10..15
+    dev.queue_trim(15, 3);   // blocks 15..18  (adjacent to previous)
+    dev.queue_trim(12, 2);   // blocks 12..14  (overlaps first run)
+    dev.queue_trim(50, 10);  // blocks 50..60  (disjoint)
+    dev.queue_trim(60, 1);   // blocks 60..61  (adjacent to previous)
+
+    let (runs, total_blocks) = dev.trim_stats();
+    assert_eq!(runs, 5);
+    assert_eq!(total_blocks, 5 + 3 + 2 + 10 + 1);
+
+    // flush_trim merges and issues fallocate. Even if PUNCH_HOLE isn't
+    // supported (e.g. tmpfs), it returns Ok (graceful degradation).
+    dev.flush_trim().unwrap();
+
+    // After flush, pending queue is empty.
+    let (runs, total_blocks) = dev.trim_stats();
+    assert_eq!(runs, 0);
+    assert_eq!(total_blocks, 0);
+}
+
+#[test]
+fn trim_zero_count_ignored() {
+    let (_dir, dev) = temp_device(64);
+    dev.queue_trim(10, 0);
+    let (runs, _) = dev.trim_stats();
+    assert_eq!(runs, 0);
+}
+
+#[test]
+fn trim_flush_on_real_file() {
+    // Create a device, write data, sync, then trim — verify the data
+    // region reads back as zeros after trim (if PUNCH_HOLE supported).
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("trim.img");
+    let dev = BlockDevice::create(&path, 128).unwrap();
+
+    // Write non-zero data to blocks 10..20
+    for addr in 10..20u64 {
+        let mut buf = zero_block();
+        buf[0] = 0xFF;
+        buf[100] = addr as u8;
+        dev.write_block(addr, &buf).unwrap();
+    }
+    dev.sync().unwrap();
+
+    // Queue trim for those blocks
+    dev.queue_trim(10, 10);
+    dev.flush_trim().unwrap();
+    drop(dev);
+
+    // Re-open and check: on ext4/btrfs the trimmed region reads as zeros.
+    // On tmpfs/unsupported fs, the data may still be there — that's fine,
+    // we just verify no errors.
+    let dev2 = BlockDevice::open(&path).unwrap();
+    if dev2.trim_supported() {
+        for addr in 10..20u64 {
+            let mut buf = zero_block();
+            dev2.read_block(addr, &mut buf).unwrap();
+            // After PUNCH_HOLE, reads should return zeros
+            assert_eq!(buf[0], 0, "block {} not zeroed after trim", addr);
+        }
+    }
+}
+
+#[test]
+fn trim_graceful_degradation() {
+    // Even on filesystems that don't support PUNCH_HOLE,
+    // flush_trim should succeed (not panic or error).
+    let (_dir, dev) = temp_device(64);
+    dev.queue_trim(5, 20);
+    // This must always succeed regardless of backing fs.
+    dev.flush_trim().unwrap();
+    let (runs, blocks) = dev.trim_stats();
+    assert_eq!(runs, 0);
+    assert_eq!(blocks, 0);
+}

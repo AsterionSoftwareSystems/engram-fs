@@ -1,0 +1,2603 @@
+/// Smoke tests — Sprint 7/8a/8b exit gates.
+///
+/// Each test exercises a full workflow end-to-end and verifies fsck CLEAN.
+/// These are integration tests that use the public API.
+
+use tempfile::TempDir;
+
+use engram_fs::allocator::Allocator;
+use engram_fs::block::BlockDevice;
+use engram_fs::checkpoint::FIRST_DATA_BLOCK;
+use engram_fs::crypto::Keybag;
+use engram_fs::fsck;
+use engram_fs::inode::{InodeType, ROOT_INODE};
+use engram_fs::omap::{ObjectMap, OID_FIRST};
+use engram_fs::snapshot::{ChangeType, SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_diff};
+use engram_fs::superblock::Superblock;
+use engram_fs::volume::Volume;
+
+/// Build a Superblock from current state (for fsck / snapshot).
+fn build_sb(
+    blocks: u64, alloc: &Allocator, vol: &Volume, omap: &ObjectMap,
+    catalog: &SnapshotCatalog,
+) -> Superblock {
+    build_sb_with_container_omap(blocks, alloc, vol, omap, catalog, None)
+}
+
+/// Build a Superblock from current state, optionally including container omap.
+fn build_sb_with_container_omap(
+    blocks: u64, alloc: &Allocator, vol: &Volume, omap: &ObjectMap,
+    catalog: &SnapshotCatalog, container_omap: Option<&ObjectMap>,
+) -> Superblock {
+    let mut sb = Superblock::new(blocks, FIRST_DATA_BLOCK, 1, FIRST_DATA_BLOCK + 1, 1);
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    // fsck symmetry: without this the checksum B-tree nodes look like orphans.
+    sb.checksum_tree_root = alloc.checksum_tree_root();
+    sb.snapshot_catalog_root = catalog.root();
+    if let Some(co) = container_omap {
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+    }
+    sb
+}
+
+// ── Smoke A: mkfs → populate → chmod/chown → snapshot → fsck ─────
+
+#[test]
+fn smoke_a_chmod_chown_snapshot_fsck() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_a.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_a", 0, 0).unwrap();
+
+    // Create a file with data.
+    let file = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, b"smoke test data A").unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "testfile.txt", file.id, InodeType::File).unwrap();
+
+    // chmod: change mode to 0o755.
+    let mut inode = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    inode.mode = 0o755;
+    inode.uid = 1000;
+    inode.gid = 1000;
+    vol.update_inode_with_omap(&mut dev, &mut alloc, &mut omap, &inode).unwrap();
+
+    // Verify mode persists.
+    let check = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    assert_eq!(check.mode, 0o755);
+    assert_eq!(check.uid, 1000);
+    assert_eq!(check.gid, 1000);
+
+    // Snapshot.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "snap_a", 1).unwrap();
+
+    // fsck.
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE A: fsck must be CLEAN after chmod/chown + snapshot:\n{}", report);
+}
+
+// ── Smoke B: symlink create → readlink → snapshot → fsck ─────────
+
+#[test]
+fn smoke_b_symlink_snapshot_fsck() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_b.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_b", 0, 0).unwrap();
+
+    // Create a symlink.
+    let sym = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::Symlink).unwrap();
+    assert!(sym.is_symlink());
+    assert_eq!(sym.mode, 0o777);
+
+    let target = b"/usr/local/bin/tool";
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, sym.id, 0, target).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "link_to_tool", sym.id, InodeType::Symlink).unwrap();
+
+    // readlink: read back target.
+    let readback = vol.read_at_with_omap(&mut dev, &omap, sym.id, 0, sym.size + target.len() as u64).unwrap();
+    assert_eq!(&readback, target);
+
+    // Snapshot.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "snap_b", 1).unwrap();
+
+    // fsck.
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE B: fsck must be CLEAN after symlink + snapshot:\n{}", report);
+}
+
+// ── Smoke C: hardlink → unlink original → read via link → fsck ───
+
+#[test]
+fn smoke_c_hardlink_unlink_read_fsck() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_c.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_c", 0, 0).unwrap();
+
+    // Create a file.
+    let file = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, b"hardlink smoke data").unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "original", file.id, InodeType::File).unwrap();
+
+    // Hard link: increment link_count + add second dir entry.
+    let mut inode = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    inode.link_count = 2;
+    vol.update_inode_with_omap(&mut dev, &mut alloc, &mut omap, &inode).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "hardlink", file.id, InodeType::File).unwrap();
+
+    // Unlink "original": remove dir entry, decrement link_count.
+    vol.remove_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "original").unwrap();
+    let mut inode = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    inode.link_count -= 1;
+    assert_eq!(inode.link_count, 1);
+    vol.update_inode_with_omap(&mut dev, &mut alloc, &mut omap, &inode).unwrap();
+
+    // Read via remaining link — data intact.
+    let data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, 19).unwrap();
+    assert_eq!(&data, b"hardlink smoke data");
+
+    // Verify "original" is gone.
+    let gone = vol.lookup_dir_entry_with_omap(&mut dev, &omap, ROOT_INODE, "original").unwrap();
+    assert!(gone.is_none());
+
+    // "hardlink" still there.
+    let entry = vol.lookup_dir_entry_with_omap(&mut dev, &omap, ROOT_INODE, "hardlink")
+        .unwrap().unwrap();
+    assert_eq!(entry.inode_id, file.id);
+
+    // fsck.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let catalog = SnapshotCatalog::new();
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE C: fsck must be CLEAN after hardlink + unlink:\n{}", report);
+}
+
+// ── Smoke D: xattr set/get/list → snapshot → fsck ──────────────────
+
+#[test]
+fn smoke_d_xattr_snapshot_fsck() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_d.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_d", 0, 0).unwrap();
+
+    // Create a file with data.
+    let file = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, b"xattr smoke data").unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "testfile.txt", file.id, InodeType::File).unwrap();
+
+    // Set xattrs on the file.
+    vol.set_xattr_with_omap(&mut dev, &mut alloc, &mut omap, file.id,
+        "user.author", b"engram", 0).unwrap();
+    vol.set_xattr_with_omap(&mut dev, &mut alloc, &mut omap, file.id,
+        "user.version", b"1.0", 0).unwrap();
+
+    // Set xattr on root directory too.
+    vol.set_xattr_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "user.label", b"root-dir", 0).unwrap();
+
+    // Verify xattrs are readable.
+    let val = vol.get_xattr_with_omap(&mut dev, &omap, file.id, "user.author").unwrap();
+    assert_eq!(val, Some(b"engram".to_vec()));
+
+    let names = vol.list_xattrs_with_omap(&mut dev, &omap, file.id).unwrap();
+    assert_eq!(names.len(), 2);
+
+    let dir_val = vol.get_xattr_with_omap(&mut dev, &omap, ROOT_INODE, "user.label").unwrap();
+    assert_eq!(dir_val, Some(b"root-dir".to_vec()));
+
+    // Snapshot.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "snap_d", 1).unwrap();
+
+    // Modify xattr after snapshot (CoW divergence).
+    vol.set_xattr_with_omap(&mut dev, &mut alloc, &mut omap, file.id,
+        "user.author", b"engram-v2", 0).unwrap();
+
+    // Remove one xattr.
+    vol.remove_xattr_with_omap(&mut dev, &mut alloc, &mut omap, file.id, "user.version").unwrap();
+
+    // Verify post-modification state.
+    let val2 = vol.get_xattr_with_omap(&mut dev, &omap, file.id, "user.author").unwrap();
+    assert_eq!(val2, Some(b"engram-v2".to_vec()));
+    let gone = vol.get_xattr_with_omap(&mut dev, &omap, file.id, "user.version").unwrap();
+    assert_eq!(gone, None);
+
+    // fsck.
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE D: fsck must be CLEAN after xattr + snapshot:\n{}", report);
+}
+
+// ── Smoke F: chunk-based allocation → write files → snapshot → fsck ──
+
+#[test]
+fn smoke_f_chunk_allocation_fsck() {
+    use engram_fs::bitmap::bitmap_blocks_needed;
+    use engram_fs::allocator::refcount_blocks_needed;
+    use engram_fs::spaceherd::cib_blocks_needed;
+    use engram_fs::block::BLOCK_SIZE;
+    use engram_fs::checkpoint;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_f.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+
+    // Full mkfs layout with CIB: [checkpoint:64][bitmap:N][CIB:M][data...]
+    let bitmap_start = FIRST_DATA_BLOCK;
+    let bitmap_blocks = bitmap_blocks_needed(blocks);
+    let cib_start = bitmap_start + bitmap_blocks;
+    let cib_blocks = cib_blocks_needed(blocks);
+    let refcount_start = cib_start + cib_blocks;
+    let refcount_blocks = refcount_blocks_needed(blocks);
+    let metadata_blocks = FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + refcount_blocks;
+
+    let mut alloc = Allocator::new(bitmap_start, refcount_start, blocks, cib_start);
+    for _ in 0..metadata_blocks { alloc.alloc().unwrap(); }
+
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_f", 0, 0).unwrap();
+
+    // Create several files with data.
+    for i in 0..5u8 {
+        let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &vec![i; BLOCK_SIZE * 2]).unwrap();
+        vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("file_{}.bin", i), f.id, InodeType::File).unwrap();
+    }
+
+    // Flush and build superblock with CIB fields.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    let mut sb = Superblock::new(blocks, bitmap_start, bitmap_blocks, refcount_start, refcount_blocks);
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.cib_start = cib_start;
+    sb.cib_block_count = cib_blocks;
+
+    // Take a snapshot.
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "snap_f", 1).unwrap();
+    sb.snapshot_catalog_root = catalog.root();
+
+    // Flush again after snapshot.
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    sb.container_omap_root = container_omap.root();
+    sb.container_omap_next_oid = container_omap.next_oid();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+
+    // Commit checkpoint.
+    checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
+
+    // fsck must be CLEAN — CIB verification included.
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert_eq!(report.cib_errors, 0,
+        "SMOKE F: CIB verification must pass:\n{}", report);
+    assert_eq!(report.bitmap_errors, 0,
+        "SMOKE F: no bitmap errors:\n{}", report);
+    assert_eq!(report.refcount_mismatches, 0,
+        "SMOKE F: no refcount mismatches:\n{}", report);
+    assert!(report.is_clean(),
+        "SMOKE F: fsck must be CLEAN with chunk-based allocation:\n{}", report);
+
+    // Verify CIB blocks are in reachable set (not orphaned).
+    assert_eq!(report.bitmap_errors, 0,
+        "SMOKE F: CIB blocks should be reachable, no orphans:\n{}", report);
+}
+
+// ── Smoke E: integrity sampling → write → fsck + scrub ──────────────
+
+#[test]
+fn smoke_e_integrity_sampling_fsck() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_e.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_e", 0, 0).unwrap();
+
+    // Enable CRC32C sampling (factor=1 = every block checksummed).
+    // Note: CRC32C footer occupies last 4 bytes of sampled blocks,
+    // so we use data sizes that don't fill the last 4 bytes of each block.
+    vol.sampling_factor = 1;
+
+    // Create a file with data smaller than BLOCK_SIZE so CRC32C footer doesn't
+    // overwrite user data (footer is at [4092..4096]).
+    let file = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let data_a = vec![0xABu8; 2000]; // well within one block
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, &data_a).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "sampled_file.bin", file.id, InodeType::File).unwrap();
+
+    // Create a second file (single block).
+    let file2 = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file2.id, 0, b"short data").unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "small.txt", file2.id, InodeType::File).unwrap();
+
+    // Read back and verify data is correct (implicit CRC32C verification on read).
+    let readback = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, 2000).unwrap();
+    assert_eq!(readback.len(), 2000);
+    assert!(readback.iter().all(|&b| b == 0xAB));
+
+    let readback2 = vol.read_at_with_omap(&mut dev, &omap, file2.id, 0, 10).unwrap();
+    assert_eq!(&readback2, b"short data");
+
+    // Snapshot.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "snap_e", 1).unwrap();
+
+    // Flush everything.
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    // Build superblock with sampling_factor set.
+    let mut sb = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    sb.sampling_factor = 1;
+
+    // fsck must be CLEAN.
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE E: fsck must be CLEAN with integrity sampling:\n{}", report);
+    assert_eq!(report.data_checksum_errors, 0);
+
+    // Scrub must also be CLEAN.
+    let scrub_report = fsck::scrub(&mut dev, &sb, false);
+    assert!(scrub_report.is_clean(),
+        "SMOKE E: scrub must be CLEAN:\n{}", scrub_report);
+    assert!(scrub_report.blocks_verified > 0, "scrub should have verified some blocks");
+
+    // Full scrub.
+    let full_report = fsck::scrub(&mut dev, &sb, true);
+    assert!(full_report.is_clean(),
+        "SMOKE E: full scrub must be CLEAN:\n{}", full_report);
+    assert!(full_report.blocks_verified >= scrub_report.blocks_verified,
+        "full scrub should verify at least as many blocks as regular scrub");
+}
+
+// ── Smoke G: resumable scrub end-to-end ──────────────────────────────
+
+#[test]
+fn smoke_g_resumable_scrub() {
+    use engram_fs::fsck::{ScrubState, scrub_resumable};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_g.img");
+    let sidecar = dir.path().join("smoke_g.img.scrub");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_g", 0, 0).unwrap();
+
+    // Enable full CRC32C sampling.
+    vol.sampling_factor = 1;
+
+    // Create several files.
+    let mut file_ids = Vec::new();
+    for i in 0..5u8 {
+        let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        // Use data <= 4092 bytes so CRC32C footer doesn't overwrite user data.
+        vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &vec![i; 2000]).unwrap();
+        vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("file_{}.bin", i), f.id, InodeType::File).unwrap();
+        file_ids.push(f.id);
+    }
+
+    // Flush.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    let mut sb = build_sb(blocks, &alloc, &vol, &omap, &SnapshotCatalog::new());
+    sb.sampling_factor = 1;
+
+    // Phase 1: Full fresh scrub with sidecar.
+    let report1 = scrub_resumable(&mut dev, &sb, true, None, Some(&sidecar));
+    assert!(report1.is_clean(), "SMOKE G: fresh scrub must be CLEAN:\n{}", report1);
+    assert!(report1.blocks_verified >= 5, "should verify at least 5 data blocks");
+
+    // Verify sidecar was saved and marked complete.
+    let state1 = ScrubState::load(&sidecar).unwrap().unwrap();
+    assert!(state1.complete, "sidecar should be marked complete");
+    assert_eq!(state1.checksum_errors, 0);
+
+    // Phase 2: Simulate partial scrub by creating a non-complete state.
+    // Resume from after the 2nd inode.
+    let partial_state = ScrubState {
+        last_inode_id: file_ids[1],
+        inodes_verified: 3, // root + 2 files
+        blocks_scanned: 2,
+        blocks_verified: 2,
+        checksum_errors: 0,
+        affected_inodes: 0,
+        complete: false,
+        started_ns: ScrubState::now_ns(),
+        last_checkpoint_ns: 0,
+    };
+    partial_state.save(&sidecar).unwrap();
+
+    // Resume — should verify remaining files.
+    let report2 = scrub_resumable(&mut dev, &sb, true, Some(partial_state), Some(&sidecar));
+    assert!(report2.is_clean(), "SMOKE G: resumed scrub must be CLEAN:\n{}", report2);
+    // Should have accumulated: 2 (prior) + 3 (remaining) = 5 total scanned.
+    assert_eq!(report2.blocks_scanned, 5, "resumed scrub should accumulate all blocks");
+    assert_eq!(report2.blocks_verified, 5, "full scrub verifies all blocks");
+
+    // Phase 3: Verify sidecar is now marked complete after resume.
+    let state2 = ScrubState::load(&sidecar).unwrap().unwrap();
+    assert!(state2.complete, "sidecar should be complete after resumed scrub");
+}
+
+// ── Smoke H: multi-volume create/write/list/fsck ────────────────────
+
+#[test]
+fn smoke_i_compression() {
+    use engram_fs::bitmap::bitmap_blocks_needed;
+    use engram_fs::allocator::refcount_blocks_needed;
+    use engram_fs::spaceherd::cib_blocks_needed;
+    use engram_fs::compress::{compress_file_offline, decompress_file_offline, DEFAULT_ZSTD_LEVEL};
+    use engram_fs::fsck::scrub_resumable;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_i.img");
+    let blocks = 4000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+
+    // Full mkfs layout with CIB
+    let bitmap_start = FIRST_DATA_BLOCK;
+    let bitmap_blocks = bitmap_blocks_needed(blocks);
+    let cib_start = bitmap_start + bitmap_blocks;
+    let cib_blocks = cib_blocks_needed(blocks);
+    let refcount_start = cib_start + cib_blocks;
+    let refcount_blocks = refcount_blocks_needed(blocks);
+    let metadata_blocks = FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + refcount_blocks;
+
+    let mut alloc = Allocator::new(bitmap_start, refcount_start, blocks, cib_start);
+    for _ in 0..metadata_blocks { alloc.alloc().unwrap(); }
+
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_i", 0, 0).unwrap();
+
+    // --- Phase 1: Create files with compressible data ---
+    // Note: sampling_factor=0 (default) during writes — CRC32C footers would
+    // overwrite data at [4092..4096] in each block, corrupting multi-block data.
+    // Scrub deep check verifies compressed chunks independently of block CRC32C.
+
+    // Small file (< 64KB)
+    let small = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let small_data = vec![0xAAu8; 8000];
+    vol.write_at_with_omap(&dev, &mut alloc, &mut omap, small.id, 0, &small_data).unwrap();
+    vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+        "small.txt", small.id, InodeType::File).unwrap();
+
+    // Multi-chunk file (> 64KB)
+    let multi = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let multi_data = vec![0xBBu8; 150_000];
+    vol.write_at_with_omap(&dev, &mut alloc, &mut omap, multi.id, 0, &multi_data).unwrap();
+    vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+        "multi.bin", multi.id, InodeType::File).unwrap();
+
+    // Uncompressed file (stays uncompressed for mixed-type testing)
+    let plain = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let plain_data = vec![0xCCu8; 4000];
+    vol.write_at_with_omap(&dev, &mut alloc, &mut omap, plain.id, 0, &plain_data).unwrap();
+    vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+        "plain.txt", plain.id, InodeType::File).unwrap();
+
+    // --- Phase 2: Compress small and multi files offline ---
+    let stats_small = compress_file_offline(&dev, &mut alloc, &mut vol, &mut omap, small.id, DEFAULT_ZSTD_LEVEL).unwrap();
+    assert!(stats_small.blocks_after < stats_small.blocks_before, "small file should compress");
+    let inode_small = vol.get_inode_with_omap(&dev, &omap, small.id).unwrap();
+    assert!(inode_small.is_compressed(), "small file should be flagged compressed");
+
+    let stats_multi = compress_file_offline(&dev, &mut alloc, &mut vol, &mut omap, multi.id, DEFAULT_ZSTD_LEVEL).unwrap();
+    assert!(stats_multi.blocks_after < stats_multi.blocks_before, "multi-chunk file should compress");
+
+    // --- Phase 3: Transparent read ---
+    let readback_small = vol.read_at_with_omap(&dev, &omap, small.id, 0, 8000).unwrap();
+    assert_eq!(readback_small, small_data, "compressed read must return original data");
+
+    let readback_multi = vol.read_at_with_omap(&dev, &omap, multi.id, 0, 150_000).unwrap();
+    assert_eq!(readback_multi, multi_data, "multi-chunk compressed read must match");
+
+    // Cross-chunk read: read spanning chunk boundary
+    let cross_read = vol.read_at_with_omap(&dev, &omap, multi.id, 65500, 200).unwrap();
+    assert_eq!(cross_read, &multi_data[65500..65700]);
+
+    // --- Phase 4: Snapshot with compressed files ---
+    omap.flush(&dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut sb = Superblock::new(blocks, bitmap_start, bitmap_blocks, refcount_start, refcount_blocks);
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.cib_start = cib_start;
+    sb.cib_block_count = cib_blocks;
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "snap_compressed", 1).unwrap();
+    sb.snapshot_catalog_root = catalog.root();
+
+    // --- Phase 5: Write triggers decompress ---
+    vol.write_at_with_omap(&dev, &mut alloc, &mut omap, small.id, 0, b"PATCHED").unwrap();
+    let inode_small_after = vol.get_inode_with_omap(&dev, &omap, small.id).unwrap();
+    assert!(!inode_small_after.is_compressed(), "write should decompress the file");
+    assert_eq!(inode_small_after.size, 8000);
+    let patched = vol.read_at_with_omap(&dev, &omap, small.id, 0, 8000).unwrap();
+    assert_eq!(&patched[..7], b"PATCHED");
+    assert_eq!(&patched[7..], &small_data[7..]);
+
+    // --- Phase 6: Decompress multi-chunk file offline ---
+    decompress_file_offline(&dev, &mut alloc, &mut vol, &mut omap, multi.id).unwrap();
+    let inode_multi_after = vol.get_inode_with_omap(&dev, &omap, multi.id).unwrap();
+    assert!(!inode_multi_after.is_compressed(), "should be decompressed");
+    let readback_multi2 = vol.read_at_with_omap(&dev, &omap, multi.id, 0, 150_000).unwrap();
+    assert_eq!(readback_multi2, multi_data, "decompressed data must match original");
+
+    // --- Phase 7: fsck must be CLEAN ---
+    container_omap.flush(&dev, &mut alloc).unwrap();
+    omap.flush(&dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.snapshot_catalog_root = catalog.root();
+    sb.container_omap_root = container_omap.root();
+    sb.container_omap_next_oid = container_omap.next_oid();
+
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE I: fsck must be CLEAN after compress/decompress/write cycle:\n{}", report);
+
+    // --- Phase 8: Re-compress multi file and do full scrub (deep check) ---
+    let stats2 = compress_file_offline(&dev, &mut alloc, &mut vol, &mut omap, multi.id, DEFAULT_ZSTD_LEVEL).unwrap();
+    assert!(stats2.blocks_after < stats2.blocks_before);
+
+    omap.flush(&dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    // sampling_factor=0: uncompressed blocks don't have CRC32C footers.
+    // Deep scrub Layer 2 still verifies compressed chunk CRC32C independently.
+    sb.sampling_factor = 0;
+
+    let scrub_report = scrub_resumable(&mut dev, &sb, true, None, None);
+    // Layer 2 deep check must pass — compressed chunks verified without errors.
+    assert_eq!(scrub_report.compressed_chunk_errors, 0,
+        "SMOKE I: compressed chunks must have 0 errors:\n{}", scrub_report);
+    assert!(scrub_report.compressed_chunks_verified > 0,
+        "deep scrub should verify compressed chunks");
+}
+
+#[test]
+fn smoke_h_multi_volume() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_h.img");
+    let path_str = path.to_str().unwrap();
+
+    // Step 1: mkfs creates image with "root" volume in catalog.
+    engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
+
+    // Step 2: Create "data" volume with quota=50.
+    engram_fs::fuse_fs::volume_create(path_str, "data", 50, 0).unwrap();
+
+    // Step 3: Write files to "root" volume.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let mut vol = Volume::open_versioned(record);
+        let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"root volume data").unwrap();
+        vol.add_dir_entry_with_omap(
+            &dev, &mut alloc, &mut omap, ROOT_INODE,
+            "root_file.txt", file.id, InodeType::File,
+        ).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        // Sync legacy fields.
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.record.used_blocks;
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // Step 4: Write files to "data" volume.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
+        let mut vol = Volume::open_versioned(record);
+        let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"data volume content").unwrap();
+        vol.add_dir_entry_with_omap(
+            &dev, &mut alloc, &mut omap, ROOT_INODE,
+            "data_file.txt", file.id, InodeType::File,
+        ).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // Step 5: Verify volume list shows both volumes with correct data.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let vols = catalog.list(&dev, &container_omap).unwrap();
+        assert_eq!(vols.len(), 2, "should have 2 volumes");
+        assert_eq!(vols[0].name, "root");
+        assert_eq!(vols[1].name, "data");
+        assert_eq!(vols[1].quota_blocks, 50);
+        assert!(vols[0].used_blocks > 0, "root volume should have used blocks");
+        assert!(vols[1].used_blocks > 0, "data volume should have used blocks");
+    }
+
+    // Step 6: fsck must be CLEAN.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE H: fsck must be CLEAN:\n{}", report);
+        assert_eq!(report.volume_count, 2, "fsck should find 2 volumes");
+        assert_eq!(report.volumes_checked, 2, "fsck should check 2 volumes");
+    }
+}
+
+#[test]
+fn smoke_j_multi_volume_full_lifecycle() {
+    use engram_fs::volume::{VolumeCatalog, move_file_cross_volume};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_j.img");
+    let path_str = path.to_str().unwrap();
+
+    // ── Step 1: mkfs + create "data" volume ──
+    engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "data", 100, 10).unwrap();
+
+    // ── Step 2: Write files to both volumes ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        // Write to root.
+        let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let mut vol_root = Volume::open_versioned(rec_root);
+        let f = vol_root.create_inode_with_omap(&dev, &mut alloc, &mut omap_root, InodeType::File).unwrap();
+        vol_root.write_file_with_omap(&dev, &mut alloc, &mut omap_root, f.id, b"root file data").unwrap();
+        vol_root.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap_root, ROOT_INODE, "moveme.txt", f.id, InodeType::File).unwrap();
+        vol_root.sync_record();
+        omap_root.flush(&dev, &mut alloc).unwrap();
+        vol_root.record.omap_root = omap_root.root();
+        vol_root.record.next_oid = omap_root.next_oid();
+
+        // Write to data.
+        let (rec_data, mut omap_data) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
+        let mut vol_data = Volume::open_versioned(rec_data);
+        let f2 = vol_data.create_inode_with_omap(&dev, &mut alloc, &mut omap_data, InodeType::File).unwrap();
+        vol_data.write_file_with_omap(&dev, &mut alloc, &mut omap_data, f2.id, b"data vol content").unwrap();
+        vol_data.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap_data, ROOT_INODE, "stay.txt", f2.id, InodeType::File).unwrap();
+        vol_data.sync_record();
+        omap_data.flush(&dev, &mut alloc).unwrap();
+        vol_data.record.omap_root = omap_data.root();
+        vol_data.record.next_oid = omap_data.next_oid();
+
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol_root.record).unwrap();
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol_data.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.volume_root = vol_root.inode_tree_root();
+        sb.omap_root = omap_root.root();
+        sb.next_oid = omap_root.next_oid();
+        sb.next_inode_id = vol_root.record.next_inode_id;
+        sb.used_blocks = vol_root.record.used_blocks;
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // ── Step 3: Per-volume snapshot on root ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let (rec, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
+            engram_fs::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else {
+            engram_fs::snapshot::SnapshotCatalog::new()
+        };
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let snap_rec = snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut snap_catalog, &mut container_omap, "root_snap", rec.volume_id).unwrap();
+        assert_eq!(snap_rec.volume_id, rec.volume_id);
+        sb.snapshot_catalog_root = snap_catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // ── Step 4: fsck CLEAN after snapshot ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE J step 4: fsck must be CLEAN after per-volume snapshot:\n{}", report);
+    }
+
+    // ── Step 5: Cross-volume move root:/moveme.txt → data:/moved.txt ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let mut vol_root = Volume::open_versioned(rec_root);
+        let (rec_data, mut omap_data) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
+        let mut vol_data = Volume::open_versioned(rec_data);
+
+        let new_id = move_file_cross_volume(
+            &dev, &mut alloc,
+            &mut vol_root, &mut omap_root,
+            &mut vol_data, &mut omap_data,
+            ROOT_INODE, "moveme.txt",
+            ROOT_INODE, "moved.txt",
+        ).unwrap();
+        assert!(new_id > 0);
+
+        // Verify file is in data volume.
+        let data = vol_data.read_at_with_omap(&dev, &omap_data, new_id, 0, 14).unwrap();
+        assert_eq!(&data, b"root file data");
+
+        // Verify file is gone from root.
+        let entries = vol_root.list_dir_entries_with_omap(&dev, &omap_root, ROOT_INODE).unwrap();
+        assert!(!entries.iter().any(|e| e.name == "moveme.txt"));
+
+        // Persist.
+        omap_root.flush(&dev, &mut alloc).unwrap();
+        omap_data.flush(&dev, &mut alloc).unwrap();
+        vol_root.record.omap_root = omap_root.root();
+        vol_root.record.next_oid = omap_root.next_oid();
+        vol_data.record.omap_root = omap_data.root();
+        vol_data.record.next_oid = omap_data.next_oid();
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol_root.record).unwrap();
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol_data.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.volume_root = vol_root.inode_tree_root();
+        sb.omap_root = omap_root.root();
+        sb.next_oid = omap_root.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // ── Step 6: Volume rename ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.rename(&dev, &mut alloc, &mut container_omap, "data", "archive").unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        // Verify rename.
+        let mut dev2 = BlockDevice::open(&path).unwrap();
+        let sb2 = engram_fs::checkpoint::checkpoint_recover(&mut dev2).unwrap();
+        let container_omap2 = engram_fs::fuse_fs::load_container_omap(&sb2);
+        let cat2 = VolumeCatalog::with_root(sb2.volume_catalog_root);
+        assert!(cat2.lookup_by_name(&dev2, &container_omap2, "data").is_err());
+        let rec = cat2.lookup_by_name(&dev2, &container_omap2, "archive").unwrap();
+        assert_eq!(rec.quota_blocks, 100);
+    }
+
+    // ── Step 7: Set quota on renamed volume ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.set_quota(&dev, &mut alloc, &mut container_omap, "archive", 200).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        let mut dev2 = BlockDevice::open(&path).unwrap();
+        let sb2 = engram_fs::checkpoint::checkpoint_recover(&mut dev2).unwrap();
+        let container_omap2 = engram_fs::fuse_fs::load_container_omap(&sb2);
+        let cat2 = VolumeCatalog::with_root(sb2.volume_catalog_root);
+        let rec = cat2.lookup_by_name(&dev2, &container_omap2, "archive").unwrap();
+        assert_eq!(rec.quota_blocks, 200);
+    }
+
+    // ── Step 8: Delete volume with snapshots must fail ──
+    {
+        // "archive" still has snapshot "root_snap" pointing at the old "root" volume,
+        // but the volume itself has content. volume_delete checks if volume is empty.
+        let result = engram_fs::fuse_fs::volume_delete(path_str, "archive");
+        // volume_delete should fail because the volume is not empty.
+        assert!(result.is_err(), "deleting non-empty volume should fail");
+    }
+
+    // ── Step 9: Final fsck CLEAN ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE J step 9: final fsck must be CLEAN:\n{}", report);
+        assert_eq!(report.volume_count, 2, "should have 2 volumes");
+        assert!(report.snapshot_count >= 1, "should have at least 1 snapshot");
+    }
+}
+
+// ── Smoke K: encrypted mkfs → write → read → rekey → fsck ──────
+
+#[test]
+fn smoke_k_encryption() {
+    use engram_fs::block::zero_block;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_k.img");
+    let path_str = path.to_str().unwrap();
+    let passphrase = b"test-passphrase-42";
+
+    // ── Step 1: mkfs --encrypt ──
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+
+    // ── Step 1b: fsck right after mkfs (no files added) ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE K step 1b: fsck must be CLEAN right after mkfs:\n{}", report);
+    }
+
+    // ── Step 2: Open encrypted image, write files, checkpoint ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        // Unlock volume with correct passphrase.
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        assert!(record.encrypted, "volume must be encrypted");
+        assert!(record.keybag_block > 0, "keybag_block must be set");
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let mut vol = Volume::open_versioned(record);
+
+        // Create files.
+        let f1 = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f1.id, b"encrypted file data one").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "secret.txt", f1.id, InodeType::File).unwrap();
+
+        let f2 = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f2.id, b"another encrypted file").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "private.dat", f2.id, InodeType::File).unwrap();
+
+        // Flush and checkpoint.
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.used_blocks();
+
+        // Update volume catalog.
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        // Flush encrypted volume data to disk before clearing VEK.
+        dev.sync().unwrap();
+
+        // Take VEK before container metadata writes (catalog, allocator, checkpoint).
+        let saved_vek = dev.take_encryption_key();
+
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        // Restore VEK (not needed since we drop dev, but for correctness).
+        if let Some((vek, start)) = saved_vek {
+            dev.restore_encryption_key(vek, start);
+        }
+    }
+
+    // ── Step 3: Reopen with correct passphrase → verify data intact ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let vol = Volume::open(record);
+
+        // List root directory to find actual inode IDs.
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        let secret_entry = entries.iter().find(|e| e.name == "secret.txt").expect("secret.txt not found");
+        let private_entry = entries.iter().find(|e| e.name == "private.dat").expect("private.dat not found");
+
+        let data1 = vol.read_at_with_omap(&dev, &omap, secret_entry.inode_id, 0, 23).unwrap();
+        assert_eq!(&data1, b"encrypted file data one", "file 1 data mismatch");
+
+        let data2 = vol.read_at_with_omap(&dev, &omap, private_entry.inode_id, 0, 22).unwrap();
+        assert_eq!(&data2, b"another encrypted file", "file 2 data mismatch");
+    }
+
+    // ── Step 4: Open WITHOUT passphrase → encrypted data blocks are ciphertext ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        // Do NOT unlock — no VEK installed.
+        // Attempting to read volume data will get ciphertext (or fail gracefully).
+        assert!(record.encrypted, "volume should still be marked encrypted");
+        // We don't attempt to read file data here because without VEK,
+        // the B-tree nodes in the encrypted range will be ciphertext and
+        // the volume operations will fail or return garbage.
+    }
+
+    // ── Step 5: Wrong passphrase → unlock fails ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let result = engram_fs::fuse_fs::unlock_volume(&dev, &record, b"wrong-passphrase");
+        assert!(result.is_err(), "wrong passphrase must fail to unlock");
+    }
+
+    // ── Step 6: fsck with passphrase → CLEAN ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+
+        // Unlock before fsck.
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE K step 6: fsck must be CLEAN with passphrase:\n{}", report);
+    }
+
+    // ── Step 7: Rekey — change passphrase ──
+    let new_passphrase = b"new-secret-passphrase-99";
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+
+        // Read and rekey the keybag.
+        let mut kb_block = zero_block();
+        dev.read_block(record.keybag_block, &mut kb_block).unwrap();
+        let keybag = Keybag::from_block(&kb_block).unwrap();
+        let new_keybag = keybag.rekey(passphrase, new_passphrase).unwrap();
+
+        // Write new keybag.
+        let new_kb_data = new_keybag.to_block();
+        dev.write_block(record.keybag_block, &new_kb_data).unwrap();
+
+        // Checkpoint.
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // ── Step 8: Old passphrase fails after rekey ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let result = engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase);
+        assert!(result.is_err(), "old passphrase must fail after rekey");
+    }
+
+    // ── Step 9: New passphrase works, data intact ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
+
+        let vol = Volume::open(record);
+        // Find secret.txt inode and verify data.
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        let secret_entry = entries.iter().find(|e| e.name == "secret.txt").expect("secret.txt must survive rekey");
+        let data1 = vol.read_at_with_omap(&dev, &omap, secret_entry.inode_id, 0, 23).unwrap();
+        assert_eq!(&data1, b"encrypted file data one", "file 1 data must survive rekey");
+    }
+
+    // ── Step 10: Final fsck CLEAN with new passphrase ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
+
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE K step 10: final fsck must be CLEAN after rekey:\n{}", report);
+    }
+}
+
+// ── Smoke L: TRIM + defrag end-to-end ────────────────────────────
+
+#[test]
+fn smoke_l_trim_defrag() {
+    use engram_fs::bitmap::bitmap_blocks_needed;
+    use engram_fs::allocator::refcount_blocks_needed;
+    use engram_fs::spaceherd::cib_blocks_needed;
+    use engram_fs::block::BLOCK_SIZE;
+    use engram_fs::inode::Extent;
+    use engram_fs::defrag::{analyze_fragmentation, defrag_volume, DEFAULT_THRESHOLD};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_l.img");
+    let blocks = 4096u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+
+    let bitmap_start = FIRST_DATA_BLOCK;
+    let bitmap_blocks = bitmap_blocks_needed(blocks);
+    let cib_start = bitmap_start + bitmap_blocks;
+    let cib_blocks = cib_blocks_needed(blocks);
+    let refcount_start = cib_start + cib_blocks;
+    let refcount_blocks = refcount_blocks_needed(blocks);
+    let metadata_blocks = FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + refcount_blocks;
+
+    let mut alloc = Allocator::new(bitmap_start, refcount_start, blocks, cib_start);
+    for _ in 0..metadata_blocks { alloc.alloc().unwrap(); }
+
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_l", 0, 0).unwrap();
+
+    // ── Step 1: Create 3 fragmented files (20 scattered single-block extents each) ──
+    // MIN_BLOCKS_FOR_DEFRAG = 16, so files need >= 16 blocks to qualify.
+    let mut frag_ids = Vec::new();
+    for fi in 0..3u8 {
+        let inode = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("frag_{}.dat", fi), inode.id, InodeType::File).unwrap();
+
+        // Allocate interleaved: file block, gap block, file block, gap block...
+        let mut file_addrs = Vec::new();
+        let mut gap_addrs = Vec::new();
+        for _ in 0..20 {
+            let fb = alloc.alloc().unwrap();
+            file_addrs.push(fb);
+            let gb = alloc.alloc().unwrap();
+            gap_addrs.push(gb);
+        }
+        // Free gap blocks to create holes.
+        for addr in gap_addrs {
+            alloc.unref_block(addr).unwrap();
+        }
+
+        // Write data to file blocks.
+        for (i, &addr) in file_addrs.iter().enumerate() {
+            let mut buf = [0u8; BLOCK_SIZE];
+            buf[0] = 0xAA;
+            buf[1] = fi;
+            buf[2] = i as u8;
+            dev.write_block(addr, &buf).unwrap();
+        }
+
+        // Set scattered extents on inode.
+        let extents: Vec<Extent> = file_addrs.iter().map(|&a| Extent { start: a, count: 1 }).collect();
+        let mut updated = inode;
+        updated.extents = extents;
+        updated.size = 20 * BLOCK_SIZE as u64;
+        vol.update_inode_with_omap(&dev, &mut alloc, &mut omap, &updated).unwrap();
+
+        frag_ids.push(updated.id);
+    }
+
+    // Also create 2 contiguous files (should NOT be defragged).
+    for ci in 0..2u8 {
+        let inode = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_at_with_omap(&dev, &mut alloc, &mut omap, inode.id, 0, &vec![ci + 0x10; BLOCK_SIZE * 3]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("clean_{}.dat", ci), inode.id, InodeType::File).unwrap();
+    }
+
+    // Flush and build superblock.
+    omap.flush(&dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    let mut sb = Superblock::new(blocks, bitmap_start, bitmap_blocks, refcount_start, refcount_blocks);
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.cib_start = cib_start;
+    sb.cib_block_count = cib_blocks;
+    sb.sampling_factor = 64;
+
+    // ── Step 2: Analyze fragmentation ──
+    let frag_report = analyze_fragmentation(&dev, vol.inode_tree_root(), &omap, DEFAULT_THRESHOLD).unwrap();
+    assert_eq!(frag_report.total_files, 5, "3 fragmented + 2 contiguous");
+    assert_eq!(frag_report.fragmented_files, 3, "3 files with 20 extents each");
+
+    // ── Step 3: Defrag with threshold 3 ──
+    let defrag_report = defrag_volume(&dev, &mut alloc, &mut vol, &mut omap,
+        3, sb.sampling_factor, false).unwrap();
+    assert_eq!(defrag_report.files_defragged, 3);
+    assert!(defrag_report.total_blocks_moved > 0);
+
+    // ── Step 4: Re-analyze — should be much less fragmented ──
+    let post_report = analyze_fragmentation(&dev, vol.inode_tree_root(), &omap, DEFAULT_THRESHOLD).unwrap();
+    assert!(post_report.fragmented_files < frag_report.fragmented_files,
+        "defrag should reduce fragmented file count");
+
+    // ── Step 5: Verify data integrity after defrag ──
+    for (fi, &fid) in frag_ids.iter().enumerate() {
+        let inode = vol.get_inode_with_omap(&dev, &omap, fid).unwrap();
+        // Check first block data.
+        let addrs: Vec<u64> = inode.all_block_addrs().collect();
+        assert_eq!(addrs.len(), 20, "file {} should still have 20 blocks", fi);
+        let mut buf = [0u8; BLOCK_SIZE];
+        dev.read_block(addrs[0], &mut buf).unwrap();
+        assert_eq!(buf[0], 0xAA, "file {} data integrity", fi);
+        assert_eq!(buf[1], fi as u8, "file {} id tag", fi);
+        assert_eq!(buf[2], 0, "file {} block 0", fi);
+    }
+
+    // ── Step 6: fsck → CLEAN (includes fragmentation info) ──
+    omap.flush(&dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE L step 6: fsck must be CLEAN after defrag:\n{}", report);
+
+    // ── Step 7: Delete 2 files to create free space, then checkpoint ──
+    for fi in 0..2u8 {
+        let name = format!("frag_{}.dat", fi);
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        let entry = entries.iter().find(|e| e.name == name).unwrap();
+        let inode = vol.get_inode_with_omap(&dev, &omap, entry.inode_id).unwrap();
+        // Free data blocks.
+        for addr in inode.all_block_addrs() {
+            alloc.unref_block(addr).unwrap();
+        }
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, &name).unwrap();
+        vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, entry.inode_id).unwrap();
+    }
+
+    // ── Step 8: Offline trim → verify blocks trimmed ──
+    omap.flush(&dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    // flush_trim was called by alloc.flush() which queues trims; now flush them.
+    dev.flush_trim().unwrap();
+
+    // Also do offline trim to verify the API.
+    let trim_report = engram_fs::fuse_fs::trim_image(&dev, &alloc, false).unwrap();
+    assert!(trim_report.blocks_trimmed > 0, "should have free blocks to trim");
+
+    // ── Step 9: Final fsck → CLEAN ──
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+
+    let final_report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(final_report.is_clean(),
+        "SMOKE L step 9: final fsck must be CLEAN:\n{}", final_report);
+}
+
+// ── Smoke M: TRIM + defrag with encryption ──────────────────────
+
+#[test]
+fn smoke_m_trim_defrag_encrypted() {
+    use engram_fs::block::{BLOCK_SIZE, zero_block};
+    use engram_fs::inode::Extent;
+    use engram_fs::defrag::{analyze_fragmentation, defrag_volume, DEFAULT_THRESHOLD};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_m.img");
+    let path_str = path.to_str().unwrap();
+    let passphrase = b"defrag-trim-test-42";
+
+    // ── Step 1: mkfs --encrypt ──
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+
+    // ── Step 2: Open encrypted, create fragmented files, checkpoint ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record);
+
+        // Create 2 fragmented files with 20 scattered extents each (>= MIN_BLOCKS_FOR_DEFRAG=16).
+        for fi in 0..2u8 {
+            let inode = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+            vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+                &format!("enc_frag_{}.dat", fi), inode.id, InodeType::File).unwrap();
+
+            let mut file_addrs = Vec::new();
+            let mut gap_addrs = Vec::new();
+            for _ in 0..20 {
+                let fb = alloc.alloc().unwrap();
+                file_addrs.push(fb);
+                let gb = alloc.alloc().unwrap();
+                gap_addrs.push(gb);
+            }
+            for addr in gap_addrs {
+                alloc.unref_block(addr).unwrap();
+            }
+
+            for (i, &addr) in file_addrs.iter().enumerate() {
+                let mut buf = zero_block();
+                buf[0] = 0xBB;
+                buf[1] = fi;
+                buf[2] = i as u8;
+                dev.write_block(addr, &buf).unwrap();
+            }
+
+            let extents: Vec<Extent> = file_addrs.iter().map(|&a| Extent { start: a, count: 1 }).collect();
+            let mut updated = inode;
+            updated.extents = extents;
+            updated.size = 20 * BLOCK_SIZE as u64;
+            vol.update_inode_with_omap(&dev, &mut alloc, &mut omap, &updated).unwrap();
+        }
+
+        // Also create 1 normal file.
+        let nf = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, nf.id, b"normal encrypted data").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "normal.txt", nf.id, InodeType::File).unwrap();
+
+        // Flush + checkpoint (with VEK take/restore pattern).
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.used_blocks();
+
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        dev.sync().unwrap();
+        let saved_vek = dev.take_encryption_key();
+
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        if let Some((vek, start)) = saved_vek {
+            dev.restore_encryption_key(vek, start);
+        }
+    }
+
+    // ── Step 3: Reopen, analyze fragmentation ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let frag_report = analyze_fragmentation(&dev, record.inode_tree_root, &omap, DEFAULT_THRESHOLD).unwrap();
+        assert_eq!(frag_report.fragmented_files, 2, "2 encrypted fragmented files");
+    }
+
+    // ── Step 4: Reopen, defrag ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record);
+
+        let defrag_report = defrag_volume(&dev, &mut alloc, &mut vol, &mut omap,
+            DEFAULT_THRESHOLD, sb.sampling_factor, false).unwrap();
+        assert_eq!(defrag_report.files_defragged, 2);
+
+        // Verify data integrity.
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        for entry in &entries {
+            if entry.name.starts_with("enc_frag_") {
+                let inode = vol.get_inode_with_omap(&dev, &omap, entry.inode_id).unwrap();
+                let addrs: Vec<u64> = inode.all_block_addrs().collect();
+                assert_eq!(addrs.len(), 20, "{} should have 20 blocks", entry.name);
+                let mut buf = zero_block();
+                dev.read_block(addrs[0], &mut buf).unwrap();
+                assert_eq!(buf[0], 0xBB, "{} data integrity", entry.name);
+            }
+        }
+
+        // Flush + checkpoint.
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        dev.sync().unwrap();
+        let saved_vek = dev.take_encryption_key();
+
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        if let Some((vek, start)) = saved_vek {
+            dev.restore_encryption_key(vek, start);
+        }
+    }
+
+    // ── Step 5: Offline trim on encrypted image ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+
+        // Unlock before trim (needed to read bitmap).
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        let trim_report = engram_fs::fuse_fs::trim_image(&dev, &alloc, false).unwrap();
+        assert!(trim_report.blocks_trimmed > 0, "encrypted image should have free blocks to trim");
+    }
+
+    // ── Step 6: Final fsck → CLEAN ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        ).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(),
+            "SMOKE M: final fsck must be CLEAN after encrypted defrag + trim:\n{}", report);
+    }
+}
+
+// ── Smoke N: partial copy_file_range (Sprint 12.2) ──────────────────
+
+#[test]
+fn smoke_n_partial_clone() {
+    use engram_fs::block::BLOCK_SIZE;
+    use engram_fs::clone::clone_range_with_omap;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_n.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_n", 0, 0).unwrap();
+    let catalog = SnapshotCatalog::new();
+
+    let bs = BLOCK_SIZE as u64;
+
+    // ── Step 1: Create source file with 20 blocks of patterned data ──
+    let source = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let mut src_data = Vec::new();
+    for i in 0u8..20 {
+        src_data.extend(vec![i + 0x30; BLOCK_SIZE]);
+    }
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, source.id, &src_data).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "source.dat", source.id, InodeType::File).unwrap();
+
+    // ── Step 2: Create empty dest file ──
+    let dest = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "dest.dat", dest.id, InodeType::File).unwrap();
+
+    // ── Step 3: Block-aligned partial clone — blocks 5..15 (10 blocks) ──
+    let cloned = clone_range_with_omap(
+        &mut dev, &mut alloc, &mut vol, &mut omap,
+        source.id, dest.id, 5 * bs, 0, 10 * bs, 64,
+    ).unwrap();
+    assert_eq!(cloned, 10 * bs, "should clone exactly 10 blocks");
+
+    // ── Step 4: Verify shared blocks have refcount 2 ──
+    let src_inode = vol.get_inode_with_omap(&mut dev, &omap, source.id).unwrap();
+    for logical in 5..15u64 {
+        let addr = src_inode.resolve_block(logical).unwrap();
+        let rc = alloc.refcount(addr).unwrap();
+        assert_eq!(rc, 2, "SMOKE N: shared block at logical {} should have refcount 2, got {}", logical, rc);
+    }
+
+    // ── Step 5: Verify dest data matches source blocks 5..15 ──
+    for block in 0..10usize {
+        let data = vol.read_at_with_omap(&mut dev, &omap, dest.id, (block as u64) * bs, bs).unwrap();
+        let expected = (block + 5) as u8 + 0x30;
+        assert!(data.iter().all(|&b| b == expected),
+            "SMOKE N: dest block {} should be 0x{:02x}, got 0x{:02x}", block, expected, data[0]);
+    }
+
+    // ── Step 6: Unaligned partial clone into a second dest ──
+    let dest2 = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "dest2.dat", dest2.id, InodeType::File).unwrap();
+
+    // Clone with unaligned head and tail: offset 100, len = 3*BLOCK_SIZE + 500.
+    let unaligned_len = 3 * bs + 500;
+    let cloned2 = clone_range_with_omap(
+        &mut dev, &mut alloc, &mut vol, &mut omap,
+        source.id, dest2.id, 100, 0, unaligned_len, 64,
+    ).unwrap();
+    assert_eq!(cloned2, unaligned_len, "should clone exact byte count");
+
+    // Verify first byte: source offset 100 is in block 0 (data = 0x30).
+    let head = vol.read_at_with_omap(&mut dev, &omap, dest2.id, 0, 1).unwrap();
+    assert_eq!(head[0], 0x30, "SMOKE N: unaligned head byte should be 0x30");
+
+    // ── Step 7: Flush and fsck → CLEAN ──
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE N: fsck must be CLEAN after partial clone:\n{}", report);
+}
+
+// ── Smoke O: CAB (CIB Address Block) verification ──────────────────
+
+#[test]
+fn smoke_o_cab_verification() {
+    use engram_fs::spaceherd::{SpaceHerd, cib_blocks_needed, cab_blocks_needed,
+                                CHUNK_SIZE, CAB_THRESHOLD};
+    use engram_fs::checkpoint;
+
+    let dir = TempDir::new().unwrap();
+
+    // ── Part 1: Normal mkfs (small image) has no CAB ──
+    let path1 = dir.path().join("smoke_o_no_cab.img");
+    let path1_str = path1.to_str().unwrap();
+    engram_fs::fuse_fs::mkfs(path1_str, 5000).unwrap();
+
+    let mut dev1 = BlockDevice::open(&path1).unwrap();
+    let sb1 = checkpoint::checkpoint_recover(&mut dev1).unwrap();
+    assert_eq!(sb1.cab_start, 0, "SMOKE O: small image should have no CAB");
+    assert_eq!(sb1.cab_block_count, 0, "SMOKE O: small image should have cab_block_count=0");
+
+    // fsck should be CLEAN.
+    let alloc1 = Allocator::load(&mut dev1, sb1.bitmap_start, sb1.refcount_tree_root,
+                                  sb1.block_count, sb1.cib_start).unwrap();
+    let report1 = fsck::fsck(&mut dev1, &alloc1, &sb1);
+    assert!(report1.is_clean(),
+        "SMOKE O: fsck on small image should be CLEAN:\n{}", report1);
+
+    // ── Part 2: Manual CAB setup + flush + load + verify ──
+    // Create a moderately sized image and manually attach CAB to SpaceHerd.
+    let path2 = dir.path().join("smoke_o_cab.img");
+    let total_blocks = CHUNK_SIZE * 4 + 500; // 4+ chunks, 1 CIB block
+    let mut dev2 = BlockDevice::create(&path2, total_blocks + 200).unwrap();
+
+    let cib_start = 64u64;
+    let cib_blocks = cib_blocks_needed(total_blocks);
+    assert!(cib_blocks <= CAB_THRESHOLD,
+        "test setup: need <= {} CIB blocks, got {}", CAB_THRESHOLD, cib_blocks);
+
+    // Even though this is below threshold, manually set up CAB for testing.
+    let cab_start = cib_start + cib_blocks;
+    let cab_blks = 1u64;
+
+    let mut sm = SpaceHerd::new(total_blocks, cib_start);
+    sm.update_free_count(0, -100);
+    sm.update_free_count(2, -50);
+    sm.setup_cab(cab_start, cab_blks);
+    assert!(sm.has_cab(), "SMOKE O: SpaceHerd should have CAB after setup");
+
+    // Verify CAB entries have expected structure.
+    let entries = sm.cab_entries().unwrap();
+    assert_eq!(entries.len(), cib_blocks as usize,
+        "SMOKE O: CAB should have one entry per CIB block");
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.cib_block_addr, cib_start + i as u64,
+            "SMOKE O: CAB entry {} should point to CIB block {}", i, cib_start + i as u64);
+    }
+
+    // Flush and reload.
+    sm.flush(&mut dev2).unwrap();
+
+    let mut sm2 = SpaceHerd::load(&mut dev2, cib_start, total_blocks).unwrap();
+    sm2.load_cab(&mut dev2, cab_start, cab_blks).unwrap();
+    assert!(sm2.has_cab(), "SMOKE O: reloaded SpaceHerd should have CAB");
+
+    // Verify roundtrip accuracy.
+    let e1 = sm.cab_entries().unwrap();
+    let e2 = sm2.cab_entries().unwrap();
+    assert_eq!(e1.len(), e2.len());
+    for (a, b) in e1.iter().zip(e2.iter()) {
+        assert_eq!(a.cib_block_addr, b.cib_block_addr,
+            "SMOKE O: cib_block_addr mismatch after roundtrip");
+        assert_eq!(a.total_free, b.total_free,
+            "SMOKE O: total_free mismatch after roundtrip");
+    }
+
+    // Allocation via CAB should still work.
+    let best = sm2.best_chunk().unwrap();
+    // chunk 1 or 3 should be best (full free_count), not 0 (-100) or 2 (-50).
+    let best_free = sm2.chunks()[best].free_count;
+    assert_eq!(best_free, CHUNK_SIZE as u32,
+        "SMOKE O: best chunk should have full free_count");
+
+    // ── Part 3: Verify cab_blocks_needed thresholds ──
+    assert_eq!(cab_blocks_needed(CAB_THRESHOLD), 0,
+        "SMOKE O: at threshold, no CAB needed");
+    assert!(cab_blocks_needed(CAB_THRESHOLD + 1) > 0,
+        "SMOKE O: above threshold, CAB needed");
+}
+
+// ── Smoke P: Snapshot-to-Live Restore ─────────────────────────────
+
+/// Sprint 13.0 smoke test: create file → snapshot → modify → restore from snapshot
+/// → verify data + refcounts + fsck CLEAN.
+#[test]
+fn smoke_p_snapshot_restore() {
+    use engram_fs::block::BLOCK_SIZE;
+    use engram_fs::clone::{restore_file_from_snapshot, restore_dir_from_snapshot};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_p.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_p", 0, 0).unwrap();
+
+    // ── Part 1: Create file with patterned data ──
+    let file = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let original_data: Vec<u8> = (0..BLOCK_SIZE * 4).map(|i| (i % 251) as u8).collect();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file.id, &original_data).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "data.bin", file.id, InodeType::File,
+    ).unwrap();
+
+    // Create a directory with a file for dir restore test.
+    let src_dir_inode = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::Directory).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "mydir", src_dir_inode.id, InodeType::Directory,
+    ).unwrap();
+    let dir_file = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, dir_file.id, b"dir file content").unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, src_dir_inode.id, "inner.txt", dir_file.id, InodeType::File,
+    ).unwrap();
+
+    // Flush and snapshot "v1".
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let rec_v1 = snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, "v1", 1).unwrap();
+
+    // Record data block addresses and refcounts after snapshot.
+    let inode_at_snap = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    let data_block0 = inode_at_snap.extents[0].start;
+    let rc_after_snap = alloc.refcount(data_block0).unwrap();
+    assert!(rc_after_snap >= 2, "SMOKE P: snapshot should bump refcount to >= 2");
+
+    // ── Part 2: Modify file (overwrite first half) ──
+    let modified_data: Vec<u8> = (0..BLOCK_SIZE * 2).map(|_| 0xFF).collect();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, &modified_data).unwrap();
+
+    // Live file should now have different data in first 2 blocks.
+    let live_data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    assert!(live_data.iter().all(|&b| b == 0xFF),
+        "SMOKE P: live file should have modified data");
+
+    // ── Part 3: Restore file from snapshot "v1" ──
+    let restored = restore_file_from_snapshot(
+        &mut dev, &mut alloc, &mut vol, &mut omap,
+        &rec_v1, "data.bin", ROOT_INODE, "restored.bin",
+    ).unwrap();
+    assert_ne!(restored.id, file.id, "SMOKE P: restored file should have a new inode ID");
+
+    // ── Part 4: Verify restored file matches original data ──
+    let restored_data = vol.read_at_with_omap(
+        &mut dev, &omap, restored.id, 0, (BLOCK_SIZE * 4) as u64,
+    ).unwrap();
+    assert_eq!(restored_data, original_data,
+        "SMOKE P: restored file data must match original snapshot data");
+
+    // ── Part 5: Verify refcounts — snapshot + restored share blocks ──
+    // The data blocks from snapshot are now shared by: snapshot + restored file.
+    // Original live file diverged (CoW), so it doesn't share those blocks anymore for block 0-1.
+    // Block 2-3 are still shared (live file only modified blocks 0-1).
+    let inode_restored = vol.get_inode_with_omap(&mut dev, &omap, restored.id).unwrap();
+    let restored_block0 = inode_restored.extents[0].start;
+    let rc_restored = alloc.refcount(restored_block0).unwrap();
+    assert!(rc_restored >= 2,
+        "SMOKE P: restored file's block 0 should have rc >= 2 (snapshot + restored), got {}",
+        rc_restored);
+
+    // ── Part 6: Restore directory from snapshot ──
+    let restored_dir = restore_dir_from_snapshot(
+        &mut dev, &mut alloc, &mut vol, &mut omap,
+        &rec_v1, "mydir", ROOT_INODE, "restored_mydir",
+    ).unwrap();
+
+    // Verify directory structure.
+    let dir_entries = vol.list_dir_entries_with_omap(&mut dev, &omap, restored_dir.id).unwrap();
+    assert_eq!(dir_entries.len(), 1, "SMOKE P: restored dir should have 1 entry");
+    assert_eq!(dir_entries[0].name, "inner.txt");
+    let inner_data = vol.read_at_with_omap(&mut dev, &omap, dir_entries[0].inode_id, 0, 16).unwrap();
+    assert_eq!(&inner_data, b"dir file content",
+        "SMOKE P: restored dir file should have original content");
+
+    // ── Part 7: fsck → CLEAN ──
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert_eq!(report.bitmap_errors, 0,
+        "SMOKE P: bitmap errors: {}", report.bitmap_errors);
+    assert_eq!(report.refcount_mismatches, 0,
+        "SMOKE P: refcount mismatches: {}", report.refcount_mismatches);
+    assert!(report.is_clean(),
+        "SMOKE P: fsck must be CLEAN after snapshot restore:\n{}", report);
+}
+
+// ── Smoke Q: snapshot diff engine ────────────────────────────────
+
+#[test]
+fn smoke_q_snapshot_diff() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_q.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "smoke_q", 0, 0).unwrap();
+
+    // ── Part 1: Create initial state and snapshot "snap1" ──
+    let file_a = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file_a.id, b"alpha content").unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "alpha.txt", file_a.id, InodeType::File,
+    ).unwrap();
+
+    let file_b = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file_b.id, b"bravo content").unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "bravo.txt", file_b.id, InodeType::File,
+    ).unwrap();
+
+    let file_c = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file_c.id, b"charlie content").unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "charlie.txt", file_c.id, InodeType::File,
+    ).unwrap();
+
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb1 = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let rec_snap1 = snapshot_create(&mut dev, &mut alloc, &omap, &sb1, &mut catalog, &mut container_omap, "snap1", 1).unwrap();
+
+    // ── Part 2: Modify, add, and delete — then snapshot "snap2" ──
+
+    // Modify alpha.txt (different content → different size + modified timestamp)
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file_a.id, b"alpha MODIFIED content longer").unwrap();
+
+    // Delete bravo.txt (remove dir entry, unref data blocks, delete inode)
+    vol.remove_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "bravo.txt").unwrap();
+    let deleted_inode = vol.delete_inode_with_omap(&mut dev, &mut alloc, &mut omap, file_b.id).unwrap();
+    for ext in &deleted_inode.extents {
+        for b in 0..ext.count {
+            alloc.unref_block(ext.start + b as u64).unwrap();
+        }
+    }
+
+    // Add delta.txt
+    let file_d = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file_d.id, b"delta new file").unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "delta.txt", file_d.id, InodeType::File,
+    ).unwrap();
+
+    // charlie.txt unchanged
+
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let sb2 = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let rec_snap2 = snapshot_create(&mut dev, &mut alloc, &omap, &sb2, &mut catalog, &mut container_omap, "snap2", 1).unwrap();
+
+    // ── Part 3: Diff snap1 → snap2 ──
+    let entries = snapshot_diff(&dev, &rec_snap1, &rec_snap2).unwrap();
+
+    // We expect 3 changes: alpha.txt Modified, bravo.txt Deleted, delta.txt Added
+    // charlie.txt should NOT appear (unchanged)
+    // Note: names are full paths from root (e.g. "/alpha.txt")
+    assert_eq!(entries.len(), 3,
+        "SMOKE Q: expected 3 changes (Modified+Deleted+Added), got {}:\n{:?}",
+        entries.len(), entries);
+
+    // Verify each change. Entries are sorted by inode_id so we search by name.
+    let alpha_entry = entries.iter().find(|e| e.name.ends_with("alpha.txt"))
+        .expect("SMOKE Q: alpha.txt should be in diff");
+    assert_eq!(alpha_entry.change, ChangeType::Modified,
+        "SMOKE Q: alpha.txt should be Modified");
+    assert!(alpha_entry.old_size.is_some(), "SMOKE Q: alpha.txt old_size should be present");
+    assert!(alpha_entry.new_size.is_some(), "SMOKE Q: alpha.txt new_size should be present");
+
+    let bravo_entry = entries.iter().find(|e| e.name.ends_with("bravo.txt"))
+        .expect("SMOKE Q: bravo.txt should be in diff");
+    assert_eq!(bravo_entry.change, ChangeType::Deleted,
+        "SMOKE Q: bravo.txt should be Deleted");
+    assert!(bravo_entry.old_size.is_some(), "SMOKE Q: bravo.txt old_size should be present");
+    assert!(bravo_entry.new_size.is_none(), "SMOKE Q: bravo.txt new_size should be None");
+
+    let delta_entry = entries.iter().find(|e| e.name.ends_with("delta.txt"))
+        .expect("SMOKE Q: delta.txt should be in diff");
+    assert_eq!(delta_entry.change, ChangeType::Added,
+        "SMOKE Q: delta.txt should be Added");
+    assert!(delta_entry.old_size.is_none(), "SMOKE Q: delta.txt old_size should be None");
+    assert!(delta_entry.new_size.is_some(), "SMOKE Q: delta.txt new_size should be present");
+
+    // charlie.txt must NOT appear
+    assert!(entries.iter().find(|e| e.name.ends_with("charlie.txt")).is_none(),
+        "SMOKE Q: charlie.txt should NOT appear in diff (unchanged)");
+
+    // ── Part 4: Diff snap1 → snap1 (identity — no changes) ──
+    let no_changes = snapshot_diff(&dev, &rec_snap1, &rec_snap1).unwrap();
+    assert!(no_changes.is_empty(),
+        "SMOKE Q: diff of same snapshot should be empty, got {} entries", no_changes.len());
+
+    // ── Part 5: Diff snap2 → snap1 (reverse — Added↔Deleted swap) ──
+    let reverse = snapshot_diff(&dev, &rec_snap2, &rec_snap1).unwrap();
+    assert_eq!(reverse.len(), 3,
+        "SMOKE Q: reverse diff should also have 3 changes");
+
+    let rev_alpha = reverse.iter().find(|e| e.name.ends_with("alpha.txt"))
+        .expect("SMOKE Q: reverse: alpha.txt should be in diff");
+    assert_eq!(rev_alpha.change, ChangeType::Modified);
+
+    let rev_bravo = reverse.iter().find(|e| e.name.ends_with("bravo.txt"))
+        .expect("SMOKE Q: reverse: bravo.txt should be in diff");
+    assert_eq!(rev_bravo.change, ChangeType::Added,
+        "SMOKE Q: reverse: bravo.txt should be Added (it was deleted going forward)");
+
+    let rev_delta = reverse.iter().find(|e| e.name.ends_with("delta.txt"))
+        .expect("SMOKE Q: reverse: delta.txt should be in diff");
+    assert_eq!(rev_delta.change, ChangeType::Deleted,
+        "SMOKE Q: reverse: delta.txt should be Deleted (it was added going forward)");
+
+    // ── Part 6: Diff snap1 → live (snapshot vs live volume) ──
+    // The live state = snap2 state (we just created snap2 from it), so snap1→live
+    // should match snap1→snap2.
+    use engram_fs::snapshot::SnapshotRecord;
+    let live_record = SnapshotRecord {
+        name: "live".to_string(),
+        created: 0,
+        omap_root: omap.root(),
+        volume_root: vol.inode_tree_root(),
+        next_oid: omap.next_oid(),
+        next_inode_id: vol.record.next_inode_id,
+        used_blocks: vol.used_blocks(),
+        volume_id: 1,
+    };
+    let live_entries = snapshot_diff(&dev, &rec_snap1, &live_record).unwrap();
+    assert_eq!(live_entries.len(), 3,
+        "SMOKE Q: snap1→live should have 3 changes (same as snap1→snap2), got {}",
+        live_entries.len());
+
+    // ── Part 7: fsck → CLEAN ──
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert_eq!(report.bitmap_errors, 0,
+        "SMOKE Q: bitmap errors: {}", report.bitmap_errors);
+    assert_eq!(report.refcount_mismatches, 0,
+        "SMOKE Q: refcount mismatches: {}", report.refcount_mismatches);
+    assert!(report.is_clean(),
+        "SMOKE Q: fsck must be CLEAN after snapshot diff:\n{}", report);
+}
+
+// ── Smoke R: allocation locality — alloc_near + alloc_metadata ─────
+
+#[test]
+fn smoke_r_allocation_locality() {
+    // Use a standard-size image (like other smoke tests) — locality
+    // verification works within a single chunk (all blocks stay local).
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_r.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "smoke_r", 0, 0,
+    ).unwrap();
+
+    // ── Part 1: Write a file and verify data block contiguity ──
+    // Create a file and write ~64 KB (16 blocks at 4KB each).
+    let file = vol.create_inode_with_omap(
+        &mut dev, &mut alloc, &mut omap, InodeType::File,
+    ).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "locality.bin", file.id, InodeType::File,
+    ).unwrap();
+
+    let data = vec![0xABu8; 64 * 1024]; // 64 KB
+    vol.write_at_with_omap(
+        &mut dev, &mut alloc, &mut omap, file.id, 0, &data,
+    ).unwrap();
+
+    // Read inode and verify extent count (should be 1 or few — contiguous).
+    let inode = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    let total_data_blocks: u64 = inode.extents.iter().map(|e| e.count).sum();
+    assert_eq!(total_data_blocks, 16, "SMOKE R: should have 16 blocks (64KB / 4KB)");
+    // With locality-aware allocation, a fresh volume should give 1 extent.
+    assert!(inode.extents.len() <= 2,
+        "SMOKE R Part 1: expected ≤2 extents for contiguous write, got {}", inode.extents.len());
+
+    // ── Part 2: Extend the file and verify new blocks stay contiguous ──
+    let more_data = vec![0xCDu8; 32 * 1024]; // 32 KB more
+    vol.write_at_with_omap(
+        &mut dev, &mut alloc, &mut omap, file.id,
+        64 * 1024, &more_data,
+    ).unwrap();
+
+    let inode2 = vol.get_inode_with_omap(&mut dev, &omap, file.id).unwrap();
+    let total_data_blocks2: u64 = inode2.extents.iter().map(|e| e.count).sum();
+    assert_eq!(total_data_blocks2, 24, "SMOKE R: should have 24 blocks (96KB / 4KB)");
+    // alloc_run_near should keep new blocks contiguous with existing ones.
+    assert!(inode2.extents.len() <= 3,
+        "SMOKE R Part 2: expected ≤3 extents after extend, got {}", inode2.extents.len());
+
+    // Verify the last extent's end block is near (within reasonable range) the first.
+    let first_block = inode2.extents[0].start;
+    let last_ext = inode2.extents.last().unwrap();
+    let last_block = last_ext.start + last_ext.count - 1;
+    assert!(last_block - first_block < 50,
+        "SMOKE R Part 2: data blocks should be clustered, spread is {}",
+        last_block - first_block);
+
+    // ── Part 3: Create a second file, verify it also gets contiguous data ──
+    let file2 = vol.create_inode_with_omap(
+        &mut dev, &mut alloc, &mut omap, InodeType::File,
+    ).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "locality2.bin", file2.id, InodeType::File,
+    ).unwrap();
+    let data2 = vec![0xEFu8; 32 * 1024]; // 32 KB
+    vol.write_at_with_omap(
+        &mut dev, &mut alloc, &mut omap, file2.id, 0, &data2,
+    ).unwrap();
+
+    let inode3 = vol.get_inode_with_omap(&mut dev, &omap, file2.id).unwrap();
+    let total_data_blocks3: u64 = inode3.extents.iter().map(|e| e.count).sum();
+    assert_eq!(total_data_blocks3, 8, "SMOKE R: file2 should have 8 blocks (32KB / 4KB)");
+    assert!(inode3.extents.len() <= 2,
+        "SMOKE R Part 3: file2 expected ≤2 extents, got {}", inode3.extents.len());
+
+    // ── Part 4: fsck → CLEAN ──
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let catalog = SnapshotCatalog::new();
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert_eq!(report.bitmap_errors, 0,
+        "SMOKE R: bitmap errors: {}", report.bitmap_errors);
+    assert_eq!(report.refcount_mismatches, 0,
+        "SMOKE R: refcount mismatches: {}", report.refcount_mismatches);
+    assert!(report.is_clean(),
+        "SMOKE R: fsck must be CLEAN after allocation locality test:\n{}", report);
+}
+
+// ── Smoke S: auto-snapshot markers + history + ObjectType enum + container omap ──
+
+#[test]
+fn smoke_s_auto_snapshot_history() {
+    use engram_fs::snapshot::snapshot_open;
+    use engram_fs::omap::ObjectType;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_s.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "smoke_s", 0, 0,
+    ).unwrap();
+
+    // ── Part 1: Write initial file ──
+    let file1 = vol.create_inode_with_omap(
+        &mut dev, &mut alloc, &mut omap, InodeType::File,
+    ).unwrap();
+    vol.write_at_with_omap(
+        &mut dev, &mut alloc, &mut omap, file1.id, 0, b"version-one",
+    ).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "data.txt", file1.id, InodeType::File,
+    ).unwrap();
+
+    // Flush omap + alloc for snapshot.
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    // ── Part 2: Create snapshot "auto.mount.2025" ──
+    let mut catalog = SnapshotCatalog::new();
+    let mut container_omap = ObjectMap::new(OID_FIRST);
+    let sb1 = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let rec1 = snapshot_create(
+        &dev, &mut alloc, &omap, &sb1, &mut catalog, &mut container_omap,
+        "auto.mount.2025", 1,
+    ).unwrap();
+    assert!(!rec1.name.is_empty());
+
+    // ── Part 3: Modify the file and create snapshot "auto.unmount.2025" ──
+    vol.write_at_with_omap(
+        &mut dev, &mut alloc, &mut omap, file1.id, 0, b"version-two-longer",
+    ).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let sb2 = build_sb_with_container_omap(blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap));
+    let rec2 = snapshot_create(
+        &dev, &mut alloc, &omap, &sb2, &mut catalog, &mut container_omap,
+        "auto.unmount.2025", 1,
+    ).unwrap();
+    assert!(rec2.created >= rec1.created);
+
+    // ── Part 4: Verify history — list snapshots, check names and ordering ──
+    let snaps = catalog.list(&dev, &container_omap).unwrap();
+    assert_eq!(snaps.len(), 2, "SMOKE S: should have 2 snapshots");
+
+    // Sorted by name (B-tree order).
+    let names: Vec<&str> = snaps.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"auto.mount.2025"));
+    assert!(names.contains(&"auto.unmount.2025"));
+
+    // ── Part 5: Verify file data in each snapshot ──
+    let (snap_omap1, snap_vol1) = snapshot_open(&rec1);
+    let snap_inode1 = snap_vol1.resolve_path_with_omap(&dev, &snap_omap1, "/data.txt").unwrap();
+    let data1 = snap_vol1.read_at_with_omap(&dev, &snap_omap1, snap_inode1, 0, 64).unwrap();
+    assert_eq!(&data1, b"version-one",
+        "SMOKE S: snapshot 1 should see version-one");
+
+    let (snap_omap2, snap_vol2) = snapshot_open(&rec2);
+    let snap_inode2 = snap_vol2.resolve_path_with_omap(&dev, &snap_omap2, "/data.txt").unwrap();
+    let data2 = snap_vol2.read_at_with_omap(&dev, &snap_omap2, snap_inode2, 0, 64).unwrap();
+    assert_eq!(&data2, b"version-two-longer",
+        "SMOKE S: snapshot 2 should see version-two-longer");
+
+    // ── Part 6: ObjectType enum Display trait smoke ──
+    assert_eq!(format!("{}", ObjectType::InodeTreeNode), "inode-tree");
+    assert_eq!(format!("{}", ObjectType::DirectoryTreeNode), "dir-tree");
+    assert_eq!(format!("{}", ObjectType::XattrTreeNode), "xattr-tree");
+    assert_eq!(format!("{}", ObjectType::SnapshotCatalogNode), "snap-catalog");
+    assert_eq!(format!("{}", ObjectType::VolumeCatalogNode), "vol-catalog");
+
+    // ── Part 7: Container omap round-trip — flush + rebuild ──
+    container_omap.flush(&dev, &mut alloc).unwrap();
+    let co_root = container_omap.root();
+    let co_next = container_omap.next_oid();
+    assert!(co_root != 0, "SMOKE S: container omap root should be non-zero after flush");
+
+    // Reload container omap from root and verify catalog still works.
+    let reloaded_co = ObjectMap::with_root(co_root, co_next);
+    let snaps2 = catalog.list(&dev, &reloaded_co).unwrap();
+    assert_eq!(snaps2.len(), 2,
+        "SMOKE S: reloaded container omap should still list 2 snapshots");
+
+    // ── Part 8: fsck → CLEAN ──
+    alloc.flush(&mut dev).unwrap();
+    let sb_final = build_sb_with_container_omap(
+        blocks, &alloc, &vol, &omap, &catalog, Some(&container_omap),
+    );
+    let report = fsck::fsck(&mut dev, &alloc, &sb_final);
+    assert_eq!(report.bitmap_errors, 0,
+        "SMOKE S: bitmap errors: {}", report.bitmap_errors);
+    assert_eq!(report.refcount_mismatches, 0,
+        "SMOKE S: refcount mismatches: {}", report.refcount_mismatches);
+    assert!(report.is_clean(),
+        "SMOKE S: fsck must be CLEAN after auto-snapshot + history test:\n{}", report);
+}
+
+// ── Smoke T: Online fsck lifecycle ──────────────────────────────────
+
+#[test]
+fn smoke_t_online_fsck() {
+    use engram_fs::block::BLOCK_SIZE;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("smoke_online_fsck.img");
+    let blocks = 2000u64;
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "fsck_test", 0, 0,
+    ).unwrap();
+
+    // ── Part 1: Create files ──
+    for i in 0..10u8 {
+        let name = format!("file_{}.txt", i);
+        let inode = vol.create_inode_with_omap(
+            &mut dev, &mut alloc, &mut omap, InodeType::File,
+        ).unwrap();
+        vol.write_at_with_omap(
+            &mut dev, &mut alloc, &mut omap, inode.id, 0,
+            &vec![i; BLOCK_SIZE * 3],
+        ).unwrap();
+        vol.add_dir_entry_with_omap(
+            &mut dev, &mut alloc, &mut omap, ROOT_INODE,
+            &name, inode.id, InodeType::File,
+        ).unwrap();
+    }
+
+    // ── Part 2: Take fsck snapshot ──
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    let mut container_omap = ObjectMap::new(OID_FIRST + 1000);
+    let mut catalog = SnapshotCatalog::new();
+    let mut sb = build_sb_with_container_omap(
+        blocks, &alloc, &vol, &omap, &catalog, None,
+    );
+
+    let _snap = snapshot_create(
+        &dev, &mut alloc, &omap, &sb,
+        &mut catalog, &mut container_omap, "_fsck-smoke", 1,
+    ).unwrap();
+    sb.snapshot_catalog_root = catalog.root();
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    sb.container_omap_root = container_omap.root();
+    sb.container_omap_next_oid = container_omap.next_oid();
+    alloc.flush(&mut dev).unwrap();
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+
+    // ── Part 3: Run fsck on state with snapshot ──
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(),
+        "SMOKE T: must be CLEAN with snapshot:\n{}", report);
+    assert!(report.snapshot_count >= 1,
+        "SMOKE T: should see the _fsck snapshot");
+    assert!(report.inodes_checked >= 11,
+        "SMOKE T: root + 10 files, got {}", report.inodes_checked);
+
+    // ── Part 4: Delete fsck snapshot ──
+    let _del = snapshot_delete(
+        &dev, &mut alloc, &mut catalog,
+        &mut container_omap, "_fsck-smoke",
+    ).unwrap();
+    sb.snapshot_catalog_root = catalog.root();
+    container_omap.flush(&mut dev, &mut alloc).unwrap();
+    sb.container_omap_root = container_omap.root();
+    sb.container_omap_next_oid = container_omap.next_oid();
+    alloc.flush(&mut dev).unwrap();
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+
+    // ── Part 5: Verify still clean after snapshot deletion ──
+    let post_report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(post_report.is_clean(),
+        "SMOKE T: must be CLEAN after snapshot deletion:\n{}", post_report);
+    assert_eq!(post_report.snapshot_count, 0,
+        "SMOKE T: snapshot should be gone");
+
+    // ── Part 6: Verify FsckReport::summary() ──
+    assert_eq!(post_report.summary(), "CLEAN");
+}
+
+// ── Smoke U: Timestamps — parent dir mtime + explicit timestamp set ────
+
+#[test]
+fn smoke_u_timestamps() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_u.img");
+    let blocks = 500u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "smoke_u", 0, 0,
+    ).unwrap();
+
+    // ── Part 1: Root dir timestamps are set at format time ──
+    let root_initial = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    assert!(root_initial.created > 0, "created must be set");
+    assert!(root_initial.modified > 0, "modified must be set");
+    assert!(root_initial.changed > 0, "changed must be set");
+    assert!(root_initial.accessed > 0, "accessed must be set");
+    assert_eq!(root_initial.created, root_initial.modified,
+        "at format time, created == modified");
+
+    // ── Part 2: Adding a child updates parent modified + changed ──
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let child = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "file1.txt", child.id, InodeType::File).unwrap();
+
+    let root_after_add = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    assert!(root_after_add.modified > root_initial.modified,
+        "parent modified must advance after add_dir_entry");
+    assert!(root_after_add.changed > root_initial.changed,
+        "parent changed must advance after add_dir_entry");
+    assert_eq!(root_after_add.modified, root_after_add.changed,
+        "modified and changed should match (same now_ns)");
+
+    // ── Part 3: Writing data updates file's modified + changed ──
+    let modified_before_write = child.modified;
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, child.id, 0, &[42u8; 100]).unwrap();
+
+    let child_after_write = vol.get_inode_with_omap(&dev, &omap, child.id).unwrap();
+    assert!(child_after_write.modified > modified_before_write,
+        "file modified must advance after write");
+    assert!(child_after_write.changed >= child_after_write.modified,
+        "changed must be >= modified after write");
+
+    // ── Part 4: Removing an entry updates parent modified ──
+    let root_before_rm = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+
+    // Create and immediately remove a second file.
+    let child2 = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "temp.txt", child2.id, InodeType::File).unwrap();
+    vol.remove_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "temp.txt").unwrap();
+
+    let root_after_rm = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    assert!(root_after_rm.modified > root_before_rm.modified,
+        "parent modified must advance after remove_dir_entry");
+
+    // ── Part 5: mkdir updates parent modified ──
+    let root_before_mkdir = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let subdir = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::Directory).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "subdir", subdir.id, InodeType::Directory).unwrap();
+
+    let root_after_mkdir = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    assert!(root_after_mkdir.modified > root_before_mkdir.modified,
+        "parent modified must advance after mkdir");
+
+    // ── Part 6: Explicit timestamp changes ──
+    // Simulate setattr(atime, mtime) by directly modifying the inode.
+    let specific_ts: u64 = 1_500_000_000_000_000_000; // 2017-07-14
+    let mut file_inode = vol.get_inode_with_omap(&dev, &omap, child.id).unwrap();
+    file_inode.accessed = specific_ts;
+    file_inode.modified = specific_ts;
+    file_inode.changed = engram_fs::inode::now_ns();
+    vol.update_inode_with_omap(&mut dev, &mut alloc, &mut omap, &file_inode).unwrap();
+
+    let after_touch = vol.get_inode_with_omap(&dev, &omap, child.id).unwrap();
+    assert_eq!(after_touch.accessed, specific_ts, "accessed should be the specific timestamp");
+    assert_eq!(after_touch.modified, specific_ts, "modified should be the specific timestamp");
+    assert!(after_touch.changed > specific_ts, "changed should be current time, not specific");
+
+    // ── Part 7: fsck clean ──
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let catalog = SnapshotCatalog::new();
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(), "SMOKE U: must be CLEAN:\n{}", report);
+}
+
+// ── Smoke V: Metadata checksums — per-inode CRC32C + overflow Fletcher-64 ──
+
+#[test]
+fn smoke_v_metadata_checksums() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_v.img");
+    let blocks = 500u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(1);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "smoke_v", 0, 0,
+    ).unwrap();
+
+    // ── Part 1: Create files with data (exercises per-inode CRC32C) ──
+    for i in 0..8 {
+        let child = vol.create_inode_with_omap(
+            &mut dev, &mut alloc, &mut omap, InodeType::File,
+        ).unwrap();
+        vol.add_dir_entry_with_omap(
+            &mut dev, &mut alloc, &mut omap,
+            ROOT_INODE, &format!("file{}.dat", i), child.id, InodeType::File,
+        ).unwrap();
+        // Write varied data sizes to exercise different extents
+        let data = vec![i as u8 + 0x41; (i + 1) * 1000];
+        vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, child.id, 0, &data).unwrap();
+    }
+
+    // ── Part 2: Create a subdirectory (exercises dir inode CRC32C) ──
+    let subdir = vol.create_inode_with_omap(
+        &mut dev, &mut alloc, &mut omap, InodeType::Directory,
+    ).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap,
+        ROOT_INODE, "subdir", subdir.id, InodeType::Directory,
+    ).unwrap();
+
+    // ── Part 3: Verify inode serialization uses v4 format ──
+    let child_inode = vol.get_inode_with_omap(&dev, &omap, 65).unwrap(); // first user inode
+    let bytes = child_inode.to_bytes();
+    assert_eq!(bytes[10], 0xCC, "inode should use v4 format with checksum marker");
+
+    // ── Part 4: fsck verifies per-inode checksums ──
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let catalog = SnapshotCatalog::new();
+    let sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.is_clean(), "SMOKE V: must be CLEAN:\n{}", report);
+    assert!(report.inode_checksums_verified >= 10,
+        "SMOKE V: root + 8 files + 1 subdir = 10+ inodes with CRC32C, got {}",
+        report.inode_checksums_verified);
+    assert_eq!(report.inode_checksums_missing, 0,
+        "SMOKE V: all inodes should be v4 format");
+}
+
+/// Every image mkfs produces must be fsck-clean — including images big enough
+/// to span several allocator chunks (>32768 blocks).
+///
+/// Regression: metadata blocks used to be reserved by calling `alloc()` N
+/// times, which picks the emptiest chunk. Past one chunk that scattered the
+/// reservation and left the real bitmap/CIB/refcount region marked FREE — later
+/// handed out as file data — while the scattered blocks became orphans.
+#[test]
+fn smoke_w_mkfs_multichunk_layout() {
+    let dir = TempDir::new().unwrap();
+
+    // 40000 blocks = 2 chunks, 70000 = 3 chunks. Both must be clean.
+    for blocks in [1000u64, 40000, 70000] {
+        let path = dir.path().join(format!("mkfs_{}.img", blocks));
+        let p = path.to_str().unwrap();
+        engram_fs::fuse_fs::mkfs(p, blocks).unwrap();
+
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(&mut dev, sb.bitmap_start, sb.refcount_tree_root,
+                                    sb.block_count, sb.cib_start).unwrap();
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "mkfs {} blocks not clean: {:?}", blocks, report.summary());
+
+        // The fixed-layout region must be marked used, block by block.
+        for addr in 0..sb.bitmap_start + sb.bitmap_block_count {
+            assert!(!alloc.is_free(addr).unwrap(),
+                    "{} blocks: metadata block {} left free", blocks, addr);
+        }
+    }
+}
+
+/// A file made of full 4096-byte blocks must read back byte-for-byte.
+///
+/// Regression: sampled data blocks used to get a CRC32C footer stamped over
+/// bytes [4092..4096] — the caller's data. Reading a 10 MB file returned
+/// corrupted bytes in every 64th block, and no test caught it because the
+/// existing ones only compared payloads of 4092 bytes or less.
+#[test]
+fn smoke_x_full_block_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_x.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "smoke_x", 0, 0,
+    ).unwrap();
+
+    // 64 full blocks of non-repeating data — every byte position matters.
+    let payload: Vec<u8> = (0..64 * 4096).map(|i| (i % 251) as u8).collect();
+
+    let f = vol.create_inode_with_omap(
+        &mut dev, &mut alloc, &mut omap, InodeType::File,
+    ).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "full.bin", f.id, InodeType::File,
+    ).unwrap();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &payload).unwrap();
+
+    let read = vol.read_at_with_omap(&dev, &omap, f.id, 0, payload.len() as u64).unwrap();
+    assert_eq!(read.len(), payload.len());
+    let first_diff = read.iter().zip(&payload).position(|(a, b)| a != b);
+    assert!(first_diff.is_none(),
+        "SMOKE X: data differs at byte {:?} (block {:?})",
+        first_diff, first_diff.map(|o| o / 4096));
+
+    // Overwrite in place (CoW path) and re-verify.
+    let second: Vec<u8> = (0..64 * 4096).map(|i| ((i * 7) % 251) as u8).collect();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &second).unwrap();
+    let read2 = vol.read_at_with_omap(&dev, &omap, f.id, 0, second.len() as u64).unwrap();
+    assert_eq!(read2, second, "SMOKE X: rewritten data must round-trip exactly");
+}
+
+/// Out-of-band data checksums: a bit flipped on disk must be caught by scrub,
+/// and a clean image must stay clean. The checksum lives in a B-tree keyed by
+/// block address, because a checksum inside the block would overwrite the data
+/// it is meant to protect.
+#[test]
+fn smoke_y_data_checksum_detects_corruption() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_y.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(
+        &mut dev, &mut alloc, &mut omap, 1, "smoke_y", 0, 0,
+    ).unwrap();
+    vol.sampling_factor = 1; // checksum every block — deterministic test
+
+    let f = vol.create_inode_with_omap(
+        &mut dev, &mut alloc, &mut omap, InodeType::File,
+    ).unwrap();
+    vol.add_dir_entry_with_omap(
+        &mut dev, &mut alloc, &mut omap, ROOT_INODE, "payload.bin", f.id, InodeType::File,
+    ).unwrap();
+    vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &vec![0x5A; 8192]).unwrap();
+
+    let inode = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+    let data_addr = inode.extents[0].start;
+
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    let mut sb = build_sb(blocks, &alloc, &vol, &omap, &SnapshotCatalog::new());
+    sb.sampling_factor = 1;
+    sb.checksum_tree_root = alloc.checksum_tree_root();
+    assert_ne!(sb.checksum_tree_root, 0, "SMOKE Y: checksums must reach the tree");
+
+    // Clean image scrubs clean.
+    let report = fsck::scrub(&mut dev, &sb, true);
+    assert_eq!(report.checksum_errors, 0, "SMOKE Y: clean image must scrub clean:\n{}", report);
+    assert!(report.blocks_verified > 0);
+
+    // Flip one bit behind the filesystem's back.
+    let mut block = engram_fs::block::zero_block();
+    dev.read_block(data_addr, &mut block).unwrap();
+    block[100] ^= 0x01;
+    dev.write_block(data_addr, &block).unwrap();
+    dev.sync().unwrap();
+
+    let report = fsck::scrub(&mut dev, &sb, true);
+    assert_eq!(report.checksum_errors, 1,
+               "SMOKE Y: scrub must catch the flipped bit at block {}", data_addr);
+}

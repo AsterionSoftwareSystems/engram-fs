@@ -1,0 +1,410 @@
+use super::*;
+use crate::allocator::Allocator;
+use crate::block::BlockDevice;
+use tempfile::TempDir;
+
+/// Helper: create a device and allocator for testing.
+/// Reserves blocks 0..reserved for metadata (bitmap, refcount table).
+/// The B-tree uses blocks from `reserved` onward.
+fn setup(total_blocks: u64) -> (TempDir, BlockDevice, Allocator) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("test.img");
+    let dev = BlockDevice::create(&path, total_blocks).unwrap();
+    let alloc = Allocator::new(0, 2, total_blocks, 0);
+    (dir, dev, alloc)
+}
+
+/// Mark metadata blocks as used so the B-tree doesn't allocate over them.
+fn reserve_metadata(alloc: &mut Allocator, count: u64) {
+    for _ in 0..count {
+        alloc.alloc().unwrap();
+    }
+}
+
+#[test]
+fn empty_tree_search() {
+    let (_dir, mut dev, _alloc) = setup(100);
+    let tree = BTree::new();
+    assert!(tree.is_empty());
+    assert!(tree.search(&mut dev, b"hello").unwrap().is_none());
+}
+
+#[test]
+fn insert_and_search_single() {
+    let (_dir, mut dev, mut alloc) = setup(100);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    tree.insert(&mut dev, &mut alloc, b"key1".to_vec(), b"val1".to_vec()).unwrap();
+
+    assert!(!tree.is_empty());
+    let result = tree.search(&mut dev, b"key1").unwrap();
+    assert_eq!(result, Some(b"val1".to_vec()));
+    assert!(tree.search(&mut dev, b"missing").unwrap().is_none());
+}
+
+#[test]
+fn insert_multiple_sorted_order() {
+    let (_dir, mut dev, mut alloc) = setup(200);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    // Insert out of order
+    tree.insert(&mut dev, &mut alloc, b"charlie".to_vec(), b"3".to_vec()).unwrap();
+    tree.insert(&mut dev, &mut alloc, b"alpha".to_vec(), b"1".to_vec()).unwrap();
+    tree.insert(&mut dev, &mut alloc, b"bravo".to_vec(), b"2".to_vec()).unwrap();
+
+    assert_eq!(tree.search(&mut dev, b"alpha").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(tree.search(&mut dev, b"bravo").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(tree.search(&mut dev, b"charlie").unwrap(), Some(b"3".to_vec()));
+
+    // Verify sorted order via iteration
+    let mut entries = Vec::new();
+    tree.for_each(&mut dev, |k, v| {
+        entries.push((k.to_vec(), v.to_vec()));
+        true
+    }).unwrap();
+
+    assert_eq!(entries[0].0, b"alpha");
+    assert_eq!(entries[1].0, b"bravo");
+    assert_eq!(entries[2].0, b"charlie");
+}
+
+#[test]
+fn update_existing_key() {
+    let (_dir, mut dev, mut alloc) = setup(100);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    tree.insert(&mut dev, &mut alloc, b"key".to_vec(), b"old".to_vec()).unwrap();
+    tree.insert(&mut dev, &mut alloc, b"key".to_vec(), b"new".to_vec()).unwrap();
+
+    assert_eq!(tree.search(&mut dev, b"key").unwrap(), Some(b"new".to_vec()));
+}
+
+#[test]
+fn delete_from_leaf() {
+    let (_dir, mut dev, mut alloc) = setup(100);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    tree.insert(&mut dev, &mut alloc, b"a".to_vec(), b"1".to_vec()).unwrap();
+    tree.insert(&mut dev, &mut alloc, b"b".to_vec(), b"2".to_vec()).unwrap();
+
+    let val = tree.delete(&mut dev, &mut alloc, b"a").unwrap();
+    assert_eq!(val, Some(b"1".to_vec()));
+    assert!(tree.search(&mut dev, b"a").unwrap().is_none());
+    assert_eq!(tree.search(&mut dev, b"b").unwrap(), Some(b"2".to_vec()));
+}
+
+#[test]
+fn delete_nonexistent() {
+    let (_dir, mut dev, mut alloc) = setup(100);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    tree.insert(&mut dev, &mut alloc, b"a".to_vec(), b"1".to_vec()).unwrap();
+
+    let val = tree.delete(&mut dev, &mut alloc, b"z").unwrap();
+    assert_eq!(val, None);
+}
+
+#[test]
+fn delete_last_key_empties_tree() {
+    let (_dir, mut dev, mut alloc) = setup(100);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    tree.insert(&mut dev, &mut alloc, b"only".to_vec(), b"1".to_vec()).unwrap();
+
+    tree.delete(&mut dev, &mut alloc, b"only").unwrap();
+    assert!(tree.is_empty());
+}
+
+#[test]
+fn node_serialization_roundtrip_leaf() {
+    let mut node = BTreeNode::new_leaf();
+    node.leaf_insert(b"hello".to_vec(), b"world".to_vec());
+    node.leaf_insert(b"foo".to_vec(), b"bar".to_vec());
+
+    let block = node.to_block().unwrap();
+    let restored = BTreeNode::from_block(&block, 0).unwrap();
+
+    assert!(restored.is_leaf);
+    assert_eq!(restored.num_keys(), 2);
+    assert_eq!(restored.keys[0], b"foo");
+    assert_eq!(restored.values[0], b"bar");
+    assert_eq!(restored.keys[1], b"hello");
+    assert_eq!(restored.values[1], b"world");
+}
+
+#[test]
+fn many_inserts_triggers_split() {
+    let (_dir, mut dev, mut alloc) = setup(500);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+
+    // Insert enough entries to force at least one split.
+    // With 4096-byte blocks and ~20 byte keys+values, a leaf holds ~200 entries.
+    for i in 0..300u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        let val = format!("val_{:05}", i).into_bytes();
+        tree.insert(&mut dev, &mut alloc, key, val).unwrap();
+    }
+
+    // Verify all entries are findable
+    for i in 0..300u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        let val = format!("val_{:05}", i).into_bytes();
+        let result = tree.search(&mut dev, &key).unwrap();
+        assert_eq!(result, Some(val), "missing key_{:05}", i);
+    }
+}
+
+#[test]
+fn for_each_no_duplicates_after_splits() {
+    let (_dir, mut dev, mut alloc) = setup(500);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    let count = 300u32;
+
+    for i in 0..count {
+        let key = format!("key_{:05}", i).into_bytes();
+        let val = format!("val_{:05}", i).into_bytes();
+        tree.insert(&mut dev, &mut alloc, key, val).unwrap();
+    }
+
+    // for_each must visit exactly `count` entries — no duplicates from
+    // internal node separator keys (B+ tree: all data in leaves).
+    let mut entries = Vec::new();
+    tree.for_each(&mut dev, |k, v| {
+        entries.push((k.to_vec(), v.to_vec()));
+        true
+    }).unwrap();
+
+    assert_eq!(entries.len(), count as usize,
+        "expected {} entries, got {} (duplicates from internal nodes?)",
+        count, entries.len());
+
+    // Verify sorted order and correct values.
+    for i in 0..count as usize {
+        let expected_key = format!("key_{:05}", i).into_bytes();
+        let expected_val = format!("val_{:05}", i).into_bytes();
+        assert_eq!(entries[i].0, expected_key, "wrong key at position {}", i);
+        assert_eq!(entries[i].1, expected_val, "wrong value at position {}", i);
+    }
+}
+
+#[test]
+fn for_each_early_stop_across_splits() {
+    let (_dir, mut dev, mut alloc) = setup(500);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    for i in 0..300u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        let val = format!("val_{:05}", i).into_bytes();
+        tree.insert(&mut dev, &mut alloc, key, val).unwrap();
+    }
+
+    // Stop after collecting 5 entries.
+    let mut entries = Vec::new();
+    tree.for_each(&mut dev, |k, _v| {
+        entries.push(k.to_vec());
+        entries.len() < 5
+    }).unwrap();
+
+    assert_eq!(entries.len(), 5);
+    // Must be the first 5 in sorted order.
+    for i in 0..5 {
+        let expected = format!("key_{:05}", i).into_bytes();
+        assert_eq!(entries[i], expected);
+    }
+}
+
+#[test]
+fn checksum_roundtrip_leaf() {
+    // A node serialized with to_block includes valid Fletcher-64.
+    // from_block must accept it without error.
+    let mut node = BTreeNode::new_leaf();
+    node.leaf_insert(b"k1".to_vec(), b"v1".to_vec());
+    node.leaf_insert(b"k2".to_vec(), b"v2".to_vec());
+
+    let block = node.to_block().unwrap();
+
+    // Verify checksum is non-zero (real checksum, not padding)
+    let stored = u64::from_le_bytes([
+        block[BLOCK_SIZE - 8], block[BLOCK_SIZE - 7],
+        block[BLOCK_SIZE - 6], block[BLOCK_SIZE - 5],
+        block[BLOCK_SIZE - 4], block[BLOCK_SIZE - 3],
+        block[BLOCK_SIZE - 2], block[BLOCK_SIZE - 1],
+    ]);
+    assert_ne!(stored, 0, "fletcher64 should be non-zero for valid node");
+
+    // from_block must succeed
+    let restored = BTreeNode::from_block(&block, 42).unwrap();
+    assert_eq!(restored.num_keys(), 2);
+}
+
+#[test]
+fn checksum_detects_corruption() {
+    // Corrupt a single byte in the node data — Fletcher-64 must catch it.
+    let mut node = BTreeNode::new_leaf();
+    node.leaf_insert(b"key".to_vec(), b"value".to_vec());
+
+    let mut block = node.to_block().unwrap();
+
+    // Flip a bit in the value area (byte 20-ish)
+    block[20] ^= 0x01;
+
+    let result = BTreeNode::from_block(&block, 99);
+    match result {
+        Err(BTreeError::ChecksumMismatch { addr, .. }) => {
+            assert_eq!(addr, 99, "error must report correct block address");
+        }
+        Err(e) => panic!("expected ChecksumMismatch, got: {}", e),
+        Ok(_) => panic!("corrupted block should not parse successfully"),
+    }
+}
+
+#[test]
+fn checksum_detects_zeroed_footer() {
+    // A legacy block with zero checksum footer must fail verification.
+    let mut node = BTreeNode::new_leaf();
+    node.leaf_insert(b"test".to_vec(), b"data".to_vec());
+
+    let mut block = node.to_block().unwrap();
+
+    // Zero out the Fletcher-64 footer (simulates legacy/unprotected node)
+    for i in 0..8 {
+        block[BLOCK_SIZE - 8 + i] = 0;
+    }
+
+    assert!(BTreeNode::from_block(&block, 0).is_err());
+}
+
+#[test]
+fn checksum_survives_tree_operations() {
+    // Full tree with splits — every node read must pass Fletcher-64 verification.
+    let (_dir, mut dev, mut alloc) = setup(500);
+    reserve_metadata(&mut alloc, 4);
+
+    let mut tree = BTree::new();
+    for i in 0..300u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        let val = format!("val_{:05}", i).into_bytes();
+        tree.insert(&mut dev, &mut alloc, key, val).unwrap();
+    }
+
+    // Every search traverses internal + leaf nodes — all checksums verified
+    for i in 0..300u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        let val = format!("val_{:05}", i).into_bytes();
+        assert_eq!(tree.search(&mut dev, &key).unwrap(), Some(val));
+    }
+
+    // Deletion also reads nodes with checksum verification
+    for i in 0..50u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        assert!(tree.delete(&mut dev, &mut alloc, &key).unwrap().is_some());
+    }
+
+    // Verify remaining entries still accessible (checksums intact after CoW)
+    for i in 50..300u32 {
+        let key = format!("key_{:05}", i).into_bytes();
+        assert!(tree.search(&mut dev, &key).unwrap().is_some());
+    }
+}
+
+// ── B2: Key ordering validation tests ───────────────────────────────
+
+#[test]
+fn validate_ordering_detects_unsorted_keys() {
+    let mut node = BTreeNode::new_leaf();
+    node.keys = vec![b"bravo".to_vec(), b"alpha".to_vec()];
+    node.values = vec![b"2".to_vec(), b"1".to_vec()];
+
+    match node.validate_ordering(42) {
+        Err(BTreeError::KeyOrderingViolation { addr: 42, index: 0 }) => {}
+        other => panic!("expected KeyOrderingViolation at index 0, got: {:?}", other),
+    }
+}
+
+#[test]
+fn validate_ordering_detects_duplicate_keys() {
+    let mut node = BTreeNode::new_leaf();
+    node.keys = vec![b"same".to_vec(), b"same".to_vec()];
+    node.values = vec![b"1".to_vec(), b"2".to_vec()];
+
+    assert!(matches!(
+        node.validate_ordering(10),
+        Err(BTreeError::KeyOrderingViolation { .. })
+    ));
+}
+
+#[test]
+fn validate_ordering_detects_child_count_mismatch() {
+    let mut node = BTreeNode::new_internal();
+    node.keys = vec![b"mid".to_vec()];
+    node.children = vec![1, 2, 3]; // should be 2 for 1 key
+
+    match node.validate_ordering(5) {
+        Err(BTreeError::ChildCountMismatch { addr: 5, keys: 1, children: 3 }) => {}
+        other => panic!("expected ChildCountMismatch, got: {:?}", other),
+    }
+}
+
+#[test]
+fn validate_ordering_accepts_sorted_node() {
+    let mut node = BTreeNode::new_leaf();
+    node.leaf_insert(b"alpha".to_vec(), b"1".to_vec());
+    node.leaf_insert(b"bravo".to_vec(), b"2".to_vec());
+    node.leaf_insert(b"charlie".to_vec(), b"3".to_vec());
+
+    assert!(node.validate_ordering(0).is_ok());
+}
+
+// ── Corruption robustness ───────────────────────────────────────────
+
+/// A child pointer looping back to its own node must be an error, not a
+/// spin (search) or a stack overflow (walk). Both are unrecoverable in a
+/// FUSE worker: the first wedges the mount, the second SIGSEGVs the process.
+#[test]
+fn cyclic_child_pointer_is_rejected() {
+    let (_dir, dev, mut alloc) = setup(100);
+    reserve_metadata(&mut alloc, 4);
+
+    // Internal node at `addr` whose leftmost child is itself.
+    let mut node = BTreeNode::new_internal();
+    node.keys = vec![b"mid".to_vec()];
+    let addr = alloc.alloc().unwrap();
+    node.children = vec![addr, addr];
+    dev.write_block(addr, &node.to_block().unwrap()).unwrap();
+
+    let mut tree = BTree::new();
+    tree.root = addr;
+
+    assert!(tree.search(&dev, b"anything").is_err(), "search must not spin");
+    assert!(tree.for_each(&dev, |_, _| true).is_err(), "for_each must not recurse forever");
+    let mut blocks = Vec::new();
+    assert!(tree.walk_all(&dev, &mut blocks, |_, _| Ok(())).is_err(), "walk_all must not recurse forever");
+}
+
+/// A corrupt entry count must be rejected before it drives an allocation:
+/// num_keys = u32::MAX reserves ~96 GB and aborts the process.
+#[test]
+fn bogus_num_keys_is_rejected() {
+    let mut buf = crate::block::zero_block();
+    buf[0..4].copy_from_slice(&BTREE_MAGIC.to_le_bytes());
+    buf[4..8].copy_from_slice(&FLAG_LEAF.to_le_bytes());
+    buf[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let checksum = crate::checksum::fletcher64(&buf[..CHECKSUM_OFFSET]);
+    buf[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+
+    match BTreeNode::from_block(&buf, 0) {
+        Err(BTreeError::Format(msg)) => assert!(msg.contains("num_keys"), "got: {}", msg),
+        other => panic!("expected Format error, got {:?}", other),
+    }
+}

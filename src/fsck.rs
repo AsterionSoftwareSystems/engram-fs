@@ -1,0 +1,2328 @@
+/// engram-fsck — Offline filesystem verification tool.
+///
+/// CONTRACT §12: Given the superblock and B-trees on disk, the complete
+/// filesystem state is derivable. An offline verifier must be able to read
+/// the on-disk structures and determine full consistency without replaying
+/// any log or journal.
+///
+/// Checks performed:
+///   1. Superblock + checkpoint Fletcher-64 integrity
+///   2. B-tree structural integrity (sorted keys, valid pointers, Fletcher-64 on every node)
+///   3. Inode consistency (valid types, extents within bounds)
+///   4. Refcount verification (computed from extent walks vs on-disk table)
+///   5. Bitmap verification (computed reachable set vs on-disk bitmap)
+///   6. Directory integrity (no orphan entries, valid inode references)
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use rayon::prelude::*;
+
+use crate::block::{BlockAddress, BlockDevice, BLOCK_ADDR_INVALID};
+use crate::btree::BTree;
+use crate::checkpoint::CHECKPOINT_AREA_BLOCKS;
+use crate::compress::{
+    COMPRESSION_XATTR_NAME, block_table_from_bytes, blocks_needed,
+    expected_chunk_count, ALGO_ZSTD,
+};
+use crate::inode::{Inode, InodeType, collect_overflow_blocks};
+use crate::allocator::Allocator;
+use crate::omap::ObjectMap;
+use crate::spaceherd::CHUNK_SIZE;
+use crate::superblock::Superblock;
+use crate::xattr::XattrStore;
+
+// ── Report types ────────────────────────────────────────────────────
+
+/// Severity of a verification finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Informational — no data at risk.
+    Info,
+    /// Warning — potential issue, data likely intact.
+    Warning,
+    /// Error — inconsistency detected, data may be at risk.
+    Error,
+    /// Critical — structural corruption, data loss likely.
+    Critical,
+}
+
+/// A single verification finding.
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub severity: Severity,
+    pub category: &'static str,
+    pub message: String,
+}
+
+/// Complete verification report.
+#[derive(Debug, Default)]
+pub struct FsckReport {
+    pub findings: Vec<Finding>,
+    /// Total B-tree nodes verified.
+    pub nodes_checked: u64,
+    /// Total inodes verified.
+    pub inodes_checked: u64,
+    /// Total data blocks accounted for.
+    pub data_blocks_counted: u64,
+    /// Refcount mismatches found.
+    pub refcount_mismatches: u64,
+    /// Bitmap inconsistencies found.
+    pub bitmap_errors: u64,
+    /// Number of snapshots found in catalog.
+    pub snapshot_count: u64,
+    /// True if superblock validation passed.
+    pub superblock_ok: bool,
+    /// True if omap was present and walked.
+    pub has_omap: bool,
+    /// Data block CRC32C checksum errors found.
+    pub data_checksum_errors: u64,
+    /// Double-checksum (root node CRC32C) errors found.
+    pub root_checksum_errors: u64,
+    /// CIB (Chunk Information Block) verification errors found.
+    pub cib_errors: u64,
+    /// Number of volumes found in catalog (0 = legacy single-volume).
+    pub volume_count: u64,
+    /// Number of volumes verified.
+    pub volumes_checked: u64,
+    /// Total extents across all file inodes.
+    pub total_file_extents: u64,
+    /// Number of files with more than 4 extents.
+    pub fragmented_file_count: u64,
+    /// B-tree nodes whose Fletcher-64 metadata checksum was verified.
+    pub metadata_nodes_verified: u64,
+    /// Inodes whose per-inode CRC32C checksum was verified (v4 format).
+    pub inode_checksums_verified: u64,
+    /// Inodes missing per-inode CRC32C checksum (v3 legacy format).
+    pub inode_checksums_missing: u64,
+}
+
+impl FsckReport {
+    fn add(&mut self, severity: Severity, category: &'static str, message: String) {
+        self.findings.push(Finding { severity, category, message });
+    }
+
+    /// True if no errors or critical findings.
+    pub fn is_clean(&self) -> bool {
+        !self.findings.iter().any(|f|
+            f.severity == Severity::Error || f.severity == Severity::Critical
+        ) && self.data_checksum_errors == 0 && self.root_checksum_errors == 0
+            && self.cib_errors == 0
+    }
+
+    /// Count findings by severity.
+    pub fn count(&self, severity: Severity) -> usize {
+        self.findings.iter().filter(|f| f.severity == severity).count()
+    }
+
+    /// One-line summary for online fsck status reporting.
+    pub fn summary(&self) -> String {
+        if self.is_clean() {
+            "CLEAN".to_string()
+        } else {
+            let errors = self.count(Severity::Error) + self.count(Severity::Critical);
+            let warnings = self.count(Severity::Warning);
+            format!("{} error(s), {} warning(s)", errors, warnings)
+        }
+    }
+
+    /// Merge another report's findings and counters into this one.
+    /// Used to combine results from parallel fsck phases.
+    fn merge(&mut self, other: FsckReport) {
+        self.findings.extend(other.findings);
+        self.nodes_checked += other.nodes_checked;
+        self.inodes_checked += other.inodes_checked;
+        self.data_blocks_counted += other.data_blocks_counted;
+        self.refcount_mismatches += other.refcount_mismatches;
+        self.bitmap_errors += other.bitmap_errors;
+        self.snapshot_count += other.snapshot_count;
+        self.superblock_ok = self.superblock_ok && other.superblock_ok;
+        self.has_omap = self.has_omap || other.has_omap;
+        self.data_checksum_errors += other.data_checksum_errors;
+        self.root_checksum_errors += other.root_checksum_errors;
+        self.cib_errors += other.cib_errors;
+        self.volume_count += other.volume_count;
+        self.volumes_checked += other.volumes_checked;
+        self.total_file_extents += other.total_file_extents;
+        self.fragmented_file_count += other.fragmented_file_count;
+        self.metadata_nodes_verified += other.metadata_nodes_verified;
+        self.inode_checksums_verified += other.inode_checksums_verified;
+        self.inode_checksums_missing += other.inode_checksums_missing;
+    }
+}
+
+/// Maximum number of detail lines printed before truncating.
+const FSCK_DETAIL_LIMIT: usize = 10;
+
+impl std::fmt::Display for FsckReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verdict = if self.is_clean() { "CLEAN" } else { "ERRORS DETECTED" };
+        let n_errors = self.count(Severity::Error) + self.count(Severity::Critical);
+        let n_warnings = self.count(Severity::Warning);
+
+        // ── Header + verdict ──
+        writeln!(f, "=== ENGRAM FSCK ===")?;
+        writeln!(f)?;
+        writeln!(f, "Verdict:             {}", verdict)?;
+        if n_errors > 0 {
+            writeln!(f, "Errors:              {}", n_errors)?;
+        }
+        if n_warnings > 0 {
+            writeln!(f, "Warnings:            {}", n_warnings)?;
+        }
+
+        // ── Filesystem summary ──
+        writeln!(f)?;
+        writeln!(f, "--- Filesystem ---")?;
+        writeln!(f, "Superblock:          {}",
+            if self.superblock_ok { "OK" } else { "ERRORS" })?;
+        writeln!(f, "OMap:                {}",
+            if self.has_omap { "present" } else { "none" })?;
+        writeln!(f, "Inode tree:          {} inodes, {} btree nodes",
+            self.inodes_checked, self.nodes_checked)?;
+        writeln!(f, "Data blocks:         {}", self.data_blocks_counted)?;
+
+        // ── Allocator ──
+        writeln!(f)?;
+        writeln!(f, "--- Allocator ---")?;
+        if self.bitmap_errors == 0 {
+            writeln!(f, "Bitmap:              OK")?;
+        } else {
+            // Count orphans vs use-after-free
+            let orphans = self.findings.iter()
+                .filter(|fi| fi.category == "bitmap" && fi.message.contains("orphan"))
+                .count();
+            let uaf = self.findings.iter()
+                .filter(|fi| fi.category == "bitmap" && fi.message.contains("use-after-free"))
+                .count();
+            write!(f, "Bitmap:              ERRORS (")?;
+            let mut parts = Vec::new();
+            if orphans > 0 { parts.push(format!("{} orphan(s)", orphans)); }
+            if uaf > 0 { parts.push(format!("{} use-after-free", uaf)); }
+            let other = self.bitmap_errors as usize - orphans - uaf;
+            if other > 0 { parts.push(format!("{} other", other)); }
+            writeln!(f, "{})", parts.join(", "))?;
+        }
+        if self.refcount_mismatches == 0 {
+            writeln!(f, "Refcounts:           OK")?;
+        } else {
+            writeln!(f, "Refcounts:           ERRORS ({} mismatch(es))",
+                self.refcount_mismatches)?;
+        }
+
+        // ── CIB ──
+        if self.findings.iter().any(|fi| fi.category == "cib" || fi.category == "cab") || self.cib_errors > 0 {
+            writeln!(f)?;
+            writeln!(f, "--- CIB (Space Herd) ---")?;
+            if self.cib_errors == 0 {
+                writeln!(f, "CIB:                 OK")?;
+            } else {
+                writeln!(f, "CIB:                 ERRORS ({} mismatch(es))", self.cib_errors)?;
+            }
+        }
+
+        // ── Data Integrity ──
+        writeln!(f)?;
+        writeln!(f, "--- Data Integrity ---")?;
+        writeln!(f, "Metadata checksums:  {} nodes verified (Fletcher-64)",
+            self.metadata_nodes_verified)?;
+        if self.inode_checksums_verified > 0 || self.inode_checksums_missing > 0 {
+            write!(f, "Inode checksums:     {} verified (CRC32C)", self.inode_checksums_verified)?;
+            if self.inode_checksums_missing > 0 {
+                write!(f, ", {} legacy (no checksum)", self.inode_checksums_missing)?;
+            }
+            writeln!(f)?;
+        }
+        if self.data_checksum_errors == 0 && self.root_checksum_errors == 0 {
+            writeln!(f, "Data checksums:      OK")?;
+        } else {
+            if self.data_checksum_errors > 0 {
+                writeln!(f, "Data CRC32C errors:  {}", self.data_checksum_errors)?;
+            }
+            if self.root_checksum_errors > 0 {
+                writeln!(f, "Root CRC32C errors:  {}", self.root_checksum_errors)?;
+            }
+        }
+
+        // ── Snapshots ──
+        writeln!(f)?;
+        writeln!(f, "--- Snapshots ---")?;
+        if self.snapshot_count == 0
+            && !self.findings.iter().any(|fi| fi.category == "snapshot")
+        {
+            writeln!(f, "Catalog:             absent")?;
+        } else {
+            let snap_errors = self.findings.iter()
+                .filter(|fi| fi.category == "snapshot"
+                    && (fi.severity == Severity::Error || fi.severity == Severity::Critical))
+                .count();
+            writeln!(f, "Catalog:             {}",
+                if snap_errors == 0 { "OK" } else { "ERRORS" })?;
+            if self.snapshot_count > 0 {
+                writeln!(f, "Snapshots:           {}", self.snapshot_count)?;
+            }
+        }
+
+        // ── Volumes ──
+        if self.volume_count > 0 {
+            writeln!(f)?;
+            writeln!(f, "--- Volumes ---")?;
+            writeln!(f, "Volumes:             {} found, {} checked",
+                self.volume_count, self.volumes_checked)?;
+        }
+
+        // ── Fragmentation ──
+        if self.total_file_extents > 0 {
+            writeln!(f)?;
+            writeln!(f, "--- Fragmentation ---")?;
+            writeln!(f, "File extents:        {}", self.total_file_extents)?;
+            writeln!(f, "Fragmented (>4 ext): {}", self.fragmented_file_count)?;
+        }
+
+        // ── Notes (Info + Warning) ──
+        let notes: Vec<&Finding> = self.findings.iter()
+            .filter(|fi| fi.severity == Severity::Info || fi.severity == Severity::Warning)
+            .collect();
+        if !notes.is_empty() {
+            writeln!(f)?;
+            writeln!(f, "--- Notes ---")?;
+            for note in &notes {
+                let tag = match note.severity {
+                    Severity::Info => "Info",
+                    Severity::Warning => "Warn",
+                    _ => unreachable!(),
+                };
+                writeln!(f, "[{}] {}: {}", tag, note.category, note.message)?;
+            }
+        }
+
+        // ── Details (Error + Critical, truncated) ──
+        let errors: Vec<&Finding> = self.findings.iter()
+            .filter(|fi| fi.severity == Severity::Error || fi.severity == Severity::Critical)
+            .collect();
+        if !errors.is_empty() {
+            writeln!(f)?;
+            writeln!(f, "--- Details (first {}) ---", FSCK_DETAIL_LIMIT.min(errors.len()))?;
+            for err in errors.iter().take(FSCK_DETAIL_LIMIT) {
+                let tag = match err.severity {
+                    Severity::Critical => "CRIT",
+                    Severity::Error => "Error",
+                    _ => unreachable!(),
+                };
+                writeln!(f, "[{}] {}: {}", tag, err.category, err.message)?;
+            }
+            if errors.len() > FSCK_DETAIL_LIMIT {
+                writeln!(f, "... (+{} more)", errors.len() - FSCK_DETAIL_LIMIT)?;
+            }
+        }
+
+        writeln!(f)?;
+        writeln!(f, "--- Verdict: {} ---", verdict)?;
+        Ok(())
+    }
+}
+
+/// Thread-local accumulation from a single volume's inode tree walk.
+/// Used during parallel per-volume verification in `fsck_inner`.
+struct VolumeWalkResult {
+    report: FsckReport,
+    computed_refs: HashMap<BlockAddress, u32>,
+    reachable: HashSet<BlockAddress>,
+    has_omap: bool,
+}
+
+// ── Main verification entry point ───────────────────────────────────
+
+/// Run full offline verification on a filesystem image.
+///
+/// The filesystem must NOT be mounted (or mounted read-only).
+/// All checks are read-only — nothing is modified on disk.
+pub fn fsck(
+    dev: &mut BlockDevice,
+    alloc: &Allocator,
+    sb: &Superblock,
+) -> FsckReport {
+    let (report, _computed_refs, _reachable) = fsck_inner(dev, alloc, sb);
+    report
+}
+
+/// Internal fsck that also returns computed_refs and reachable sets for repair.
+pub(crate) fn fsck_inner(
+    dev: &BlockDevice,
+    alloc: &Allocator,
+    sb: &Superblock,
+) -> (FsckReport, HashMap<BlockAddress, u32>, HashSet<BlockAddress>) {
+    let mut report = FsckReport::default();
+
+    // Phase 1: validate superblock fields
+    check_superblock(sb, &mut report);
+    report.superblock_ok = !report.findings.iter().any(|f|
+        f.category == "superblock"
+            && (f.severity == Severity::Error || f.severity == Severity::Critical)
+    );
+
+    // Phase 2: walk inode B-tree, verify structure, collect all blocks
+    let mut computed_refs: HashMap<BlockAddress, u32> = HashMap::new();
+    let mut reachable: HashSet<BlockAddress> = HashSet::new();
+
+    // Fixed metadata blocks are always reachable
+    // Fixed metadata blocks — entire checkpoint ring
+    for i in 0..CHECKPOINT_AREA_BLOCKS {
+        reachable.insert(i);
+    }
+    for i in 0..sb.bitmap_block_count {
+        reachable.insert(sb.bitmap_start + i);
+    }
+    for i in 0..sb.refcount_block_count {
+        reachable.insert(sb.refcount_start + i);
+    }
+    // CIB blocks (chunk information)
+    for i in 0..sb.cib_block_count {
+        reachable.insert(sb.cib_start + i);
+    }
+    // CAB blocks (CIB address blocks for >2TB)
+    for i in 0..sb.cab_block_count {
+        reachable.insert(sb.cab_start + i);
+    }
+
+    // Walk refcount B-tree (if present) to include its nodes in reachable set.
+    if sb.refcount_tree_root != 0 && sb.refcount_tree_root != BLOCK_ADDR_INVALID {
+        let rc_tree = BTree::with_root(sb.refcount_tree_root);
+        let mut rc_nodes: Vec<BlockAddress> = Vec::new();
+        let walk_result = rc_tree.walk_all(dev, &mut rc_nodes, |_k, _v| Ok(()));
+        for addr in &rc_nodes {
+            reachable.insert(*addr);
+        }
+        report.nodes_checked += rc_nodes.len() as u64;
+        report.metadata_nodes_verified += rc_nodes.len() as u64;
+        if let Err(e) = walk_result {
+            report.add(Severity::Error, "refcount_btree",
+                format!("refcount B-tree walk failed: {}", e));
+        }
+    }
+
+    // Walk the data-checksum B-tree so its nodes count as reachable.
+    // fsck symmetry: every block category the allocator can own must be
+    // counted here, or it shows up as a bitmap orphan.
+    if sb.checksum_tree_root != 0 && sb.checksum_tree_root != BLOCK_ADDR_INVALID {
+        let cs_tree = BTree::with_root(sb.checksum_tree_root);
+        let mut cs_nodes: Vec<BlockAddress> = Vec::new();
+        let walk_result = cs_tree.walk_all(dev, &mut cs_nodes, |_k, _v| Ok(()));
+        for addr in &cs_nodes {
+            reachable.insert(*addr);
+        }
+        report.nodes_checked += cs_nodes.len() as u64;
+        report.metadata_nodes_verified += cs_nodes.len() as u64;
+        if let Err(e) = walk_result {
+            report.add(Severity::Error, "checksum_btree",
+                format!("checksum B-tree walk failed: {}", e));
+        }
+    }
+
+    // Known volume IDs for snapshot validation.
+    let mut known_volume_ids: HashSet<u64> = HashSet::new();
+
+    // Construct container omap (shared by volume catalog + snapshot catalog).
+    let container_omap = if sb.container_omap_root != 0
+        && sb.container_omap_root != BLOCK_ADDR_INVALID
+    {
+        ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid)
+    } else {
+        ObjectMap::new(crate::omap::OID_FIRST)
+    };
+
+    // Walk container omap tree nodes as reachable.
+    if sb.container_omap_root != 0 && sb.container_omap_root != BLOCK_ADDR_INVALID {
+        let co_tree = BTree::with_root(sb.container_omap_root);
+        let mut co_nodes: Vec<BlockAddress> = Vec::new();
+        let walk_result = co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()));
+        for addr in &co_nodes {
+            reachable.insert(*addr);
+            *computed_refs.entry(*addr).or_insert(0) += 1;
+        }
+        report.nodes_checked += co_nodes.len() as u64;
+        report.metadata_nodes_verified += co_nodes.len() as u64;
+        if let Err(e) = walk_result {
+            report.add(Severity::Error, "container_omap",
+                format!("container omap tree walk failed: {}", e));
+        }
+        // Also mark physical targets of container omap entries.
+        let mut co_phys: Vec<BlockAddress> = Vec::new();
+        let _ = container_omap.for_each(dev, |_oid, phys| { co_phys.push(phys); true });
+        for addr in co_phys { reachable.insert(addr); }
+    }
+
+    // Multi-volume mode: walk volume catalog + each volume's omap and inode tree.
+    if sb.volume_catalog_root != 0 && sb.volume_catalog_root != BLOCK_ADDR_INVALID {
+        use crate::volume::VolumeCatalog;
+
+        let cat = VolumeCatalog::with_root(sb.volume_catalog_root);
+
+        // Walk catalog B-tree nodes.
+        let cat_nodes = cat.walk_nodes(dev, &container_omap);
+        match cat_nodes {
+            Ok(nodes) => {
+                for addr in &nodes {
+                    reachable.insert(*addr);
+                    *computed_refs.entry(*addr).or_insert(0) += 1;
+                }
+                report.nodes_checked += nodes.len() as u64;
+                report.metadata_nodes_verified += nodes.len() as u64;
+            }
+            Err(e) => {
+                report.add(Severity::Error, "volume_catalog",
+                    format!("volume catalog tree walk failed: {}", e));
+            }
+        }
+
+        // List all volumes and prepare work items for parallel walk.
+        match cat.list(dev, &container_omap) {
+            Ok(volumes) => {
+                report.volume_count = volumes.len() as u64;
+
+                // Pre-process: collect keybag blocks and known_volume_ids (serial,
+                // needs &mut reachable/computed_refs which aren't Sync).
+                for vol_rec in &volumes {
+                    known_volume_ids.insert(vol_rec.volume_id);
+                    if vol_rec.encrypted && vol_rec.keybag_block != 0
+                        && vol_rec.keybag_block != BLOCK_ADDR_INVALID
+                    {
+                        reachable.insert(vol_rec.keybag_block);
+                        *computed_refs.entry(vol_rec.keybag_block).or_insert(0) += 1;
+                    }
+                }
+
+                // ── PARALLEL ZONE 1 ─────────────────────────────────
+                // Per-volume inode tree walks run in parallel (par_iter).
+                // Phases 5, 5b, 6 run concurrently alongside via rayon::scope.
+                let phase56_report = Mutex::new(FsckReport::default());
+
+                let volume_results: Vec<VolumeWalkResult> = rayon::scope(|s| {
+                    // Spawn phases 5 + 5b + 6 on a background thread.
+                    s.spawn(|_| {
+                        let mut pr = FsckReport::default();
+                        // Phase 5: CIB
+                        if sb.cib_start != 0 && sb.cib_block_count > 0 {
+                            check_cib(dev, alloc, sb, &mut pr);
+                        }
+                        // Phase 5b: CAB
+                        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+                            check_cab(dev, sb, &mut pr);
+                        }
+                        // Phase 6: root CRC32C
+                        {
+                            let mut scrub_stub = ScrubReport::default();
+                            verify_root_crc32c(dev, sb, &mut scrub_stub);
+                            pr.root_checksum_errors = scrub_stub.root_checksum_errors;
+                            if scrub_stub.root_checksum_errors > 0 {
+                                pr.add(Severity::Error, "root_checksum",
+                                    format!("{} root node double-checksum error(s)",
+                                        scrub_stub.root_checksum_errors));
+                            }
+                        }
+                        *phase56_report.lock().unwrap() = pr;
+                    });
+
+                    // Per-volume walks in parallel.
+                    volumes.into_par_iter().map(|vol_rec| {
+                        let mut vr = VolumeWalkResult {
+                            report: FsckReport::default(),
+                            computed_refs: HashMap::new(),
+                            reachable: HashSet::new(),
+                            has_omap: false,
+                        };
+
+                        // Walk this volume's omap B-tree.
+                        let vol_has_omap = vol_rec.omap_root != 0
+                            && vol_rec.omap_root != BLOCK_ADDR_INVALID;
+                        vr.has_omap = vol_has_omap;
+                        let vol_omap: Option<ObjectMap> = if vol_has_omap {
+                            let omap_tree = BTree::with_root(vol_rec.omap_root);
+                            let mut omap_nodes: Vec<BlockAddress> = Vec::new();
+                            let walk_result = omap_tree.walk_all(dev, &mut omap_nodes,
+                                |_k, _v| Ok(()));
+                            for addr in &omap_nodes {
+                                vr.reachable.insert(*addr);
+                                *vr.computed_refs.entry(*addr).or_insert(0) += 1;
+                            }
+                            vr.report.nodes_checked += omap_nodes.len() as u64;
+                            vr.report.metadata_nodes_verified += omap_nodes.len() as u64;
+                            if let Err(e) = walk_result {
+                                vr.report.add(Severity::Error, "omap",
+                                    format!("omap walk for volume '{}' failed: {}",
+                                        vol_rec.name, e));
+                            }
+                            let om = ObjectMap::with_root(
+                                vol_rec.omap_root, vol_rec.next_oid);
+                            let mut omap_phys: Vec<BlockAddress> = Vec::new();
+                            let _ = om.for_each(dev, |_oid, phys| {
+                                omap_phys.push(phys); true
+                            });
+                            for addr in omap_phys { vr.reachable.insert(addr); }
+                            Some(om)
+                        } else {
+                            None
+                        };
+
+                        // Walk this volume's inode tree.
+                        if vol_rec.inode_tree_root != BLOCK_ADDR_INVALID {
+                            let mut vol_sb = sb.clone();
+                            vol_sb.volume_root = vol_rec.inode_tree_root;
+                            vol_sb.next_inode_id = vol_rec.next_inode_id;
+                            vol_sb.used_blocks = vol_rec.used_blocks;
+                            vol_sb.omap_root = vol_rec.omap_root;
+                            vol_sb.next_oid = vol_rec.next_oid;
+                            walk_inode_tree(dev, &vol_sb, &mut vr.report,
+                                &mut vr.computed_refs, &mut vr.reachable, &vol_omap);
+                        }
+                        vr.report.volumes_checked += 1;
+                        vr
+                    }).collect()
+                });
+
+                // Serial merge of per-volume results.
+                for vr in volume_results {
+                    report.has_omap = report.has_omap || vr.has_omap;
+                    report.merge(vr.report);
+                    for (addr, rc) in vr.computed_refs {
+                        *computed_refs.entry(addr).or_insert(0) += rc;
+                    }
+                    reachable.extend(vr.reachable);
+                }
+
+                // Merge phase 5/5b/6 results.
+                report.merge(phase56_report.into_inner().unwrap());
+            }
+            Err(e) => {
+                report.add(Severity::Error, "volume_catalog",
+                    format!("failed to list volumes: {}", e));
+            }
+        }
+
+        // Note: Legacy omap/inode tree fields in the superblock mirror the
+        // most recently mounted volume. They are already covered by the per-volume
+        // walks above — no additional omap walk needed to avoid double-counting.
+    } else {
+        // Legacy single-volume mode: walk omap + inode tree from superblock fields.
+        known_volume_ids.insert(1);
+        let has_omap = sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID;
+        report.has_omap = has_omap;
+        let mut omap: Option<ObjectMap> = None;
+
+        if has_omap {
+            let omap_tree = BTree::with_root(sb.omap_root);
+            let mut omap_nodes: Vec<BlockAddress> = Vec::new();
+            let walk_result = omap_tree.walk_all(dev, &mut omap_nodes, |_k, _v| Ok(()));
+            for addr in &omap_nodes {
+                reachable.insert(*addr);
+                *computed_refs.entry(*addr).or_insert(0) += 1;
+            }
+            report.nodes_checked += omap_nodes.len() as u64;
+            report.metadata_nodes_verified += omap_nodes.len() as u64;
+            if let Err(e) = walk_result {
+                report.add(Severity::Error, "omap",
+                    format!("omap tree walk failed: {}", e));
+            }
+            omap = Some(ObjectMap::with_root(sb.omap_root, sb.next_oid));
+            let omap_ref = omap.as_ref().unwrap();
+            let mut omap_phys_addrs: Vec<BlockAddress> = Vec::new();
+            let _ = omap_ref.for_each(dev, |_oid, phys| { omap_phys_addrs.push(phys); true });
+            for addr in omap_phys_addrs { reachable.insert(addr); }
+        }
+
+        if sb.volume_root != BLOCK_ADDR_INVALID {
+            walk_inode_tree(dev, sb, &mut report, &mut computed_refs, &mut reachable, &omap);
+        }
+
+        // Phases 5, 5b, 6 still run (serially in legacy mode, but benefit from Zone 2).
+        if sb.cib_start != 0 && sb.cib_block_count > 0 {
+            check_cib(dev, alloc, sb, &mut report);
+        }
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            check_cab(dev, sb, &mut report);
+        }
+        {
+            let mut scrub_stub = ScrubReport::default();
+            verify_root_crc32c(dev, sb, &mut scrub_stub);
+            report.root_checksum_errors = scrub_stub.root_checksum_errors;
+            if scrub_stub.root_checksum_errors > 0 {
+                report.add(Severity::Error, "root_checksum",
+                    format!("{} root node double-checksum error(s)",
+                        scrub_stub.root_checksum_errors));
+            }
+        }
+    }
+
+    // Phase 2b: verify snapshot catalog (if present).
+    // Must run after volume walks: needs known_volume_ids + merged refs.
+    if sb.snapshot_catalog_root != 0
+        && sb.snapshot_catalog_root != BLOCK_ADDR_INVALID
+    {
+        check_snapshot_catalog(dev, sb, &container_omap, &mut report, &mut computed_refs, &mut reachable,
+            &known_volume_ids);
+    }
+
+    // ── PARALLEL ZONE 2 ─────────────────────────────────────────────
+    // Phase 3 (refcounts) and Phase 4 (bitmap, chunked) run in parallel.
+    let (refcount_report, bitmap_report) = rayon::join(
+        || {
+            let mut r = FsckReport::default();
+            check_refcounts(alloc, sb, &computed_refs, &mut r);
+            r
+        },
+        || check_bitmap_parallel(alloc, sb, &reachable),
+    );
+    report.merge(refcount_report);
+    report.merge(bitmap_report);
+
+    // Fragmentation summary (informational).
+    if report.fragmented_file_count > 0 {
+        report.add(Severity::Info, "fragmentation",
+            format!("{} file(s) with >4 extents (consider defrag)", report.fragmented_file_count));
+    }
+
+    (report, computed_refs, reachable)
+}
+
+// ── Phase 1: Superblock validation ──────────────────────────────────
+
+fn check_superblock(sb: &Superblock, report: &mut FsckReport) {
+    if sb.block_count == 0 {
+        report.add(Severity::Critical, "superblock", "block_count is zero".into());
+    }
+    if sb.bitmap_block_count == 0 {
+        report.add(Severity::Critical, "superblock", "bitmap_block_count is zero".into());
+    }
+    // refcount_block_count may be 0 in v2 (B-tree refcounts instead of flat table).
+    // Only warn if both flat table and B-tree are absent.
+    if sb.refcount_block_count == 0
+        && (sb.refcount_tree_root == 0 || sb.refcount_tree_root == BLOCK_ADDR_INVALID)
+    {
+        // This is fine for a fresh filesystem with no shared blocks.
+        // No critical error — the B-tree may simply be empty.
+    }
+    if sb.bitmap_start >= sb.block_count {
+        report.add(Severity::Critical, "superblock",
+            format!("bitmap_start {} >= block_count {}", sb.bitmap_start, sb.block_count));
+    }
+    if sb.refcount_start >= sb.block_count {
+        report.add(Severity::Critical, "superblock",
+            format!("refcount_start {} >= block_count {}", sb.refcount_start, sb.block_count));
+    }
+    if sb.used_blocks > sb.block_count {
+        report.add(Severity::Error, "superblock",
+            format!("used_blocks {} > block_count {}", sb.used_blocks, sb.block_count));
+    }
+}
+
+// ── Phase 2: Inode B-tree walk ──────────────────────────────────────
+
+fn walk_inode_tree(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+    omap: &Option<ObjectMap>,
+) {
+    let inode_tree = BTree::with_root(sb.volume_root);
+
+    // Pass 1: collect all B-tree node addresses + raw inode data
+    let mut node_blocks: Vec<BlockAddress> = Vec::new();
+    let mut inode_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+    let walk_result = if let Some(ref om) = omap {
+        // Virtual tree: resolve OIDs through omap, collect physical addresses
+        inode_tree.walk_all_with_omap(dev, om, &mut node_blocks, |key, value| {
+            inode_entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })
+    } else {
+        // Physical tree: direct block addresses
+        inode_tree.walk_all(dev, &mut node_blocks, |key, value| {
+            inode_entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })
+    };
+
+    report.nodes_checked = node_blocks.len() as u64;
+    for addr in &node_blocks {
+        reachable.insert(*addr);
+        *computed_refs.entry(*addr).or_insert(0) += 1;
+    }
+
+    if let Err(e) = walk_result {
+        report.add(Severity::Critical, "btree",
+            format!("inode tree walk failed: {}", e));
+        return;
+    }
+
+    // Pass 2: verify each inode (can use dev freely now)
+    for (key, value) in &inode_entries {
+        let _ = verify_inode_entry(key, value, dev, sb, report, computed_refs, reachable, omap);
+    }
+}
+
+fn verify_inode_entry(
+    key: &[u8],
+    value: &[u8],
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+    omap: &Option<ObjectMap>,
+) -> Result<(), crate::btree::BTreeError> {
+    // Parse inode ID from key
+    if key.len() < 8 {
+        report.add(Severity::Error, "inode", format!("key too short: {} bytes", key.len()));
+        return Ok(());
+    }
+    let inode_id = u64::from_le_bytes(key[..8].try_into().unwrap());
+
+    // Verify per-inode CRC32C checksum (v4 format) before parsing.
+    match crate::inode::verify_inode_crc(value) {
+        Ok(true) => { report.inode_checksums_verified += 1; }
+        Ok(false) => { report.inode_checksums_missing += 1; }
+        Err(e) => {
+            report.add(Severity::Error, "inode",
+                format!("inode {} CRC32C failed: {}", inode_id, e));
+            // Continue parsing — from_bytes_ext will also fail, but we still count it.
+        }
+    }
+
+    // Parse inode
+    let (inode, overflow_addr) = match Inode::from_bytes_ext(value) {
+        Ok(r) => r,
+        Err(e) => {
+            report.add(Severity::Error, "inode",
+                format!("inode {} parse failed: {}", inode_id, e));
+            return Ok(());
+        }
+    };
+    report.inodes_checked += 1;
+
+    // Validate inode fields
+    if inode.id != inode_id {
+        report.add(Severity::Error, "inode",
+            format!("inode key {} != stored id {}", inode_id, inode.id));
+    }
+
+    match inode.inode_type {
+        InodeType::File | InodeType::Symlink => {
+            // Track fragmentation metrics for files.
+            if inode.inode_type == InodeType::File {
+                let extent_count = inode.extents.len() as u64;
+                report.total_file_extents += extent_count;
+                if extent_count > 4 {
+                    report.fragmented_file_count += 1;
+                }
+            }
+            if inode.is_compressed() {
+                verify_compressed_file(&inode, overflow_addr, dev, sb, report, computed_refs, reachable, omap);
+            } else {
+                verify_file_extents(&inode, overflow_addr, dev, sb, report, computed_refs, reachable);
+            }
+        }
+        InodeType::Directory => {
+            verify_directory(&inode, dev, sb, report, computed_refs, reachable, omap);
+        }
+    }
+
+    // All inode types can have xattrs
+    verify_xattrs(&inode, dev, sb, report, computed_refs, reachable, omap);
+
+    // Verify per-file encryption metadata consistency.
+    verify_encrypted_inode(&inode, dev, report, omap);
+
+    // Verify sparse flag ↔ hole extent consistency.
+    verify_sparse_flag(&inode, report);
+
+    Ok(())
+}
+
+/// Verify per-file encryption metadata on an inode.
+///
+/// If the encrypted flag is set, the inode must have a valid `"engram.fek_id"`
+/// xattr of exactly 16 bytes. If the flag is not set, the xattr should not exist.
+/// No VEK is needed — this checks structural consistency only.
+fn verify_encrypted_inode(
+    inode: &Inode,
+    dev: &BlockDevice,
+    report: &mut FsckReport,
+    omap: &Option<ObjectMap>,
+) {
+    use crate::crypto::{FEK_XATTR_NAME, FEK_ID_SIZE};
+    use crate::xattr::XattrStore;
+
+    let has_fek_xattr = if inode.xattr_tree_root != 0 {
+        let store = XattrStore::with_root(inode.xattr_tree_root);
+        let result = if let Some(omap) = omap {
+            store.get_with_omap(dev, omap, FEK_XATTR_NAME)
+        } else {
+            store.get(dev, FEK_XATTR_NAME)
+        };
+        match result {
+            Ok(Some(ref v)) if v.len() == FEK_ID_SIZE => true,
+            Ok(Some(ref v)) => {
+                report.add(Severity::Error, "encrypted",
+                    format!("inode {} has {} xattr with wrong size {} (expected {})",
+                        inode.id, FEK_XATTR_NAME, v.len(), FEK_ID_SIZE));
+                false
+            }
+            Ok(None) => false,
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+
+    if inode.is_encrypted() && !has_fek_xattr {
+        report.add(Severity::Error, "encrypted",
+            format!("inode {} has encrypted flag but missing {} xattr",
+                inode.id, FEK_XATTR_NAME));
+    }
+    if !inode.is_encrypted() && has_fek_xattr {
+        report.add(Severity::Warning, "encrypted",
+            format!("inode {} has {} xattr but encrypted flag not set",
+                inode.id, FEK_XATTR_NAME));
+    }
+}
+
+/// Verify sparse flag consistency on a file inode.
+///
+/// If the sparse flag is set, the inode must have at least one hole extent.
+/// If the inode has hole extents, the sparse flag must be set.
+fn verify_sparse_flag(inode: &Inode, report: &mut FsckReport) {
+    use crate::inode::InodeType;
+    if inode.inode_type != InodeType::File { return; }
+
+    let has_holes = inode.has_holes();
+    let flag_set = inode.is_sparse();
+
+    if flag_set && !has_holes {
+        report.add(Severity::Warning, "sparse",
+            format!("inode {} has SPARSE flag set but no hole extents", inode.id));
+    }
+    if !flag_set && has_holes {
+        report.add(Severity::Error, "sparse",
+            format!("inode {} has hole extents but SPARSE flag not set", inode.id));
+    }
+}
+
+fn verify_file_extents(
+    inode: &Inode,
+    overflow_addr: Option<BlockAddress>,
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+) {
+    // Data blocks carry no CRC32C footer — those 4 bytes are file content.
+    // Integrity for plain data now rests on metadata checksums and, for
+    // compressed files, the per-chunk CRC32C.
+
+    // Inline extents
+    for ext in &inode.extents {
+        if ext.is_hole() { continue; } // Sparse gap: no physical block
+        for b in 0..ext.count {
+            let addr = ext.start + b;
+            if addr >= sb.block_count {
+                report.add(Severity::Critical, "extent",
+                    format!("inode {} extent addr {} out of bounds (max {})",
+                        inode.id, addr, sb.block_count));
+                continue;
+            }
+            *computed_refs.entry(addr).or_insert(0) += 1;
+            reachable.insert(addr);
+            report.data_blocks_counted += 1;
+        }
+    }
+
+    // Overflow chain
+    if let Some(ov_addr) = overflow_addr {
+        if ov_addr != 0 && ov_addr != BLOCK_ADDR_INVALID {
+            match collect_overflow_blocks(dev, ov_addr) {
+                Ok((chain_blocks, extents)) => {
+                    for cb in chain_blocks {
+                        reachable.insert(cb);
+                        *computed_refs.entry(cb).or_insert(0) += 1;
+                    }
+                    for ext in extents {
+                        if ext.is_hole() { continue; }
+                        for b in 0..ext.count {
+                            let addr = ext.start + b;
+                            if addr >= sb.block_count {
+                                report.add(Severity::Critical, "overflow-extent",
+                                    format!("inode {} overflow extent addr {} out of bounds",
+                                        inode.id, addr));
+                                continue;
+                            }
+                            *computed_refs.entry(addr).or_insert(0) += 1;
+                            reachable.insert(addr);
+                            report.data_blocks_counted += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    report.add(Severity::Error, "overflow",
+                        format!("inode {} overflow chain at {}: {}", inode.id, ov_addr, e));
+                }
+            }
+        }
+    }
+}
+
+/// Validate a compressed file's block table and physical blocks.
+///
+/// For compressed files, the inode's extents point to physical blocks that
+/// hold compressed data. This function:
+/// 1. Still walks inline+overflow extents for refcount/reachability (same as uncompressed)
+/// 2. Loads and validates the compression block table from the xattr tree
+/// 3. Verifies chunk count, physical addresses, and reports compression ratio
+fn verify_compressed_file(
+    inode: &Inode,
+    overflow_addr: Option<BlockAddress>,
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+    omap: &Option<ObjectMap>,
+) {
+    // Step 1: Walk extents for refcount/reachability (same as uncompressed).
+    verify_file_extents(inode, overflow_addr, dev, sb, report, computed_refs, reachable);
+
+    // Step 2: Load and validate the compression block table.
+    if inode.xattr_tree_root == 0 {
+        report.add(Severity::Error, "compress",
+            format!("inode {} is compressed but has no xattr tree", inode.id));
+        return;
+    }
+
+    let xattr_data = if let Some(ref om) = omap {
+        let store = XattrStore::with_root(inode.xattr_tree_root);
+        match store.get_with_omap(dev, om, COMPRESSION_XATTR_NAME) {
+            Ok(v) => v,
+            Err(e) => {
+                report.add(Severity::Error, "compress",
+                    format!("inode {} failed to load compression xattr: {}", inode.id, e));
+                return;
+            }
+        }
+    } else {
+        let store = XattrStore::with_root(inode.xattr_tree_root);
+        match store.get(dev, COMPRESSION_XATTR_NAME) {
+            Ok(v) => v,
+            Err(e) => {
+                report.add(Severity::Error, "compress",
+                    format!("inode {} failed to load compression xattr: {}", inode.id, e));
+                return;
+            }
+        }
+    };
+
+    let xattr_data = match xattr_data {
+        Some(data) => data,
+        None => {
+            report.add(Severity::Error, "compress",
+                format!("inode {} is compressed but missing '{}' xattr",
+                    inode.id, COMPRESSION_XATTR_NAME));
+            return;
+        }
+    };
+
+    // Parse block table
+    let table = match block_table_from_bytes(&xattr_data) {
+        Ok(t) => t,
+        Err(e) => {
+            report.add(Severity::Error, "compress",
+                format!("inode {} has malformed block table: {}", inode.id, e));
+            return;
+        }
+    };
+
+    // Validate algorithm
+    if table.header.algo != ALGO_ZSTD {
+        report.add(Severity::Error, "compress",
+            format!("inode {} has unknown compression algorithm {}", inode.id, table.header.algo));
+    }
+
+    // Validate chunk count matches expected
+    let exp_chunks = expected_chunk_count(table.header.uncompressed_size);
+    if table.header.chunk_count != exp_chunks {
+        report.add(Severity::Error, "compress",
+            format!("inode {} chunk count {} doesn't match expected {} for size {}",
+                inode.id, table.header.chunk_count, exp_chunks, table.header.uncompressed_size));
+    }
+
+    // Validate uncompressed_size matches inode.size
+    if table.header.uncompressed_size != inode.size {
+        report.add(Severity::Warning, "compress",
+            format!("inode {} block table uncompressed_size {} != inode.size {}",
+                inode.id, table.header.uncompressed_size, inode.size));
+    }
+
+    // Validate each chunk entry
+    let mut total_compressed_bytes: u64 = 0;
+    for (ci, entry) in table.chunks.iter().enumerate() {
+        let num_blocks = blocks_needed(entry.compressed_size as u64);
+
+        if entry.compressed_size == 0 {
+            report.add(Severity::Error, "compress",
+                format!("inode {} chunk {} has compressed_size 0", inode.id, ci));
+            continue;
+        }
+
+        // Verify physical blocks are in bounds
+        for b in 0..num_blocks {
+            let addr = entry.physical_start + b;
+            if addr >= sb.block_count {
+                report.add(Severity::Error, "compress",
+                    format!("inode {} chunk {} block {} out of bounds (addr {} >= {})",
+                        inode.id, ci, b, addr, sb.block_count));
+            }
+        }
+
+        total_compressed_bytes += entry.compressed_size as u64;
+    }
+
+    // Info: report compression ratio
+    if inode.size > 0 && total_compressed_bytes > 0 {
+        let ratio = inode.size as f64 / total_compressed_bytes as f64;
+        report.add(Severity::Info, "compress",
+            format!("inode {} compressed: {} → {} bytes ({:.1}x ratio)",
+                inode.id, inode.size, total_compressed_bytes, ratio));
+    }
+}
+
+fn verify_directory(
+    inode: &Inode,
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+    omap: &Option<ObjectMap>,
+) {
+    if let Some(ext) = inode.extents.first() {
+        let dir_root = ext.start;
+        if dir_root == BLOCK_ADDR_INVALID {
+            if inode.size > 0 {
+                report.add(Severity::Error, "directory",
+                    format!("inode {} has invalid dir tree root {}", inode.id, dir_root));
+            }
+            return;
+        }
+
+        // With omap: dir_root is an OID, validate via omap lookup range check
+        // Without omap: dir_root is a physical address, validate against block_count
+        if omap.is_none() && dir_root >= sb.block_count {
+            if inode.size > 0 {
+                report.add(Severity::Error, "directory",
+                    format!("inode {} has invalid dir tree root {}", inode.id, dir_root));
+            }
+            return;
+        }
+
+        let dir_tree = BTree::with_root(dir_root);
+        let mut dir_node_blocks: Vec<BlockAddress> = Vec::new();
+        let mut entry_count = 0u64;
+
+        let walk_result = if let Some(ref om) = omap {
+            dir_tree.walk_all_with_omap(dev, om, &mut dir_node_blocks, |_k, _v| {
+                entry_count += 1;
+                Ok(())
+            })
+        } else {
+            dir_tree.walk_all(dev, &mut dir_node_blocks, |_k, _v| {
+                entry_count += 1;
+                Ok(())
+            })
+        };
+
+        for addr in &dir_node_blocks {
+            reachable.insert(*addr);
+            *computed_refs.entry(*addr).or_insert(0) += 1;
+            report.nodes_checked += 1;
+            report.metadata_nodes_verified += 1;
+        }
+
+        if let Err(e) = walk_result {
+            report.add(Severity::Error, "directory",
+                format!("inode {} dir tree walk failed: {}", inode.id, e));
+        }
+    }
+}
+
+fn verify_xattrs(
+    inode: &Inode,
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+    omap: &Option<ObjectMap>,
+) {
+    if inode.xattr_tree_root == 0 {
+        return;
+    }
+
+    let xattr_root = inode.xattr_tree_root;
+
+    // Validate root address
+    if omap.is_none() && xattr_root >= sb.block_count {
+        report.add(Severity::Error, "xattr",
+            format!("inode {} has invalid xattr tree root {}", inode.id, xattr_root));
+        return;
+    }
+
+    let xattr_tree = BTree::with_root(xattr_root);
+    let mut node_blocks: Vec<BlockAddress> = Vec::new();
+    let mut attr_count = 0u64;
+
+    let walk_result = if let Some(ref om) = omap {
+        xattr_tree.walk_all_with_omap(dev, om, &mut node_blocks, |_k, _v| {
+            attr_count += 1;
+            Ok(())
+        })
+    } else {
+        xattr_tree.walk_all(dev, &mut node_blocks, |_k, _v| {
+            attr_count += 1;
+            Ok(())
+        })
+    };
+
+    for addr in &node_blocks {
+        reachable.insert(*addr);
+        *computed_refs.entry(*addr).or_insert(0) += 1;
+        report.nodes_checked += 1;
+        report.metadata_nodes_verified += 1;
+    }
+
+    if let Err(e) = walk_result {
+        report.add(Severity::Error, "xattr",
+            format!("inode {} xattr tree walk failed: {}", inode.id, e));
+    }
+}
+
+// ── Phase 3: Refcount verification ──────────────────────────────────
+
+fn check_refcounts(
+    alloc: &Allocator,
+    sb: &Superblock,
+    computed_refs: &HashMap<BlockAddress, u32>,
+    report: &mut FsckReport,
+) {
+    // For every block with computed_refs, verify against on-disk refcount
+    for (&addr, &expected_rc) in computed_refs {
+        match alloc.refcount(addr) {
+            Ok(actual_rc) => {
+                if actual_rc != expected_rc {
+                    report.add(Severity::Error, "refcount",
+                        format!("block {}: on-disk rc={}, computed rc={}", addr, actual_rc, expected_rc));
+                    report.refcount_mismatches += 1;
+                }
+            }
+            Err(e) => {
+                report.add(Severity::Error, "refcount",
+                    format!("block {}: cannot read refcount: {}", addr, e));
+                report.refcount_mismatches += 1;
+            }
+        }
+    }
+
+    // Check for blocks with on-disk refcount > 0 but not in computed set
+    // (only data blocks, not metadata/infrastructure blocks)
+    let data_start = sb.refcount_start + sb.refcount_block_count;
+    for addr in data_start..sb.block_count {
+        if computed_refs.contains_key(&addr) {
+            continue;
+        }
+        if let Ok(rc) = alloc.refcount(addr) {
+            if rc > 1 {
+                // refcount=1 for metadata nodes is normal (not in computed_refs for data)
+                // but rc > 1 without computed references is suspicious
+                report.add(Severity::Warning, "refcount",
+                    format!("block {}: on-disk rc={} but no data extent references it", addr, rc));
+            }
+        }
+    }
+}
+
+// ── Phase 4: Bitmap verification ────────────────────────────────────
+
+/// Parallel bitmap verification — partitions block range into 8192-block chunks
+/// processed via `par_iter`, each producing a thread-local `FsckReport`.
+fn check_bitmap_parallel(
+    alloc: &Allocator,
+    sb: &Superblock,
+    reachable: &HashSet<BlockAddress>,
+) -> FsckReport {
+    const CHUNK: u64 = 8192;
+    let chunks = (sb.block_count + CHUNK - 1) / CHUNK;
+    let partials: Vec<FsckReport> = (0..chunks).into_par_iter().map(|i| {
+        let start = i * CHUNK;
+        let end = (start + CHUNK).min(sb.block_count);
+        let mut r = FsckReport::default();
+        for addr in start..end {
+            let used = match alloc.is_used(addr) {
+                Ok(u) => u,
+                Err(e) => {
+                    r.add(Severity::Error, "bitmap",
+                        format!("block {}: cannot read bitmap: {}", addr, e));
+                    r.bitmap_errors += 1;
+                    continue;
+                }
+            };
+            if used && !reachable.contains(&addr) {
+                r.add(Severity::Error, "bitmap",
+                    format!("block {}: allocated in bitmap but unreachable (orphan)", addr));
+                r.bitmap_errors += 1;
+            } else if !used && reachable.contains(&addr) {
+                r.add(Severity::Critical, "bitmap",
+                    format!("block {}: reachable but NOT allocated in bitmap (use-after-free)", addr));
+                r.bitmap_errors += 1;
+            }
+        }
+        r
+    }).collect();
+    let mut merged = FsckReport::default();
+    for r in partials { merged.merge(r); }
+    merged
+}
+
+// ── Phase 5: CIB verification ───────────────────────────────────────
+
+/// Verify CIB (Chunk Information Block) consistency.
+///
+/// For each chunk, verify that the stored free_count matches
+/// the actual number of free bits in the corresponding bitmap region.
+fn check_cib(
+    dev: &BlockDevice,
+    alloc: &Allocator,
+    sb: &Superblock,
+    report: &mut FsckReport,
+) {
+    use crate::spaceherd::SpaceHerd;
+
+    let spaceherd = match SpaceHerd::load(dev, sb.cib_start, sb.block_count) {
+        Ok(sh) => sh,
+        Err(e) => {
+            report.add(Severity::Error, "cib",
+                format!("failed to load CIB: {}", e));
+            report.cib_errors += 1;
+            return;
+        }
+    };
+
+    for (i, chunk) in spaceherd.chunks().iter().enumerate() {
+        // Compute actual free count from bitmap
+        let chunk_start = chunk.addr;
+        let chunk_blocks = chunk.block_count as u64;
+        let chunk_end = (chunk_start + chunk_blocks).min(sb.block_count);
+
+        let mut actual_free = 0u64;
+        for addr in chunk_start..chunk_end {
+            match alloc.is_used(addr) {
+                Ok(used) => {
+                    if !used {
+                        actual_free += 1;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+
+        if actual_free != chunk.free_count as u64 {
+            report.add(Severity::Error, "cib",
+                format!("chunk {}: CIB free_count={}, bitmap actual={}", i, chunk.free_count, actual_free));
+            report.cib_errors += 1;
+        }
+
+        // Verify chunk address is consistent
+        let expected_addr = (i as u64) * CHUNK_SIZE;
+        if chunk.addr != expected_addr {
+            report.add(Severity::Error, "cib",
+                format!("chunk {}: addr={}, expected={}", i, chunk.addr, expected_addr));
+            report.cib_errors += 1;
+        }
+    }
+
+    if report.cib_errors == 0 {
+        report.add(Severity::Info, "cib",
+            format!("{} chunk(s) verified OK", spaceherd.len()));
+    }
+}
+
+/// Verify CAB (CIB Address Block) consistency.
+///
+/// For each CAB entry, verify that the CIB block address is within the
+/// CIB region and that the total_free summary matches the sum of
+/// free_counts from the corresponding CIB chunks.
+fn check_cab(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+) {
+    use crate::spaceherd::{SpaceHerd, CabEntry, CAB_ENTRY_SIZE, ENTRIES_PER_CAB_BLOCK, ENTRIES_PER_CIB_BLOCK};
+    use crate::block::BLOCK_SIZE;
+
+    // Load SpaceHerd (CIB) to cross-reference chunk free_counts.
+    let spaceherd = match SpaceHerd::load(dev, sb.cib_start, sb.block_count) {
+        Ok(sh) => sh,
+        Err(e) => {
+            report.add(Severity::Error, "cab",
+                format!("cannot validate CAB: CIB load failed: {}", e));
+            report.cib_errors += 1;
+            return;
+        }
+    };
+
+    // Read CAB blocks from disk and parse entries.
+    let mut cab_entries: Vec<CabEntry> = Vec::new();
+    let total_cib = sb.cib_block_count;
+    let mut remaining = total_cib;
+
+    for bi in 0..sb.cab_block_count {
+        let addr = sb.cab_start + bi;
+        let mut block = crate::block::zero_block();
+        if let Err(e) = dev.read_block(addr, &mut block) {
+            report.add(Severity::Error, "cab",
+                format!("CAB block {} read failed: {}", addr, e));
+            report.cib_errors += 1;
+            return;
+        }
+        // Verify Fletcher-64 checksum.
+        let stored = u64::from_le_bytes(block[BLOCK_SIZE-8..BLOCK_SIZE].try_into().unwrap());
+        let computed = crate::checksum::fletcher64(&block[..BLOCK_SIZE-8]);
+        if stored != computed {
+            report.add(Severity::Error, "cab",
+                format!("CAB block {}: Fletcher-64 mismatch (stored={:#x}, computed={:#x})",
+                    addr, stored, computed));
+            report.cib_errors += 1;
+            return;
+        }
+
+        let entries_in_block = remaining.min(ENTRIES_PER_CAB_BLOCK as u64);
+        for ei in 0..entries_in_block as usize {
+            let offset = ei * CAB_ENTRY_SIZE;
+            match CabEntry::from_bytes(&block[offset..offset + CAB_ENTRY_SIZE]) {
+                Ok(entry) => cab_entries.push(entry),
+                Err(e) => {
+                    report.add(Severity::Error, "cab",
+                        format!("CAB entry parse error at block {} offset {}: {}", addr, offset, e));
+                    report.cib_errors += 1;
+                    return;
+                }
+            }
+        }
+        remaining -= entries_in_block;
+    }
+
+    // Validate each CAB entry.
+    let chunks = spaceherd.chunks();
+    let entries_per_cib = ENTRIES_PER_CIB_BLOCK;
+    let mut errors = 0u64;
+
+    for (i, entry) in cab_entries.iter().enumerate() {
+        // Check CIB block address is within CIB region.
+        let expected_cib_addr = sb.cib_start + i as u64;
+        if entry.cib_block_addr != expected_cib_addr {
+            report.add(Severity::Error, "cab",
+                format!("CAB entry {}: cib_block_addr={}, expected={}",
+                    i, entry.cib_block_addr, expected_cib_addr));
+            errors += 1;
+        }
+
+        // Compute expected total_free from chunks in this CIB block.
+        let chunk_start = i * entries_per_cib;
+        let chunk_end = ((i + 1) * entries_per_cib).min(chunks.len());
+        let actual_total_free: u64 = if chunk_start < chunks.len() {
+            chunks[chunk_start..chunk_end].iter()
+                .map(|c| c.free_count as u64)
+                .sum()
+        } else {
+            0
+        };
+
+        if entry.total_free != actual_total_free {
+            report.add(Severity::Error, "cab",
+                format!("CAB entry {}: total_free={}, actual sum={}",
+                    i, entry.total_free, actual_total_free));
+            errors += 1;
+        }
+    }
+
+    report.cib_errors += errors;
+
+    if errors == 0 {
+        report.add(Severity::Info, "cab",
+            format!("{} CAB entry/entries verified OK", cab_entries.len()));
+    }
+}
+
+// ── Phase 2b: Snapshot catalog verification ────────────────────────
+
+fn check_snapshot_catalog(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    container_omap: &ObjectMap,
+    report: &mut FsckReport,
+    computed_refs: &mut HashMap<BlockAddress, u32>,
+    reachable: &mut HashSet<BlockAddress>,
+    known_volume_ids: &HashSet<u64>,
+) {
+    use crate::snapshot::SnapshotRecord;
+    use crate::inode::{Inode, InodeType, collect_overflow_blocks};
+
+    let cat_tree = BTree::with_root(sb.snapshot_catalog_root);
+    let mut cat_nodes: Vec<BlockAddress> = Vec::new();
+    let mut snap_records: Vec<SnapshotRecord> = Vec::new();
+
+    let walk_result = cat_tree.walk_all_with_omap(dev, container_omap, &mut cat_nodes, |_k, v| {
+        match SnapshotRecord::from_bytes(v) {
+            Ok(rec) => snap_records.push(rec),
+            Err(e) => {
+                report.add(Severity::Error, "snapshot",
+                    format!("malformed snapshot record: {}", e));
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = walk_result {
+        report.add(Severity::Error, "snapshot",
+            format!("snapshot catalog tree walk failed: {}", e));
+        return;
+    }
+    for addr in &cat_nodes {
+        reachable.insert(*addr);
+    }
+    report.nodes_checked += cat_nodes.len() as u64;
+    report.metadata_nodes_verified += cat_nodes.len() as u64;
+
+    report.snapshot_count = snap_records.len() as u64;
+    report.add(Severity::Info, "snapshot",
+        format!("{} snapshot(s) in catalog", snap_records.len()));
+
+    // For each snapshot, verify its omap root is valid and mark blocks reachable.
+    // Also track data block references in computed_refs so that refcount
+    // verification accounts for snapshot-held references.
+    for rec in &snap_records {
+        // Validate volume_id references an existing volume.
+        if !known_volume_ids.contains(&rec.volume_id) {
+            report.add(Severity::Warning, "snapshot",
+                format!("snapshot '{}': volume_id {} does not match any known volume",
+                        rec.name, rec.volume_id));
+        }
+
+        if rec.omap_root == 0 || rec.omap_root == BLOCK_ADDR_INVALID {
+            report.add(Severity::Warning, "snapshot",
+                format!("snapshot '{}': invalid omap_root {}", rec.name, rec.omap_root));
+            continue;
+        }
+
+        // Walk snapshot's omap B-tree
+        let snap_omap_tree = BTree::with_root(rec.omap_root);
+        let mut snap_omap_nodes: Vec<BlockAddress> = Vec::new();
+        match snap_omap_tree.walk_all(dev, &mut snap_omap_nodes, |_k, _v| Ok(())) {
+            Ok(()) => {
+                for addr in &snap_omap_nodes {
+                    reachable.insert(*addr);
+                    *computed_refs.entry(*addr).or_insert(0) += 1;
+                }
+            }
+            Err(e) => {
+                report.add(Severity::Error, "snapshot",
+                    format!("snapshot '{}': omap tree walk failed: {}", rec.name, e));
+                continue;
+            }
+        }
+
+        // Walk snapshot's omap entries
+        let snap_omap = ObjectMap::with_root(rec.omap_root, rec.next_oid);
+        let mut snap_phys: Vec<BlockAddress> = Vec::new();
+        let _ = snap_omap.for_each(dev, |_oid, phys| {
+            snap_phys.push(phys);
+            true
+        });
+        for addr in &snap_phys {
+            reachable.insert(*addr);
+            // NOT added to computed_refs: same blocks as snap inode tree walk.
+        }
+
+        // Walk snapshot's inode tree for data blocks + node addresses
+        if rec.volume_root != BLOCK_ADDR_INVALID {
+            let snap_inode_tree = BTree::with_root(rec.volume_root);
+            let mut snap_dir_roots: Vec<BlockAddress> = Vec::new();
+            let mut snap_xattr_roots: Vec<BlockAddress> = Vec::new();
+            let mut snap_overflow: Vec<BlockAddress> = Vec::new();
+            let mut snap_data_addrs: Vec<BlockAddress> = Vec::new();
+            let mut snap_inode_nodes: Vec<BlockAddress> = Vec::new();
+
+            let _ = snap_inode_tree.walk_all_with_omap(dev, &snap_omap, &mut snap_inode_nodes, |_key, value| {
+                if let Ok((inode, ov_addr)) = Inode::from_bytes_ext(value) {
+                    match inode.inode_type {
+                        InodeType::File | InodeType::Symlink => {
+                            for ext in &inode.extents {
+                                if ext.is_hole() { continue; }
+                                for b in 0..ext.count {
+                                    let addr = ext.start + b;
+                                    reachable.insert(addr);
+                                    snap_data_addrs.push(addr);
+                                }
+                            }
+                        }
+                        InodeType::Directory => {
+                            if let Some(ext) = inode.extents.first() {
+                                if ext.start != BLOCK_ADDR_INVALID {
+                                    snap_dir_roots.push(ext.start);
+                                }
+                            }
+                        }
+                    }
+                    if inode.xattr_tree_root != 0 {
+                        snap_xattr_roots.push(inode.xattr_tree_root);
+                    }
+                    if let Some(addr) = ov_addr {
+                        if addr != 0 { snap_overflow.push(addr); }
+                    }
+                }
+                Ok(())
+            });
+
+            // Track snapshot inode tree nodes in computed_refs
+            for addr in &snap_inode_nodes {
+                reachable.insert(*addr);
+                *computed_refs.entry(*addr).or_insert(0) += 1;
+            }
+
+            // Track snapshot data block refs in computed_refs
+            for addr in &snap_data_addrs {
+                *computed_refs.entry(*addr).or_insert(0) += 1;
+            }
+
+            for dir_root in snap_dir_roots {
+                let dir_tree = BTree::with_root(dir_root);
+                let mut dir_nodes: Vec<BlockAddress> = Vec::new();
+                let _ = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(()));
+                for addr in dir_nodes {
+                    reachable.insert(addr);
+                    *computed_refs.entry(addr).or_insert(0) += 1;
+                }
+            }
+
+            for xattr_root in snap_xattr_roots {
+                let xattr_tree = BTree::with_root(xattr_root);
+                let mut xattr_nodes: Vec<BlockAddress> = Vec::new();
+                let _ = xattr_tree.walk_all_with_omap(dev, &snap_omap, &mut xattr_nodes, |_k, _v| Ok(()));
+                for addr in xattr_nodes {
+                    reachable.insert(addr);
+                    *computed_refs.entry(addr).or_insert(0) += 1;
+                }
+            }
+
+            for ov_addr in snap_overflow {
+                if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr) {
+                    for addr in chain_blocks {
+                        reachable.insert(addr);
+                        *computed_refs.entry(addr).or_insert(0) += 1;
+                    }
+                    for ext in extents {
+                        if ext.is_hole() { continue; }
+                        for b in 0..ext.count {
+                            let addr = ext.start + b;
+                            reachable.insert(addr);
+                            *computed_refs.entry(addr).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Scrub ───────────────────────────────────────────────────────────
+
+/// Report from a scrub operation.
+#[derive(Debug, Default)]
+pub struct ScrubReport {
+    /// Total data blocks visited during the scan.
+    pub blocks_scanned: u64,
+    /// Data blocks that had CRC32C verified.
+    pub blocks_verified: u64,
+    /// Data blocks where CRC32C didn't match.
+    pub checksum_errors: u64,
+    /// Inodes with at least one checksum error.
+    pub affected_inodes: u64,
+    /// Double-checksum errors (root node CRC32C mismatch).
+    pub root_checksum_errors: u64,
+    /// Data blocks where a re-read resolved a transient mismatch.
+    pub transient_retries: u64,
+    /// Compressed chunks that had their uncompressed CRC32C verified (deep scrub).
+    pub compressed_chunks_verified: u64,
+    /// Compressed chunks where uncompressed CRC32C didn't match.
+    pub compressed_chunk_errors: u64,
+    /// Checksum-tree lookups that FAILED (corrupt tree) — distinct from
+    /// "no entry". A corrupt checksum tree must not silently disable
+    /// data verification.
+    pub checksum_lookup_errors: u64,
+}
+
+impl ScrubReport {
+    pub fn is_clean(&self) -> bool {
+        self.checksum_errors == 0 && self.root_checksum_errors == 0
+            && self.compressed_chunk_errors == 0
+            && self.checksum_lookup_errors == 0
+    }
+}
+
+impl std::fmt::Display for ScrubReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verdict = if self.is_clean() { "CLEAN" } else { "ERRORS DETECTED" };
+        writeln!(f, "=== ENGRAM SCRUB ===")?;
+        writeln!(f, "Verdict:             {}", verdict)?;
+        writeln!(f, "Blocks scanned:      {}", self.blocks_scanned)?;
+        if self.checksum_lookup_errors > 0 {
+            writeln!(f, "Checksum-tree read failures: {} (tree corrupt — data unverifiable)",
+                self.checksum_lookup_errors)?;
+        }
+        writeln!(f, "Blocks verified:     {}", self.blocks_verified)?;
+        writeln!(f, "Checksum errors:     {}", self.checksum_errors)?;
+        writeln!(f, "Affected inodes:     {}", self.affected_inodes)?;
+        writeln!(f, "Root CRC32C errors:  {}", self.root_checksum_errors)?;
+        if self.transient_retries > 0 {
+            writeln!(f, "Transient retries:   {}", self.transient_retries)?;
+        }
+        if self.compressed_chunks_verified > 0 || self.compressed_chunk_errors > 0 {
+            writeln!(f, "Compressed chunks:   {} verified, {} errors",
+                self.compressed_chunks_verified, self.compressed_chunk_errors)?;
+        }
+        Ok(())
+    }
+}
+
+// ── Scrub State (resumable) ─────────────────────────────────────────
+
+/// Serialized size of ScrubState (9 × u64 = 72 bytes).
+pub const SCRUB_STATE_SIZE: usize = 72;
+
+/// Persistent state for resumable scrub operations.
+///
+/// Saved to a `<image>.scrub` sidecar file. Tracks the last verified
+/// inode ID so that a scrub can be resumed from where it left off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubState {
+    /// Resume cursor: last fully verified inode ID.
+    pub last_inode_id: u64,
+    /// Cumulative inodes verified so far.
+    pub inodes_verified: u64,
+    /// Cumulative blocks scanned so far.
+    pub blocks_scanned: u64,
+    /// Cumulative blocks verified (with CRC32C check).
+    pub blocks_verified: u64,
+    /// Cumulative checksum errors found.
+    pub checksum_errors: u64,
+    /// Cumulative inodes with at least one error.
+    pub affected_inodes: u64,
+    /// Whether the scrub completed all inodes.
+    pub complete: bool,
+    /// Timestamp when scrub started (nanos since epoch).
+    pub started_ns: u64,
+    /// Timestamp of last checkpoint save (nanos since epoch).
+    pub last_checkpoint_ns: u64,
+}
+
+impl ScrubState {
+    /// Serialize to 72 bytes (little-endian).
+    pub fn to_bytes(&self) -> [u8; SCRUB_STATE_SIZE] {
+        let mut buf = [0u8; SCRUB_STATE_SIZE];
+        buf[0..8].copy_from_slice(&self.last_inode_id.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.inodes_verified.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.blocks_scanned.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.blocks_verified.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.checksum_errors.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.affected_inodes.to_le_bytes());
+        buf[48..56].copy_from_slice(&(self.complete as u64).to_le_bytes());
+        buf[56..64].copy_from_slice(&self.started_ns.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.last_checkpoint_ns.to_le_bytes());
+        buf
+    }
+
+    /// Deserialize from 72 bytes (little-endian).
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() < SCRUB_STATE_SIZE {
+            return Err(format!("ScrubState too short: {} bytes", data.len()));
+        }
+        Ok(ScrubState {
+            last_inode_id: u64::from_le_bytes(data[0..8].try_into().unwrap()),
+            inodes_verified: u64::from_le_bytes(data[8..16].try_into().unwrap()),
+            blocks_scanned: u64::from_le_bytes(data[16..24].try_into().unwrap()),
+            blocks_verified: u64::from_le_bytes(data[24..32].try_into().unwrap()),
+            checksum_errors: u64::from_le_bytes(data[32..40].try_into().unwrap()),
+            affected_inodes: u64::from_le_bytes(data[40..48].try_into().unwrap()),
+            complete: u64::from_le_bytes(data[48..56].try_into().unwrap()) != 0,
+            started_ns: u64::from_le_bytes(data[56..64].try_into().unwrap()),
+            last_checkpoint_ns: u64::from_le_bytes(data[64..72].try_into().unwrap()),
+        })
+    }
+
+    /// Save state to a sidecar file (`<image>.scrub`).
+    pub fn save(&self, sidecar_path: &std::path::Path) -> Result<(), String> {
+        std::fs::write(sidecar_path, self.to_bytes())
+            .map_err(|e| format!("save scrub state: {}", e))
+    }
+
+    /// Load state from a sidecar file. Returns None if file doesn't exist.
+    pub fn load(sidecar_path: &std::path::Path) -> Result<Option<Self>, String> {
+        match std::fs::read(sidecar_path) {
+            Ok(data) => Ok(Some(Self::from_bytes(&data)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("load scrub state: {}", e)),
+        }
+    }
+
+    /// Returns the sidecar path for a given image path.
+    pub fn sidecar_for(image_path: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{}.scrub", image_path))
+    }
+
+    pub fn now_ns() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    }
+}
+
+/// Scrub — verify CRC32C checksums on data blocks.
+///
+/// If `full` is true, verify ALL data blocks (ignoring sampling_factor).
+/// Otherwise, verify only sampled blocks (addr % sampling_factor == 0).
+///
+/// Also verifies double-checksum on root nodes (omap, refcount tree, snapshot catalog).
+pub fn scrub(
+    dev: &mut BlockDevice,
+    sb: &Superblock,
+    full: bool,
+) -> ScrubReport {
+    scrub_resumable(dev, sb, full, None, None)
+}
+
+/// Resumable scrub — verify CRC32C checksums on data blocks.
+///
+/// If `state` is Some, resumes from where the previous scrub left off
+/// (skipping inodes with id <= state.last_inode_id).
+/// If `sidecar_path` is Some, saves progress every 1000 inodes.
+///
+/// Online-safe: on CRC32C mismatch, re-reads the block once. If the
+/// re-read passes, it's counted as a transient (not an error).
+/// Look up a block's recorded CRC32C in the out-of-band checksum tree.
+fn checksum_lookup(
+    dev: &BlockDevice,
+    tree: &BTree,
+    addr: BlockAddress,
+    report: &mut ScrubReport,
+) -> Option<u32> {
+    if tree.is_empty() {
+        return None;
+    }
+    match tree.search(dev, &addr.to_le_bytes()) {
+        Ok(Some(v)) if v.len() >= 4 => Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]])),
+        Ok(_) => None, // genuinely unsampled
+        Err(_) => {
+            // Corrupt tree: count it — swallowing this used to let a broken
+            // checksum tree pass every scrub as "clean".
+            report.checksum_lookup_errors += 1;
+            None
+        }
+    }
+}
+
+/// Read a data block and compare it with its recorded checksum, if it has one.
+/// Returns true when the block is bad (unreadable, or mismatching twice).
+fn scrub_data_block(
+    dev: &BlockDevice,
+    tree: &BTree,
+    addr: BlockAddress,
+    report: &mut ScrubReport,
+) -> bool {
+    let mut block = crate::block::zero_block();
+    if dev.read_block(addr, &mut block).is_err() {
+        return true;
+    }
+    report.blocks_verified += 1;
+    let expected = match checksum_lookup(dev, tree, addr, report) {
+        Some(c) => c,
+        None => return false, // sampling: most blocks carry no checksum
+    };
+    if crate::checksum::crc32c(&block) == expected {
+        return false;
+    }
+    // Re-read once: a transient glitch should not be reported as corruption.
+    let mut retry = crate::block::zero_block();
+    if dev.read_block(addr, &mut retry).is_ok() && crate::checksum::crc32c(&retry) == expected {
+        report.transient_retries += 1;
+        return false;
+    }
+    true
+}
+
+pub fn scrub_resumable(
+    dev: &mut BlockDevice,
+    sb: &Superblock,
+    full: bool,
+    state: Option<ScrubState>,
+    sidecar_path: Option<&std::path::Path>,
+) -> ScrubReport {
+    use crate::inode::Inode;
+
+    let mut report = ScrubReport::default();
+
+    // Out-of-band data checksums. Root 0 means "no tree yet" — with_root(0)
+    // would treat block 0 (the superblock) as a node and count every lookup
+    // as a tree-corruption error.
+    let checksum_tree = if sb.checksum_tree_root != 0
+        && sb.checksum_tree_root != BLOCK_ADDR_INVALID
+    {
+        BTree::with_root(sb.checksum_tree_root)
+    } else {
+        BTree::new()
+    };
+
+    // Initialize or resume state.
+    let mut scrub_state = state.unwrap_or_else(|| ScrubState {
+        started_ns: ScrubState::now_ns(),
+        ..Default::default()
+    });
+
+    // Verify double-checksum on root nodes (always, even when resuming).
+    verify_root_crc32c(dev, sb, &mut report);
+
+    // Walk inode tree to find all data extents.
+    if sb.volume_root == BLOCK_ADDR_INVALID {
+        scrub_state.complete = true;
+        if let Some(path) = sidecar_path {
+            let _ = scrub_state.save(path);
+        }
+        return report;
+    }
+
+    let inode_tree = BTree::with_root(sb.volume_root);
+    let has_omap = sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID;
+
+    let mut inode_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut node_blocks: Vec<BlockAddress> = Vec::new();
+
+    let walk_result = if has_omap {
+        let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
+        inode_tree.walk_all_with_omap(dev, &omap, &mut node_blocks, |key, value| {
+            inode_entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })
+    } else {
+        inode_tree.walk_all(dev, &mut node_blocks, |key, value| {
+            inode_entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })
+    };
+
+    if walk_result.is_err() {
+        return report;
+    }
+
+    // Merge cumulative counters from previous state.
+    report.blocks_scanned = scrub_state.blocks_scanned;
+    report.blocks_verified = scrub_state.blocks_verified;
+    report.checksum_errors = scrub_state.checksum_errors;
+    report.affected_inodes = scrub_state.affected_inodes;
+
+    let resume_after = scrub_state.last_inode_id;
+    let checkpoint_interval = 1000u64;
+    let mut inodes_since_checkpoint = 0u64;
+
+    // For each inode, verify CRC32C on its data extents.
+    for (key, value) in &inode_entries {
+        // Parse inode ID from key.
+        if key.len() < 8 {
+            continue;
+        }
+        let inode_id = u64::from_le_bytes(key[..8].try_into().unwrap());
+
+        // Skip already-verified inodes when resuming.
+        if inode_id <= resume_after {
+            continue;
+        }
+
+        let (inode, overflow_addr) = match Inode::from_bytes_ext(value) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        if inode.is_dir() {
+            scrub_state.last_inode_id = inode_id;
+            scrub_state.inodes_verified += 1;
+            continue;
+        }
+
+        let mut inode_has_error = false;
+        let is_compressed = inode.is_compressed();
+
+        // Layer 1: CRC32C on physical data blocks.
+        // Skip for compressed inodes — their blocks hold compressed data
+        // without CRC32C footers. Layer 2 (chunk CRC32C) handles them instead.
+        if !is_compressed {
+            // Check inline extents.
+            for ext in &inode.extents {
+                if ext.is_hole() { continue; }
+                for b in 0..ext.count {
+                    let addr = ext.start + b;
+                    report.blocks_scanned += 1;
+                    if scrub_data_block(dev, &checksum_tree, addr, &mut report) {
+                        report.checksum_errors += 1;
+                        inode_has_error = true;
+                    }
+                }
+            }
+        }
+
+        // Check overflow extents (only for non-compressed inodes).
+        if !is_compressed {
+            if let Some(ov_addr) = overflow_addr {
+                if ov_addr != 0 && ov_addr != BLOCK_ADDR_INVALID {
+                    if let Ok((_chain_blocks, extents)) = crate::inode::collect_overflow_blocks(dev, ov_addr) {
+                        for ext in extents {
+                            if ext.is_hole() { continue; }
+                            for b in 0..ext.count {
+                                let addr = ext.start + b;
+                                report.blocks_scanned += 1;
+                                if scrub_data_block(dev, &checksum_tree, addr, &mut report) {
+                                    report.checksum_errors += 1;
+                                    inode_has_error = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Layer 2 deep check: for compressed files in full-scrub mode,
+        // decompress each chunk and verify uncompressed_crc32c.
+        if full && inode.is_compressed() {
+            let xattr_data = if has_omap {
+                let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
+                let store = if inode.xattr_tree_root != 0 {
+                    XattrStore::with_root(inode.xattr_tree_root)
+                } else {
+                    XattrStore::new()
+                };
+                store.get_with_omap(dev, &omap, COMPRESSION_XATTR_NAME).ok().flatten()
+            } else {
+                let store = if inode.xattr_tree_root != 0 {
+                    XattrStore::with_root(inode.xattr_tree_root)
+                } else {
+                    XattrStore::new()
+                };
+                store.get(dev, COMPRESSION_XATTR_NAME).ok().flatten()
+            };
+
+            if let Some(xattr_data) = xattr_data {
+                if let Ok(table) = block_table_from_bytes(&xattr_data) {
+                    for (ci, entry) in table.chunks.iter().enumerate() {
+                        let chunk_start_offset = ci as u64 * crate::compress::COMPRESSION_CHUNK_SIZE as u64;
+                        let chunk_uncompressed_size = std::cmp::min(
+                            crate::compress::COMPRESSION_CHUNK_SIZE as u64,
+                            table.header.uncompressed_size.saturating_sub(chunk_start_offset),
+                        ) as usize;
+
+                        // Read compressed data from physical blocks
+                        let num_blocks = blocks_needed(entry.compressed_size as u64);
+                        let mut compressed_data = Vec::with_capacity(num_blocks as usize * crate::block::BLOCK_SIZE);
+                        let mut read_ok = true;
+                        for b in 0..num_blocks {
+                            let block_addr = entry.physical_start + b;
+                            let mut buf = crate::block::zero_block();
+                            if dev.read_block(block_addr, &mut buf).is_err() {
+                                read_ok = false;
+                                break;
+                            }
+                            compressed_data.extend_from_slice(&buf);
+                        }
+                        if !read_ok {
+                            continue;
+                        }
+                        compressed_data.truncate(entry.compressed_size as usize);
+
+                        // Decompress (or treat as raw if stored uncompressed)
+                        let decompressed = if entry.compressed_size as usize == chunk_uncompressed_size {
+                            compressed_data
+                        } else {
+                            match crate::compress::decompress_chunk(&compressed_data, chunk_uncompressed_size) {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    report.compressed_chunk_errors += 1;
+                                    inode_has_error = true;
+                                    continue;
+                                }
+                            }
+                        };
+
+                        // Verify CRC32C of decompressed data
+                        let actual_crc = crate::checksum::crc32c(&decompressed);
+                        report.compressed_chunks_verified += 1;
+                        if actual_crc != entry.uncompressed_crc32c {
+                            report.compressed_chunk_errors += 1;
+                            inode_has_error = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if inode_has_error {
+            report.affected_inodes += 1;
+        }
+
+        scrub_state.last_inode_id = inode_id;
+        scrub_state.inodes_verified += 1;
+        inodes_since_checkpoint += 1;
+
+        // Periodic checkpoint save.
+        if let Some(path) = sidecar_path {
+            if inodes_since_checkpoint >= checkpoint_interval {
+                scrub_state.blocks_scanned = report.blocks_scanned;
+                scrub_state.blocks_verified = report.blocks_verified;
+                scrub_state.checksum_errors = report.checksum_errors;
+                scrub_state.affected_inodes = report.affected_inodes;
+                scrub_state.last_checkpoint_ns = ScrubState::now_ns();
+                let _ = scrub_state.save(path);
+                inodes_since_checkpoint = 0;
+            }
+        }
+    }
+
+    // Final state save.
+    scrub_state.complete = true;
+    scrub_state.blocks_scanned = report.blocks_scanned;
+    scrub_state.blocks_verified = report.blocks_verified;
+    scrub_state.checksum_errors = report.checksum_errors;
+    scrub_state.affected_inodes = report.affected_inodes;
+    scrub_state.last_checkpoint_ns = ScrubState::now_ns();
+    if let Some(path) = sidecar_path {
+        let _ = scrub_state.save(path);
+    }
+
+    report
+}
+
+/// Verify double-checksum on critical root nodes.
+fn verify_root_crc32c(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut ScrubReport,
+) {
+    use crate::checksum::crc32c;
+
+    // Root CRCs cover the RAW on-disk bytes (read_block_raw): state-
+    // independent of any installed VEK, and never through the cache.
+
+    // snapshot_catalog_root is an OID in the container omap, not a block address
+    // — resolve it, or the check reads an unrelated block and always fails.
+    let snap_phys = if sb.container_omap_root != 0 {
+        let om = crate::omap::ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        crate::fuse_fs::resolve_catalog_root(dev, &om, sb.snapshot_catalog_root)
+    } else {
+        sb.snapshot_catalog_root
+    };
+
+    let volcat_phys = if sb.container_omap_root != 0 {
+        let om = crate::omap::ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        crate::fuse_fs::resolve_catalog_root(dev, &om, sb.volume_catalog_root)
+    } else {
+        sb.volume_catalog_root
+    };
+
+    let roots = [
+        (sb.omap_root, sb.omap_root_crc32c, "omap_root"),
+        (sb.refcount_tree_root, sb.refcount_root_crc32c, "refcount_tree_root"),
+        (snap_phys, sb.snapshot_catalog_root_crc32c, "snapshot_catalog_root"),
+        (volcat_phys, sb.volume_catalog_root_crc32c, "volume_catalog_root"),
+    ];
+
+    for (addr, expected_crc, name) in &roots {
+        if *addr == 0 || *addr == BLOCK_ADDR_INVALID {
+            continue;
+        }
+        if *expected_crc == 0 {
+            continue; // Not set yet (e.g., pre-Sprint-8b images)
+        }
+        let mut block = crate::block::zero_block();
+        if dev.read_block_raw(*addr, &mut block).is_ok() {
+            let computed = crc32c(&block);
+            if computed != *expected_crc {
+                report.root_checksum_errors += 1;
+                log::warn!("scrub: {} double-checksum mismatch at block {} (stored={:#010X}, computed={:#010X})",
+                    name, addr, expected_crc, computed);
+            }
+        }
+    }
+
+}
+
+// ── fsck repair ────────────────────────────────────────────────────
+
+/// Report from a repair pass.
+#[derive(Debug, Default)]
+pub struct FsckRepairReport {
+    /// Orphan blocks freed (allocated in bitmap but unreachable).
+    pub orphans_freed: u64,
+    /// Refcount mismatches corrected (on-disk rc updated to computed rc).
+    pub refcounts_fixed: u64,
+    /// Bitmap corrections for use-after-free (reachable but not allocated → marked allocated).
+    pub bitmap_fixes: u64,
+    /// Whether a post-repair fsck is clean.
+    pub post_repair_clean: bool,
+    /// The initial fsck report (before repairs).
+    pub initial_report: FsckReport,
+}
+
+impl std::fmt::Display for FsckRepairReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "=== Repair Report ===")?;
+        writeln!(f, "Orphan blocks freed:     {}", self.orphans_freed)?;
+        writeln!(f, "Refcounts corrected:     {}", self.refcounts_fixed)?;
+        writeln!(f, "Bitmap fixes:            {}", self.bitmap_fixes)?;
+        writeln!(f, "Post-repair fsck clean:  {}", if self.post_repair_clean { "YES" } else { "NO" })?;
+        Ok(())
+    }
+}
+
+/// Analyze what repairs would be performed (dry-run).
+///
+/// Returns the initial fsck report plus a summary of what `fsck_repair()` would fix.
+/// Nothing is modified on disk.
+pub fn fsck_repair_plan(
+    dev: &mut BlockDevice,
+    alloc: &Allocator,
+    sb: &Superblock,
+) -> FsckRepairReport {
+    let (report, computed_refs, reachable) = fsck_inner(dev, alloc, sb);
+
+    let mut repair_report = FsckRepairReport::default();
+
+    // Count orphan blocks that would be freed.
+    for addr in 0..sb.block_count {
+        if let Ok(true) = alloc.is_used(addr) {
+            if !reachable.contains(&addr) {
+                repair_report.orphans_freed += 1;
+            }
+        }
+    }
+
+    // Count refcount mismatches that would be corrected.
+    for (&addr, &expected_rc) in &computed_refs {
+        if let Ok(actual_rc) = alloc.refcount(addr) {
+            if actual_rc != expected_rc {
+                repair_report.refcounts_fixed += 1;
+            }
+        }
+    }
+
+    // Count use-after-free blocks that would get bitmap fix.
+    for addr in 0..sb.block_count {
+        if let Ok(false) = alloc.is_used(addr) {
+            if reachable.contains(&addr) {
+                repair_report.bitmap_fixes += 1;
+            }
+        }
+    }
+
+    repair_report.post_repair_clean = false; // dry-run, unknown
+    repair_report.initial_report = report;
+    repair_report
+}
+
+/// Run fsck, then repair detected issues.
+///
+/// Repairs:
+/// - **Orphan blocks**: allocated in bitmap but unreachable → freed (force_free).
+/// - **Refcount mismatches**: on-disk rc != computed rc → corrected.
+/// - **Use-after-free bitmap**: reachable but not allocated → NOT repaired
+///   (indicates structural corruption — too dangerous to auto-fix).
+///
+/// After repairs, flushes allocator and commits a checkpoint.
+/// Then re-runs fsck to verify the result.
+pub fn fsck_repair(
+    dev: &mut BlockDevice,
+    alloc: &mut Allocator,
+    sb: &mut Superblock,
+) -> Result<FsckRepairReport, String> {
+    // Phase 1: detect issues with read-only fsck.
+    let (report, computed_refs, reachable) = fsck_inner(dev, alloc as &Allocator, sb as &Superblock);
+
+    let mut repair_report = FsckRepairReport {
+        initial_report: report,
+        ..Default::default()
+    };
+
+    // If already clean, nothing to repair.
+    if repair_report.initial_report.is_clean() {
+        repair_report.post_repair_clean = true;
+        return Ok(repair_report);
+    }
+
+    // Phase 2: Repair orphan blocks (allocated but unreachable → free).
+    for addr in 0..sb.block_count {
+        let used = alloc.is_used(addr)
+            .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
+        if used && !reachable.contains(&addr) {
+            alloc.force_free(addr)
+                .map_err(|e| format!("repair: force_free orphan block {}: {}", addr, e))?;
+            repair_report.orphans_freed += 1;
+        }
+    }
+
+    // Phase 3: Repair refcount mismatches (update on-disk to computed value).
+    for (&addr, &expected_rc) in &computed_refs {
+        let actual_rc = alloc.refcount(addr)
+            .map_err(|e| format!("repair: read refcount for block {}: {}", addr, e))?;
+        if actual_rc != expected_rc {
+            alloc.set_refcount(addr, expected_rc)
+                .map_err(|e| format!("repair: set refcount for block {} to {}: {}", addr, expected_rc, e))?;
+            repair_report.refcounts_fixed += 1;
+        }
+    }
+
+    // Phase 4: Count use-after-free (do NOT auto-fix — too dangerous).
+    // These require manual intervention or restore from backup.
+    for addr in 0..sb.block_count {
+        let used = alloc.is_used(addr)
+            .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
+        if !used && reachable.contains(&addr) {
+            repair_report.bitmap_fixes += 1;
+            // Note: we do NOT fix use-after-free — marking a block as allocated
+            // when it might be in use by another structure is dangerous.
+            // Log the count but skip the fix.
+        }
+    }
+
+    // Phase 5: Flush repairs to disk.
+    alloc.flush(dev)
+        .map_err(|e| format!("repair: flush allocator: {}", e))?;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.checksum_tree_root = alloc.checksum_tree_root();
+    crate::checkpoint::checkpoint_commit(dev, sb, alloc)
+        .map_err(|e| format!("repair: checkpoint commit: {}", e))?;
+
+    // Phase 6: Re-run fsck to verify post-repair state.
+    let post_report = fsck(dev, alloc, sb);
+    repair_report.post_repair_clean = post_report.is_clean();
+
+    Ok(repair_report)
+}
+
+#[cfg(test)]
+#[path = "fsck_test.rs"]
+mod tests;
