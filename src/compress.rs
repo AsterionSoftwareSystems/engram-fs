@@ -461,6 +461,15 @@ pub fn compress_file_offline(
     if !inode.is_file() {
         return Err(CompressError::Io("not a regular file".into()));
     }
+    // Encryption is applied at the Volume layer with the block address as XTS
+    // tweak. This path reads raw blocks and re-places them at new addresses,
+    // so it would compress ciphertext AND break the tweak — the file becomes
+    // permanently unreadable. Refuse until compression is FEK-aware.
+    if inode.is_encrypted() {
+        return Err(CompressError::Io(
+            "file is encrypted — offline compression would destroy it \
+             (encryption and compression are not yet composable)".into()));
+    }
     let max_size = max_inline_file_size();
     if inode.size > max_size {
         return Err(CompressError::FileTooLarge { size: inode.size, max: max_size });
@@ -670,6 +679,10 @@ pub fn decompress_file_offline(
 
     if !inode.is_compressed() {
         return Err(CompressError::NotCompressed);
+    }
+    if inode.is_encrypted() {
+        return Err(CompressError::Io(
+            "file is encrypted — offline decompression is not FEK-aware".into()));
     }
 
     // Load block table from xattr

@@ -588,6 +588,15 @@ pub fn recover_orphans(
         // Walk each volume's omap + inode tree.
         if let Ok(volumes) = cat.list(dev, &container_omap) {
             for vol_rec in &volumes {
+                // The keybag holds the wrapped VEK and is referenced only by
+                // the volume record — no tree points at it. Omitting it here
+                // made rollback force_free the key: the volume becomes
+                // permanently undecryptable, with every byte still on disk.
+                if vol_rec.keybag_block != 0
+                    && vol_rec.keybag_block != crate::block::BLOCK_ADDR_INVALID
+                {
+                    reachable.insert(vol_rec.keybag_block);
+                }
                 walk_volume_reachable(dev, vol_rec.omap_root, vol_rec.next_oid,
                     vol_rec.inode_tree_root, &mut reachable, total_blocks)?;
             }

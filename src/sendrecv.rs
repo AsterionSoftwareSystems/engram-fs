@@ -692,6 +692,16 @@ fn send_file<W: Write>(
     name: &str,
     w: &mut W,
 ) -> Result<(), SendRecvError> {
+    // The stream format is always plaintext. read_at_with_omap only decrypts
+    // when the volume was unlocked; a send from a locked (or CLI, keyless)
+    // context would emit ciphertext labelled as file content — silently
+    // unusable on receive. Refuse rather than produce a poisoned backup.
+    if inode.is_encrypted() && vol.per_file_vek.is_none() {
+        return Err(SendRecvError::Volume(format!(
+            "inode {} is encrypted and the volume is locked — unlock with a \
+             passphrase to send, or the stream would carry ciphertext", inode.id)));
+    }
+
     let payload = encode_mkfile(inode.id, inode.mode, inode.uid, inode.gid, name);
     write_record(w, RecordType::Mkfile, &payload)?;
 
@@ -853,6 +863,14 @@ pub fn receive_full<R: Read>(
                     .copied()
                     .ok_or_else(|| SendRecvError::Format(
                         format!("xattr for unmapped inode {}", stream_id)))?;
+                // engram.* is filesystem state, not user data: a stream that sets
+                // engram.fek_id or engram.compression rewrites the target's key
+                // derivation or block map. Internal xattrs are excluded on send,
+                // so a stream carrying one is malformed or hostile.
+                if name.starts_with("engram.") {
+                    return Err(SendRecvError::Format(format!(
+                        "stream sets internal xattr \"{}\" — refusing", name)));
+                }
                 vol.set_xattr_with_omap(dev, alloc, omap, local_id, &name, &value, 0)?;
             }
             RecordType::DirEntry => {
@@ -1044,14 +1062,16 @@ pub fn receive_incremental<R: Read>(
                 break;
             }
             RecordType::Delete => {
-                let (_stream_parent, name, inode_type) = decode_delete(&payload)?;
+                let (_stream_parent, name, _stream_type) = decode_delete(&payload)?;
                 // Look up by name in the live tree.
                 if let Some(&(inode_id, parent_id)) = name_to_id.get(&name) {
-                    // Remove dir entry.
+                    let inode = vol.get_inode_with_omap(dev, omap, inode_id)?;
+                    // Trust the LOCAL inode's type, never the stream's: a
+                    // crafted record claiming "file" for a directory made
+                    // release_file_blocks unref the dir's B-tree root OID as
+                    // if it were a data block address — freeing live metadata.
                     let _ = vol.remove_dir_entry_with_omap(dev, alloc, omap, parent_id, &name);
-                    // Release data blocks and delete inode.
-                    if inode_type != InodeType::Directory {
-                        let inode = vol.get_inode_with_omap(dev, omap, inode_id)?;
+                    if !inode.is_dir() {
                         let _ = release_file_blocks(alloc, vol, &inode);
                     }
                     let _ = vol.delete_inode_with_omap(dev, alloc, omap, inode_id);
@@ -1121,17 +1141,35 @@ pub fn receive_incremental<R: Read>(
             }
             RecordType::DataChunk => {
                 let (stream_id, offset, data) = decode_data_chunk(&payload)?;
+                // No identity fallback: an unmapped id used to address ANY
+                // pre-existing inode in the target volume. An incremental
+                // stream must only touch inodes its parent snapshot created,
+                // and those are in id_map.
                 let local_id = id_map.get(&stream_id)
                     .copied()
-                    .unwrap_or(stream_id);
+                    .ok_or_else(|| SendRecvError::Format(format!(
+                        "incremental stream references unmapped inode {}", stream_id)))?;
                 let written = vol.write_at_with_omap(dev, alloc, omap, local_id, offset, data)? as u64;
                 report.bytes_written += written;
             }
             RecordType::Xattr => {
                 let (stream_id, name, value) = decode_xattr(&payload)?;
+                // No identity fallback: an unmapped id used to address ANY
+                // pre-existing inode in the target volume. An incremental
+                // stream must only touch inodes its parent snapshot created,
+                // and those are in id_map.
                 let local_id = id_map.get(&stream_id)
                     .copied()
-                    .unwrap_or(stream_id);
+                    .ok_or_else(|| SendRecvError::Format(format!(
+                        "incremental stream references unmapped inode {}", stream_id)))?;
+                // engram.* is filesystem state, not user data: a stream that sets
+                // engram.fek_id or engram.compression rewrites the target's key
+                // derivation or block map. Internal xattrs are excluded on send,
+                // so a stream carrying one is malformed or hostile.
+                if name.starts_with("engram.") {
+                    return Err(SendRecvError::Format(format!(
+                        "stream sets internal xattr \"{}\" — refusing", name)));
+                }
                 vol.set_xattr_with_omap(dev, alloc, omap, local_id, &name, &value, 0)?;
             }
             RecordType::DirEntry => {
@@ -1146,9 +1184,14 @@ pub fn receive_incremental<R: Read>(
             }
             RecordType::SetAttrs => {
                 let (stream_id, modified, accessed, changed) = decode_set_attrs(&payload)?;
+                // No identity fallback: an unmapped id used to address ANY
+                // pre-existing inode in the target volume. An incremental
+                // stream must only touch inodes its parent snapshot created,
+                // and those are in id_map.
                 let local_id = id_map.get(&stream_id)
                     .copied()
-                    .unwrap_or(stream_id);
+                    .ok_or_else(|| SendRecvError::Format(format!(
+                        "incremental stream references unmapped inode {}", stream_id)))?;
                 let mut inode = vol.get_inode_with_omap(dev, omap, local_id)?;
                 inode.modified = modified;
                 inode.accessed = accessed;

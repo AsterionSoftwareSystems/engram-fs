@@ -45,6 +45,44 @@ fn usage() {
     eprintln!("  engram-fs info                <image>                         Show image summary");
 }
 
+
+/// The image path a mutating command targets, if this invocation mutates.
+///
+/// Read-only verbs (info, fsck, scrub, list, diff, history, send, defrag
+/// --analyze, trim --dry-run) return None: they are safe against a live
+/// mount because the FUSE server never writes the blocks they read without
+/// checkpointing first, and a torn read only produces a false report.
+fn mutating_target(args: &[String]) -> Option<&str> {
+    let verb = args.get(1)?.as_str();
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let analyze = args.iter().any(|a| a == "--analyze");
+
+    let image_at = |i: usize| args.get(i).map(|s| s.as_str());
+
+    match verb {
+        // <verb> <image> ...
+        "populate" | "restore" | "receive" | "rekey" | "compress" | "decompress"
+        | "move" | "clone" => image_at(2),
+        "trim" => if dry_run { None } else { image_at(2) },
+        "defrag" => if dry_run || analyze || args.get(2).map(|s| s.as_str()) == Some("--online") {
+            None
+        } else {
+            // defrag [--flags] <image>
+            args.iter().skip(2).find(|a| !a.starts_with("--")).map(|s| s.as_str())
+        },
+        "label" => if args.len() > 3 { image_at(2) } else { None }, // set, not read
+        "fsck" => if args.iter().any(|a| a == "--repair") { image_at(2) } else { None },
+        // <verb> <sub> <image> ...
+        "snapshot" | "volume" | "checkpoint" => {
+            let sub = args.get(2)?.as_str();
+            let mutating = matches!(sub,
+                "create" | "delete" | "rollback" | "rename" | "set-quota" | "set-reserve");
+            if mutating { image_at(3) } else { None }
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     env_logger::init();
 
@@ -52,6 +90,17 @@ fn main() {
     if args.len() < 2 {
         usage();
         process::exit(1);
+    }
+
+    // A live read-write mount owns the allocator and the checkpoint ring.
+    // An offline command that writes while it is mounted is a second writer:
+    // both hand out the same blocks. One gate for every mutating verb —
+    // adding a command without adding it here fails safe (unguarded reads).
+    if let Some(image) = mutating_target(&args) {
+        if let Err(e) = engram_fs::fuse_fs::ensure_not_mounted(image) {
+            eprintln!("Error: {}", e);
+            process::exit(2);
+        }
     }
 
     match args[1].as_str() {

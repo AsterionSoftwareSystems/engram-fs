@@ -836,7 +836,11 @@ impl Volume {
         // Single O(extents) pass to resolve all physical addresses.
         let runs = inode.resolve_block_range(first_block, block_count);
 
-        let mut result = Vec::with_capacity(effective_len);
+        // effective_len derives from inode.size, which comes off disk. Reserve
+        // only what the file's actual extents can produce, so a crafted size of
+        // 2^63 cannot ask the allocator for exabytes before the first read.
+        let capacity_bound = (inode.logical_blocks().saturating_mul(bs)) as usize;
+        let mut result = Vec::with_capacity(effective_len.min(capacity_bound));
         let mut byte_pos = offset;
         let mut remaining = effective_len;
 
@@ -2353,6 +2357,15 @@ pub fn move_file_cross_volume(
     dst_parent: InodeId,
     dst_name: &str,
 ) -> Result<InodeId, MoveError> {
+    // The copy path reads and writes through read_at/write_at on DIFFERENT
+    // volumes: the destination has its own VEK (or none), so the bytes would
+    // land as plaintext in an encrypted volume, or as undecryptable ciphertext.
+    // Refuse instead of silently stripping encryption.
+    if src_vol.record.encrypted || dst_vol.record.encrypted {
+        return Err(MoveError::Volume(VolumeError::Format(
+            "cross-volume move involving an encrypted volume is not supported \
+             (source and destination hold different keys)".into())));
+    }
     // Reject same-volume moves.
     if src_vol.volume_id() == dst_vol.volume_id() {
         return Err(MoveError::SameVolume);
@@ -2367,6 +2380,14 @@ pub fn move_file_cross_volume(
     // 2. Reject directories.
     if src_inode.is_dir() {
         return Err(MoveError::IsDirectory { id: src_inode.id });
+    }
+
+    // 2b. Reject encrypted files: the copy below goes through read_at/write_at
+    // on two different volumes, and the destination cannot derive the source's
+    // FEK — the bytes would land as plaintext or as undecryptable ciphertext.
+    if src_inode.is_encrypted() {
+        return Err(MoveError::Volume(VolumeError::Format(
+            "cannot move an encrypted file across volumes (key does not travel)".into())));
     }
 
     // 3. Reject hardlinks (link_count > 1).

@@ -412,6 +412,35 @@ pub(crate) fn resolve_catalog_root(
 
 // ── Lock file helpers ──────────────────────────────────────────────
 
+
+/// Refuse to mutate an image that a live mount holds.
+///
+/// Every offline command that writes must call this: the FUSE mount owns the
+/// allocator and the checkpoint ring, so a second writer produces guaranteed
+/// corruption (two allocators handing out the same blocks). Returns the PID
+/// of the holder when refused.
+pub fn ensure_not_mounted(image_path: &str) -> Result<(), String> {
+    let path = lock_file_path(image_path);
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return Ok(()), // no lock file → not mounted
+    };
+    let pid: u32 = match contents.lines().next().and_then(|l| l.trim().parse().ok()) {
+        Some(p) => p,
+        None => return Ok(()), // unreadable lock: treat as stale
+    };
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    let alive = rc == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if alive {
+        return Err(format!(
+            "image is mounted read-write by PID {} — offline changes would corrupt it. \
+             Unmount first (fusermount3 -u <mountpoint>), or use the online interface.",
+            pid));
+    }
+    Ok(())
+}
+
 /// Path for the image lock file: `<image>.lock`.
 fn lock_file_path(image_path: &str) -> PathBuf {
     PathBuf::from(format!("{}.lock", image_path))
@@ -428,7 +457,12 @@ fn acquire_lock_file(image_path: &str) -> Result<PathBuf, String> {
         if let Some(pid_str) = contents.lines().next() {
             if let Ok(pid) = pid_str.trim().parse::<u32>() {
                 // Check if process is still running (kill -0).
-                let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+                // kill(pid, 0) == 0 → alive. EPERM → alive but owned by
+                // another user (treating that as "stale" let a second writer
+                // in). Only ESRCH means the process is really gone.
+                let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+                let alive = rc == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
                 if alive {
                     return Err(format!(
                         "image is already mounted read-write by PID {} (lock file: {:?}). \
@@ -441,10 +475,25 @@ fn acquire_lock_file(image_path: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    // Write our PID to the lock file.
+    // Create atomically: exists()-then-write loses the race between two
+    // mounts starting together. O_EXCL makes exactly one of them win.
+    // The stale-lock case was already handled above (the holder is dead), so
+    // one removal + retry is enough; a second AlreadyExists means a live
+    // competitor created it in between, and that one wins.
+    use std::io::Write;
     let pid = std::process::id();
-    std::fs::write(&path, format!("{}\n", pid))
-        .map_err(|e| format!("create lock file {:?}: {}", path, e))?;
+    let open_excl = || std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+    let mut f = match open_excl() {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&path);
+            open_excl().map_err(|e2| format!(
+                "image is already locked (lock file: {:?}): {}", path, e2))?
+        }
+        Err(e) => return Err(format!("create lock file {:?}: {}", path, e)),
+    };
+    f.write_all(format!("{}\n", pid).as_bytes())
+        .map_err(|e| format!("write lock file {:?}: {}", path, e))?;
     info!("acquired lock file {:?} (PID {})", path, pid);
     Ok(path)
 }

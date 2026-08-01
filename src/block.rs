@@ -325,9 +325,7 @@ impl BlockDevice {
         // Double-check: another thread may have populated it while we read.
         let mut cache = self.cache.write().unwrap();
         if cache.len() >= MAX_CACHE_ENTRIES {
-            // Safety valve: flush dirty + clear
-            let _ = self.flush_dirty_locked(&mut cache);
-            cache.clear();
+            self.relieve_pressure_locked(&mut cache)?;
         }
         cache.entry(addr).or_insert(CacheEntry { data: disk_buf, dirty: false });
         Ok(())
@@ -345,10 +343,8 @@ impl BlockDevice {
             entry.dirty = true;
             return Ok(());
         }
-        // Safety valve
         if cache.len() >= MAX_CACHE_ENTRIES {
-            let _ = self.flush_dirty_locked(&mut cache);
-            cache.clear();
+            self.relieve_pressure_locked(&mut cache)?;
         }
         cache.insert(addr, CacheEntry { data: *buf, dirty: true });
         Ok(())
@@ -357,6 +353,22 @@ impl BlockDevice {
     /// Write a zeroed block at the given address.
     pub fn zero_block_at(&self, addr: BlockAddress) -> Result<(), BlockError> {
         self.write_block(addr, &zero_block())
+    }
+
+    /// Cache pressure relief: flush dirty entries, then evict CLEAN ones only.
+    ///
+    /// The old valve did `let _ = flush(); cache.clear()` — if the flush
+    /// failed (ENOSPC, EIO), the error was discarded and the still-dirty
+    /// entries were dropped anyway: acknowledged writes vanished with no
+    /// error path anywhere. Now a failed flush propagates, and eviction never
+    /// touches an entry whose contents are not yet on disk.
+    fn relieve_pressure_locked(
+        &self,
+        cache: &mut HashMap<BlockAddress, CacheEntry>,
+    ) -> Result<(), BlockError> {
+        self.flush_dirty_locked(cache)?;
+        cache.retain(|_, e| e.dirty);
+        Ok(())
     }
 
     /// Flush dirty blocks to disk. Caller must hold cache write-lock.
