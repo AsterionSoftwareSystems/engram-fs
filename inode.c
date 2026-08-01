@@ -129,6 +129,16 @@ static int engram_load_overflow_extents(struct super_block *sb,
 		       total_count);
 		return -EINVAL;
 	}
+
+	/* Plausible-but-huge lists are refused rather than served: the list is
+	 * resident for as long as the inode is cached, so an unbounded one is
+	 * an out-of-memory condition attributable to nothing in particular.
+	 * Failing the open with -EFBIG degrades predictably instead. */
+	if (total_count > ENGRAM_MAX_INODE_EXTENTS) {
+		pr_err("engram: inode with %u extents exceeds the %u-extent limit\n",
+		       total_count, ENGRAM_MAX_INODE_EXTENTS);
+		return -EFBIG;
+	}
 	extents = kvmalloc_array(total_count, sizeof(*extents), GFP_KERNEL);
 	if (!extents)
 		return -ENOMEM;
@@ -356,23 +366,50 @@ fail:
 /* ── Extent resolution (Sprint 14.4) ────────────────────────────── */
 
 /*
- * Resolve a logical block number to a physical block address.
- * Returns 0 for holes (sparse) or out-of-range.
+ * Reads walk the file forward, so resolution keeps a cursor on the extent it
+ * last landed in. Rescanning from extents[0] for every 4 KB block made a
+ * sequential read of an E-extent file cost O(E) per block.
  */
-static u64 engram_resolve_block(struct engram_inode_info *ei, u64 logical_block)
+struct engram_extent_cursor {
+	u32 idx;         /* extent the cursor currently sits on */
+	u64 base;        /* logical block at which extents[idx] begins */
+	u64 prefetched;  /* logical block up to which readahead was queued */
+	bool prefetch;   /* false: caller is not walking the file forward */
+};
+
+static void engram_cursor_init(struct engram_extent_cursor *cur, bool prefetch)
 {
-	u64 remaining = logical_block;
-	u32 i;
+	cur->idx = 0;
+	cur->base = 0;
+	cur->prefetched = 0;
+	cur->prefetch = prefetch;
+}
 
-	for (i = 0; i < ei->num_extents; i++) {
-		struct engram_extent *ext = &ei->extents[i];
+/*
+ * Resolve a logical block number to a physical block address, advancing the
+ * cursor. Returns 0 for holes (sparse) or out-of-range.
+ */
+static u64 engram_resolve_block(struct engram_inode_info *ei,
+				struct engram_extent_cursor *cur,
+				u64 logical_block)
+{
+	/* Backward jump: the cursor is past the target, so restart the walk.
+	 * Correctness does not depend on the cursor being where we left it. */
+	if (logical_block < cur->base) {
+		cur->idx = 0;
+		cur->base = 0;
+	}
 
-		if (remaining < ext->count) {
+	while (cur->idx < ei->num_extents) {
+		const struct engram_extent *ext = &ei->extents[cur->idx];
+
+		if (logical_block - cur->base < ext->count) {
 			if (ext->start == 0)
 				return 0; /* Hole */
-			return ext->start + remaining;
+			return ext->start + (logical_block - cur->base);
 		}
-		remaining -= ext->count;
+		cur->base += ext->count;
+		cur->idx++;
 	}
 
 	return 0; /* Out of range */
@@ -380,7 +417,50 @@ static u64 engram_resolve_block(struct engram_inode_info *ei, u64 logical_block)
 
 /* ── File read (Sprint 14.4) ────────────────────────────────────── */
 
-static int engram_readfolio(struct file *file, struct folio *folio)
+/* Blocks queued per readahead hint: 128 KB, one window per hop. */
+#define ENGRAM_PREFETCH_BLOCKS 32
+
+/*
+ * Ask the block layer to start fetching the blocks that the folio loop is
+ * about to want, so a sequential read is not one synchronous round-trip per
+ * 4 KB. This is a hint only — it copies the cursor, reports no errors, and a
+ * wrong guess costs a cache miss, never wrong data.
+ */
+static void engram_prefetch_window(struct super_block *sb,
+				   struct engram_inode_info *ei,
+				   struct engram_extent_cursor *cur,
+				   u64 logical_block, u64 nr_blocks)
+{
+	struct engram_extent_cursor scan = *cur;
+	u64 block_count = ENGRAM_SB(sb)->esb.block_count;
+	u64 end, i;
+
+	if (!cur->prefetch)
+		return;
+
+	if (logical_block < cur->prefetched)
+		return; /* window already queued */
+
+	end = logical_block + ENGRAM_PREFETCH_BLOCKS;
+	if (end > nr_blocks)
+		end = nr_blocks;
+
+	for (i = logical_block; i < end; i++) {
+		u64 phys = engram_resolve_block(ei, &scan, i);
+
+		if (phys != 0 && phys < block_count)
+			sb_breadahead(sb, phys);
+	}
+
+	cur->prefetched = end;
+}
+
+/*
+ * Fill one folio. Unlocks the folio on every path, so both .read_folio and
+ * .readahead can hand it straight over.
+ */
+static int engram_read_one_folio(struct folio *folio,
+				 struct engram_extent_cursor *cur)
 {
 	struct inode *inode = folio->mapping->host;
 	struct engram_inode_info *ei = ENGRAM_I(inode);
@@ -388,6 +468,7 @@ static int engram_readfolio(struct file *file, struct folio *folio)
 	loff_t isize = i_size_read(inode);
 	pgoff_t index = folio->index;
 	u64 logical_block;
+	u64 nr_blocks;
 	unsigned int blocksize = ENGRAM_BLOCK_SIZE;
 	unsigned int blocks_per_page;
 	unsigned int i;
@@ -406,6 +487,9 @@ static int engram_readfolio(struct file *file, struct folio *folio)
 
 	blocks_per_page = folio_size(folio) / blocksize;
 	logical_block = (u64)index * blocks_per_page;
+	nr_blocks = ((u64)isize + blocksize - 1) / blocksize;
+
+	engram_prefetch_window(sb, ei, cur, logical_block, nr_blocks);
 
 	kaddr = kmap_local_folio(folio, 0);
 
@@ -419,7 +503,7 @@ static int engram_readfolio(struct file *file, struct folio *folio)
 			continue;
 		}
 
-		phys = engram_resolve_block(ei, logical_block + i);
+		phys = engram_resolve_block(ei, cur, logical_block + i);
 		if (phys == 0) {
 			/* Hole or unallocated — zero fill */
 			memset(kaddr + i * blocksize, 0, blocksize);
@@ -449,6 +533,37 @@ static int engram_readfolio(struct file *file, struct folio *folio)
 	folio_mark_uptodate(folio);
 	folio_unlock(folio);
 	return 0;
+}
+
+static int engram_readfolio(struct file *file, struct folio *folio)
+{
+	struct engram_extent_cursor cur;
+
+	/*
+	 * No prefetch here. The cursor dies with this one folio, so the window
+	 * would re-arm on every call: a random 4 KB read or an mmap fault would
+	 * pay 32 extent resolutions and 32 async block reads it will not use.
+	 * Sequential access reaches .readahead, which is where the hint pays.
+	 */
+	engram_cursor_init(&cur, false);
+	return engram_read_one_folio(folio, &cur);
+}
+
+/*
+ * Readahead hands folios out in ascending index order, so one cursor serves
+ * the whole batch and the extent list is walked once per window instead of
+ * once per block. A folio left !uptodate here is simply retried through
+ * .read_folio, which is where the error reaches the caller.
+ */
+static void engram_readahead(struct readahead_control *rac)
+{
+	struct engram_extent_cursor cur;
+	struct folio *folio;
+
+	engram_cursor_init(&cur, true);
+
+	while ((folio = readahead_folio(rac)) != NULL)
+		engram_read_one_folio(folio, &cur);
 }
 
 /* ── Symlink (Sprint 14.3) ──────────────────────────────────────── */
@@ -837,6 +952,7 @@ static const struct file_operations engram_file_fops = {
 
 static const struct address_space_operations engram_aops = {
 	.read_folio = engram_readfolio,
+	.readahead  = engram_readahead,
 };
 
 static const struct inode_operations engram_symlink_iops = {

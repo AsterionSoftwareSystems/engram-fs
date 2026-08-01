@@ -321,6 +321,46 @@ struct btree_stack_entry {
 };
 
 /*
+ * The traversal stack starts small and doubles on demand: a readdir of a
+ * two-node directory used to allocate the worst case up front. The ceiling
+ * still has to exist — it is the only bound on a node's fan-out, and a
+ * 4 KB node cannot describe more than ~370 children, so a legitimate tree
+ * of MAX_BTREE_DEPTH levels never comes close to it.
+ */
+#define BTREE_STACK_INIT  64
+#define BTREE_STACK_MAX   16384
+
+struct btree_stack {
+	struct btree_stack_entry *entries;
+	int sp;
+	int cap;
+};
+
+static int btree_stack_push(struct btree_stack *st, u64 addr)
+{
+	if (st->sp == st->cap) {
+		struct btree_stack_entry *grown;
+		int cap = st->cap * 2;
+
+		if (cap > BTREE_STACK_MAX) {
+			pr_err("engram: btree: traversal stack limit — corrupt fan-out?\n");
+			return -ENOMEM;
+		}
+
+		grown = krealloc_array(st->entries, cap, sizeof(*grown),
+				       GFP_KERNEL);
+		if (!grown)
+			return -ENOMEM;
+
+		st->entries = grown;
+		st->cap = cap;
+	}
+
+	st->entries[st->sp++].addr = addr;
+	return 0;
+}
+
+/*
  * Iterative in-order traversal of all leaves.
  *
  * Uses a heap-allocated stack to avoid kernel stack overflow on deep trees.
@@ -337,8 +377,7 @@ static int btree_for_each_impl(struct super_block *sb,
 					    void *ctx),
 				void *ctx)
 {
-	struct btree_stack_entry *stack;
-	int sp = 0;
+	struct btree_stack st = { .sp = 0, .cap = BTREE_STACK_INIT };
 	int err = 0;
 	/* A child-pointer cycle keeps the stack SHALLOW (pop A, push B, pop B,
 	 * push A ...) so the stack bound alone cannot terminate it. Cap total
@@ -348,20 +387,20 @@ static int btree_for_each_impl(struct super_block *sb,
 	if (tree->root == 0)
 		return 0;
 
-	stack = kmalloc_array(MAX_BTREE_DEPTH * 256, sizeof(*stack), GFP_KERNEL);
-	if (!stack)
+	st.entries = kmalloc_array(st.cap, sizeof(*st.entries), GFP_KERNEL);
+	if (!st.entries)
 		return -ENOMEM;
 
 	/* Push root */
-	stack[sp++].addr = tree->root;
+	st.entries[st.sp++].addr = tree->root;
 
-	while (sp > 0) {
+	while (st.sp > 0) {
 		struct buffer_head *bh;
 		struct engram_btree_header hdr;
 		const u8 *data;
 		u64 addr, phys;
 
-		addr = stack[--sp].addr;
+		addr = st.entries[--st.sp].addr;
 
 		if (++visited > (4u << 20)) {
 			pr_err("engram: btree: node visit cap exceeded — cycle in child pointers?\n");
@@ -417,15 +456,16 @@ static int btree_for_each_impl(struct super_block *sb,
 		} else {
 			/*
 			 * Internal node: collect children, push in reverse.
-			 * Max children per node fits in the stack we already
-			 * allocated (MAX_BTREE_DEPTH * 256 entries).
+			 * The stack grows on demand, so a node with more
+			 * children than the current capacity is served rather
+			 * than refused — up to BTREE_STACK_MAX.
 			 *
 			 * We parse first, then push in reverse for correct
 			 * left-to-right traversal. Use a small save_sp to
 			 * mark where we start appending in the stack itself.
 			 */
 			size_t pos = ENGRAM_BTREE_HEADER_SIZE;
-			int save_sp = sp;
+			int save_sp = st.sp;
 			u32 i, nchildren;
 
 			if (pos + 8 > ENGRAM_FLETCHER64_OFFSET) {
@@ -435,12 +475,11 @@ static int btree_for_each_impl(struct super_block *sb,
 			}
 
 			/* Leftmost child — append temporarily */
-			if (sp >= MAX_BTREE_DEPTH * 256) {
+			err = btree_stack_push(&st, engram_get_le64(data + pos));
+			if (err) {
 				brelse(bh);
-				err = -ENOMEM;
 				goto out;
 			}
-			stack[sp++].addr = engram_get_le64(data + pos);
 			pos += 8;
 
 			for (i = 0; i < hdr.num_keys; i++) {
@@ -457,22 +496,23 @@ static int btree_for_each_impl(struct super_block *sb,
 
 				pos += entry_klen;
 
-				if (sp >= MAX_BTREE_DEPTH * 256) {
+				err = btree_stack_push(&st,
+						       engram_get_le64(data + pos));
+				if (err) {
 					brelse(bh);
-					err = -ENOMEM;
 					goto out;
 				}
-				stack[sp++].addr = engram_get_le64(data + pos);
 				pos += 8;
 			}
 
 			/* Reverse the children we just pushed [save_sp..sp) */
-			nchildren = sp - save_sp;
+			nchildren = st.sp - save_sp;
 			for (i = 0; i < nchildren / 2; i++) {
-				u64 tmp = stack[save_sp + i].addr;
-				stack[save_sp + i].addr =
-					stack[sp - 1 - i].addr;
-				stack[sp - 1 - i].addr = tmp;
+				u64 tmp = st.entries[save_sp + i].addr;
+
+				st.entries[save_sp + i].addr =
+					st.entries[st.sp - 1 - i].addr;
+				st.entries[st.sp - 1 - i].addr = tmp;
 			}
 		}
 
@@ -480,7 +520,7 @@ static int btree_for_each_impl(struct super_block *sb,
 	}
 
 out:
-	kfree(stack);
+	kfree(st.entries);
 	return err;
 }
 

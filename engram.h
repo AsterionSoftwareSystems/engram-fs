@@ -27,6 +27,16 @@
 /* Fletcher-64 footer position (last 8 bytes of a block) */
 #define ENGRAM_FLETCHER64_OFFSET (ENGRAM_BLOCK_SIZE - 8)
 
+/*
+ * Extents a single inode may hold in memory. The whole list is loaded at
+ * iget, 16 bytes per extent, so this bounds one open inode at 4 MB — enough
+ * to map a 1 GB file even if every block sits in its own extent. Past it the
+ * inode is refused with -EFBIG: a pathologically fragmented file (or an image
+ * crafted to claim it is) must not be able to pin hundreds of megabytes of
+ * kernel memory per open.
+ */
+#define ENGRAM_MAX_INODE_EXTENTS  (1u << 18)
+
 /* ── On-disk superblock layout ─────────────────────────────────────
  *
  * Serialized at a fixed position within each checkpoint ring slot.
