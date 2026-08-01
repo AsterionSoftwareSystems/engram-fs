@@ -217,6 +217,51 @@ MOUNTED=0; LOOP=""
 rm -f "$TEST_IMG"
 rmdir "$MNT" 2>/dev/null || true
 
+# 11b. Volume selection (-o volume=NAME)
+echo "--- Step 11b: volume selection ---"
+VOLIMG=/tmp/engram-volsel-test.img
+rm -f "$VOLIMG"
+"$ENGRAM_FS" mkfs "$VOLIMG" 10000 >/dev/null
+"$ENGRAM_FS" populate "$VOLIMG" >/dev/null 2>&1
+"$ENGRAM_FS" volume create "$VOLIMG" data >/dev/null 2>&1
+insmod "$MODULE_DIR/engram.ko" 2>/dev/null
+VLOOP2=$(losetup --find --show "$VOLIMG")
+mkdir -p /tmp/engram-volmnt
+# default (no option) → "root" volume, must show the populated files
+if mount -t engram -o ro "$VLOOP2" /tmp/engram-volmnt 2>/dev/null; then
+    if [ -f /tmp/engram-volmnt/hello.txt ]; then
+        ok "default mount selects volume 'root'"
+    else
+        fail "default mount: hello.txt missing"
+    fi
+    umount /tmp/engram-volmnt
+else
+    fail "default mount failed"
+fi
+# -o volume=data → the empty second volume, must mount and be empty
+if mount -t engram -o ro,volume=data "$VLOOP2" /tmp/engram-volmnt 2>/dev/null; then
+    COUNT=$(ls -A /tmp/engram-volmnt | wc -l)
+    if [ "$COUNT" -eq 0 ]; then
+        ok "-o volume=data mounts the second volume (empty, as created)"
+    else
+        fail "-o volume=data: expected empty volume, got $COUNT entries"
+    fi
+    umount /tmp/engram-volmnt
+else
+    fail "-o volume=data mount failed"
+    dmesg | tail -3
+fi
+# nonexistent volume → must refuse
+if mount -t engram -o ro,volume=nope "$VLOOP2" /tmp/engram-volmnt 2>/dev/null; then
+    fail "-o volume=nope should have been refused"
+    umount /tmp/engram-volmnt
+else
+    ok "-o volume=nope refused"
+fi
+losetup -d "$VLOOP2" 2>/dev/null
+rmmod engram 2>/dev/null
+rm -f "$VOLIMG"; rmdir /tmp/engram-volmnt 2>/dev/null
+
 # 12. Superblock validation: forge an insane-but-checksummed newest slot.
 echo "--- Step 12: mount rejects insane superblock ---"
 VIMG=/tmp/engram-validate-test.img
