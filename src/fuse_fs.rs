@@ -3896,11 +3896,31 @@ fn retire_stale_checkpoints(dev: &BlockDevice) -> Result<(), String> {
 ///
 /// Refuses to run against a live read-write mount via the `ensure_not_mounted`
 /// gate in the CLI (`mutating_target` routes non-`--dry-run` trim through it).
+///
+/// Verify-before-destroy: punching a block that fsck classifies as
+/// use-after-free (reachable from a live inode, yet marked free in the bitmap)
+/// turns recoverable corruption into zeroes with no error path anywhere. The
+/// check runs here, at the point of destruction, so every caller inherits it —
+/// `force` exists for the operator who has decided the data is already lost.
 pub fn trim_image(
-    dev: &BlockDevice,
+    dev: &mut BlockDevice,
     alloc: &Allocator,
+    sb: &Superblock,
     dry_run: bool,
+    force: bool,
 ) -> Result<TrimReport, String> {
+    if !dry_run && !force {
+        let report = crate::fsck::fsck(dev, alloc, sb);
+        let uaf = report.findings.iter()
+            .filter(|f| f.category == "bitmap" && f.message.contains("use-after-free"))
+            .count();
+        if uaf > 0 {
+            return Err(format!(
+                "image has {} block(s) reachable but marked free (use-after-free) — \
+                 trimming would zero live data permanently. Run `fsck --repair` \
+                 first, or pass --force to trim anyway.", uaf));
+        }
+    }
     let total = alloc.total_blocks();
     let mut runs: Vec<(BlockAddress, u64)> = Vec::new();
     let mut current_start: Option<BlockAddress> = None;

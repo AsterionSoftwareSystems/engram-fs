@@ -1359,8 +1359,11 @@ fn smoke_l_trim_defrag() {
     // flush_trim was called by alloc.flush() which queues trims; now flush them.
     dev.flush_trim().unwrap();
 
-    // Also do offline trim to verify the API.
-    let trim_report = engram_fs::fuse_fs::trim_image(&dev, &alloc, false).unwrap();
+    // Also do offline trim to verify the API. force=true: this exercises the
+    // punch path itself, and the superblock here is mid-update (the test builds
+    // the final one below), so the verify pass would have nothing coherent to
+    // check. The refusal path has its own coverage in space_test.rs.
+    let trim_report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
     assert!(trim_report.blocks_trimmed > 0, "should have free blocks to trim");
 
     // ── Step 9: Final fsck → CLEAN ──
@@ -1558,7 +1561,7 @@ fn smoke_m_trim_defrag_encrypted() {
             &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let trim_report = engram_fs::fuse_fs::trim_image(&dev, &alloc, false).unwrap();
+        let trim_report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
         assert!(trim_report.blocks_trimmed > 0, "encrypted image should have free blocks to trim");
     }
 

@@ -35,7 +35,7 @@ fn usage() {
     eprintln!("  engram-fs scrub --full        <image> [--passphrase <pass>]   Verify all data checksums");
     eprintln!("  engram-fs scrub --resume      <image> [--passphrase <pass>]   Resume previous scrub");
     eprintln!("  engram-fs rekey               <image> <old_pass> <new_pass>   Change encryption passphrase");
-    eprintln!("  engram-fs trim                <image> [--dry-run] [--passphrase <p>]  Reclaim backing file space");
+    eprintln!("  engram-fs trim                <image> [--dry-run] [--force] [--passphrase <p>]  Reclaim backing file space");
     eprintln!("  engram-fs defrag --analyze    <image> [--volume <name>] [--passphrase <p>]");
     eprintln!("  engram-fs defrag              <image> [--threshold N] [--dry-run] [--volume <name>] [--passphrase <p>]");
     eprintln!("  engram-fs defrag --online     <mountpoint> [--threshold N] [--analyze]  Online defrag on mounted fs");
@@ -980,11 +980,13 @@ fn main() {
             }
             let image = &args[2];
             let mut dry_run = false;
+            let mut force = false;
             let mut passphrase: Option<String> = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "--dry-run" => { dry_run = true; i += 1; }
+                    "--force" => { force = true; i += 1; }
                     "--passphrase" => {
                         if i + 1 >= args.len() {
                             eprintln!("Error: --passphrase requires a value");
@@ -1000,7 +1002,7 @@ fn main() {
                     }
                 }
             }
-            match run_trim(image, dry_run, passphrase.as_deref()) {
+            match run_trim(image, dry_run, force, passphrase.as_deref()) {
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!("trim failed: {}", e);
@@ -2442,10 +2444,10 @@ fn run_receive(
     Ok(())
 }
 
-fn run_trim(image: &str, dry_run: bool, passphrase: Option<&str>) -> Result<(), String> {
-    let (dev, alloc, _sb) = open_image_with_passphrase(image, passphrase)?;
+fn run_trim(image: &str, dry_run: bool, force: bool, passphrase: Option<&str>) -> Result<(), String> {
+    let (mut dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
 
-    let report = engram_fs::fuse_fs::trim_image(&dev, &alloc, dry_run)?;
+    let report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, dry_run, force)?;
 
     if dry_run {
         eprintln!("Dry run: would trim {} blocks ({} bytes) in {} runs",

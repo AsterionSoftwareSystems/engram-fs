@@ -615,10 +615,21 @@ ENG-I-0004  info     dry run - no changes were written
 When the backing filesystem cannot punch holes, `space trim` emits `ENG-W-0502`,
 reports `bytes_reclaimed: 0` and exits 1.
 
-> **Never run `space trim` on an image whose `health check` is not clean.**
-> Trim punches holes in blocks the allocator believes are free; if fsck reports
-> `use-after-free` (a reachable block that is free in the bitmap) the punch
-> destroys live data. Repair first, verify clean, then trim.
+> **Trim verifies before it destroys.** Punching a block that fsck classifies as
+> `use-after-free` (reachable from a live inode, yet marked free in the bitmap)
+> turns recoverable corruption into zeroes. `space trim` therefore runs a check
+> first and refuses with `ENG-E-0503`, exit 2:
+>
+> ```
+> $ engramctl space trim /srv/main.img --yes
+> ENG-E-0503  error    image has 3 block(s) reachable but marked free (use-after-free) - trimming would zero live data permanently
+>             hint: run `engramctl health repair <IMAGE> --yes` first, or --force to trim anyway
+> ```
+>
+> Repair first (`engramctl health repair <IMAGE> --yes`), verify clean, then
+> trim. `--force` skips the check for an operator who has already written the
+> data off. The guard lives in the library, so `engram-fs trim` refuses the
+> same way; `--dry-run` never punches and is always allowed.
 
 ### 5.7 `file`
 

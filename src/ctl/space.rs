@@ -763,39 +763,26 @@ fn trim(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     };
     unlock_all(ctx, &img, inv)?;
 
-    // Verify before destroying. TRIM punches every block the bitmap calls
-    // free — including blocks that fsck classifies as use-after-free
-    // (reachable from a live inode, yet marked free). Those are recoverable
-    // today; once punched they read as zeroes with no error path anywhere,
-    // and the damage is permanent. Refuse and point at `health repair`.
-    if !ctx.dry_run {
-        let mut probe = img;
-        ctx.trace("space trim: verifying the image before punching holes");
-        let check = crate::fsck::fsck(&mut probe.dev, &probe.alloc, &probe.sb);
-        let uaf = check
-            .findings
-            .iter()
-            .filter(|fi| fi.category == "bitmap" && fi.message.contains("use-after-free"))
-            .count();
-        img = probe;
-        if uaf > 0 && !inv.flags.present("force") {
-            return Err(CtlError::new(
-                "ENG-E-0503",
-                format!(
-                    "image has {} block(s) reachable but marked free (use-after-free) — \
-                     trimming would zero live data permanently",
-                    uaf
-                ),
-            )
-            .hint("run `engramctl health repair <IMAGE> --yes` first, or --force to trim anyway")
-            .ctx("use_after_free_blocks", JsonValue::u(uaf as u64)));
-        }
-    }
-
     let supported = img.dev.trim_supported();
     ctx.trace("space trim: scanning the bitmap for free runs");
-    let report: TrimReport = fuse_fs::trim_image(&img.dev, &img.alloc, ctx.dry_run)
-        .map_err(|e| lib("ENG-E-0502", "trim image", e).ctx("image", JsonValue::s(path)))?;
+    // trim_image itself refuses when the image has use-after-free blocks
+    // (punching them makes recoverable corruption permanent); --force is the
+    // operator's override. Map that refusal onto its own diagnostic code so
+    // scripts can tell it apart from an I/O failure.
+    let force = inv.flags.present("force");
+    let report: TrimReport = {
+        let Image { ref mut dev, ref alloc, ref sb, .. } = img;
+        fuse_fs::trim_image(dev, alloc, sb, ctx.dry_run, force)
+    }
+    .map_err(|e| {
+        if e.contains("use-after-free") {
+            CtlError::new("ENG-E-0503", e)
+                .hint("run `engramctl health repair <IMAGE> --yes` first, or --force to trim anyway")
+                .ctx("image", JsonValue::s(path))
+        } else {
+            lib("ENG-E-0502", "trim image", e).ctx("image", JsonValue::s(path))
+        }
+    })?;
     // No metadata changed: trim only punches holes in the backing file, so no
     // checkpoint is committed.
 
