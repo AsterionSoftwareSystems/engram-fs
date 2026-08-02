@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
@@ -560,8 +560,77 @@ impl std::fmt::Display for OnlineFsckStatus {
 
 /// Read-only FUSE ops acquire a read lock (concurrent).
 /// Write ops acquire a write lock (exclusive).
+
+/// How often the background committer makes a mount's work durable.
+///
+/// Without it the only checkpoints are fsync, the paranoid path, and unmount:
+/// a machine that loses power mid-session loses EVERYTHING written since the
+/// last fsync — for a workload that never calls fsync (cp, tar, make), that is
+/// the entire session. ext4 commits every 5s by default; matching that bounds
+/// the loss to seconds instead of hours.
+pub const COMMIT_INTERVAL_SECS: u64 = 5;
+
+/// Spawn the background committer. Returns a handle that stops it on drop.
+///
+/// It takes the write lock only when there is something to commit, and skips
+/// silently while another thread holds it — a periodic commit must never
+/// contend with foreground I/O.
+fn spawn_committer(state: Arc<RwLock<FsState>>, interval_secs: u64) -> CommitterHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("engram-commit".to_string())
+        .spawn(move || {
+            let tick = std::time::Duration::from_millis(250);
+            let period = std::time::Duration::from_secs(interval_secs);
+            let mut last = std::time::Instant::now();
+            while !stop_thread.load(Ordering::Relaxed) {
+                std::thread::sleep(tick);
+                if last.elapsed() < period {
+                    continue;
+                }
+                last = std::time::Instant::now();
+                // try_write: if a FUSE op holds the lock, skip this tick rather
+                // than stall it. The next tick picks the work up.
+                match state.try_write() {
+                    Ok(mut st) => {
+                        if let Err(e) = st.checkpoint() {
+                            warn!("background commit failed: {}", e);
+                        } else {
+                            debug!("background commit");
+                        }
+                    }
+                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                        let mut st = p.into_inner();
+                        if let Err(e) = st.checkpoint() {
+                            warn!("background commit (after poison) failed: {}", e);
+                        }
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+            }
+        })
+        .ok();
+    CommitterHandle { stop, handle }
+}
+
+/// Stops the background committer when the filesystem goes away.
+struct CommitterHandle {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CommitterHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct EngramFs {
-    state: RwLock<FsState>,
+    state: Arc<RwLock<FsState>>,
     read_only: bool,
     /// If true, checkpoint after every metadata mutation (safe but slow).
     /// If false, checkpoint only on fsync and destroy (fast, crash may lose recent metadata).
@@ -579,6 +648,22 @@ pub struct EngramFs {
     fsck_status: Mutex<OnlineFsckStatus>,
     /// Set once the state lock has been observed poisoned.
     poisoned: AtomicBool,
+    /// Background committer; stopped when the filesystem is dropped.
+    committer: Option<CommitterHandle>,
+    /// Inodes with open file handles, and whether unlink already removed their
+    /// last directory entry. POSIX keeps an unlinked file's data alive until
+    /// the last descriptor closes; without this the reader gets EIO mid-stream
+    /// and the bytes are already gone.
+    open_handles: Mutex<HashMap<u64, OpenState>>,
+}
+
+/// Open-handle bookkeeping for one inode.
+#[derive(Default, Clone, Copy)]
+struct OpenState {
+    /// Number of live descriptors.
+    count: u32,
+    /// The last link is gone; delete when `count` reaches zero.
+    orphaned: bool,
 }
 
 /// Recover a poisoned `Mutex` guard.
@@ -609,12 +694,12 @@ impl EngramFs {
         vol.sampling_factor = sb.sampling_factor;
         let volume_catalog_root = sb.volume_catalog_root;
         EngramFs {
-            state: RwLock::new(FsState {
+            state: Arc::new(RwLock::new(FsState {
                 dev, alloc, vol, omap, sb, integrity,
                 volume_catalog_root, other_reserves_sum,
                 container_omap,
                 inode_cache: InodeCache::new(INODE_CACHE_CAPACITY),
-            }),
+            })),
             read_only,
             paranoid,
             auto_snapshot,
@@ -623,7 +708,19 @@ impl EngramFs {
             defrag_status: Mutex::new(DefragStatus::Idle),
             fsck_status: Mutex::new(OnlineFsckStatus::Idle),
             poisoned: AtomicBool::new(false),
+            committer: None,
+            open_handles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Start the periodic committer (read-write mounts only). Called by the
+    /// mount entry points once the filesystem is fully constructed.
+    pub fn start_background_commits(&mut self, interval_secs: u64) {
+        if self.read_only || interval_secs == 0 {
+            return;
+        }
+        self.committer = Some(spawn_committer(Arc::clone(&self.state), interval_secs));
+        info!("background commits every {}s", interval_secs);
     }
 
     /// Note a poisoned state lock, loudly, but only the first time.
@@ -1084,6 +1181,11 @@ impl Filesystem for EngramFs {
             return;
         }
 
+        {
+            let mut handles = lock_status(&self.open_handles);
+            handles.entry(ino).or_default().count += 1;
+        }
+
         let mut st = self.write_state();
 
         match st.get_inode_cached(ino) {
@@ -1418,6 +1520,25 @@ impl Filesystem for EngramFs {
         }
     }
 
+    /// POSIX: after fsync() on a directory fd, entries created or removed in it
+    /// must survive a power cut. Without this the editor idiom
+    /// (write tmp -> fsync -> rename -> fsync(dir)) reported success and then
+    /// silently reverted — the whole point of the idiom is that last step.
+    fn fsyncdir(
+        &mut self, _req: &Request, ino: u64, _fh: u64, _datasync: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        debug!("fsyncdir: ino={}", ino);
+        let mut st = self.write_state();
+        match st.checkpoint() {
+            Ok(()) => reply.ok(),
+            Err(e) => {
+                warn!("fsyncdir: checkpoint failed: {}", e);
+                reply.error(libc::EIO);
+            }
+        }
+    }
+
     fn flush(
         &mut self, _req: &Request, ino: u64, _fh: u64, _lock_owner: u64,
         reply: fuser::ReplyEmpty,
@@ -1430,7 +1551,47 @@ impl Filesystem for EngramFs {
         &mut self, _req: &Request, ino: u64, _fh: u64, _flags: i32,
         _lock_owner: Option<u64>, _flush: bool, reply: fuser::ReplyEmpty,
     ) {
-        debug!("release: ino={} (no-op)", ino);
+        debug!("release: ino={}", ino);
+
+        // Was this the last descriptor on an unlinked inode? Then its storage
+        // is finally free to go.
+        let finalize = {
+            let mut handles = lock_status(&self.open_handles);
+            match handles.get_mut(&ino) {
+                Some(state) => {
+                    state.count = state.count.saturating_sub(1);
+                    let done = state.count == 0;
+                    let orphaned = state.orphaned;
+                    if done {
+                        handles.remove(&ino);
+                    }
+                    done && orphaned
+                }
+                None => false,
+            }
+        };
+
+        if finalize {
+            let mut st = self.write_state();
+            let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
+            match vol.get_inode_with_omap(dev, omap, ino) {
+                Ok(inode) => {
+                    if !inode.is_dir() {
+                        if let Err(e) = release_file_blocks(alloc, vol, &inode) {
+                            warn!("release: freeing unlinked ino={} failed: {}", ino, e);
+                        }
+                    }
+                    if let Err(e) = vol.delete_inode_with_omap(dev, alloc, omap, ino) {
+                        warn!("release: deleting unlinked ino={} failed: {}", ino, e);
+                    } else {
+                        debug!("release: deleted unlinked ino={} (last handle closed)", ino);
+                    }
+                }
+                Err(e) => warn!("release: unlinked ino={} vanished: {}", ino, e),
+            }
+            st.inode_cache.invalidate(ino);
+        }
+
         reply.ok();
     }
 
@@ -1504,6 +1665,26 @@ impl Filesystem for EngramFs {
         };
         debug!("unlink: parent={} name={:?}", parent, name_str);
 
+        // Resolve first so we can consult the open-handle table before the
+        // state lock is destructured.
+        let target_ino = {
+            let st = self.read_state();
+            match st.vol.lookup_dir_entry_with_omap(&st.dev, &st.omap, parent, name_str) {
+                Ok(Some(e)) => Some(e.inode_id),
+                _ => None,
+            }
+        };
+        let still_open = match target_ino {
+            Some(ino) => {
+                let mut handles = lock_status(&self.open_handles);
+                match handles.get_mut(&ino) {
+                    Some(state) if state.count > 0 => { state.orphaned = true; true }
+                    _ => false,
+                }
+            }
+            None => false,
+        };
+
         let mut st = self.write_state();
         let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
 
@@ -1525,18 +1706,35 @@ impl Filesystem for EngramFs {
                 inode.changed = crate::inode::now_ns();
 
                 if inode.link_count == 0 {
-                    // Last link removed: release data blocks and delete inode.
-                    if !inode.is_dir() {
-                        if let Err(e) = release_file_blocks(alloc, vol, &inode) {
-                            warn!("unlink: release blocks for ino={} failed: {}", inode.id, e);
-                            reply.error(libc::EIO);
+                    // POSIX: an unlinked file lives until its last descriptor
+                    // closes. Deleting here made a reader's next read() return
+                    // EIO with the bytes already freed — and freed blocks are
+                    // reallocatable, so the reader could even see another
+                    // file's data. Defer to release() when anyone still has it
+                    // open; a crash in that window leaves orphan blocks, which
+                    // fsck reclaims.
+                    if still_open {
+                        inode.link_count = 0;
+                        if let Err(e) = vol.update_inode_with_omap(dev, alloc, omap, &inode) {
+                            warn!("unlink: marking ino={} orphaned failed: {}", inode.id, e);
+                            reply.error(vol_err_to_errno(&e));
                             return;
                         }
-                    }
-                    if let Err(e) = vol.delete_inode_with_omap(dev, alloc, omap, entry.inode_id) {
-                        warn!("unlink: delete inode {} failed: {}", entry.inode_id, e);
-                        reply.error(vol_err_to_errno(&e));
-                        return;
+                        debug!("unlink: ino={} still open, deletion deferred", inode.id);
+                    } else {
+                        // Last link removed: release data blocks and delete inode.
+                        if !inode.is_dir() {
+                            if let Err(e) = release_file_blocks(alloc, vol, &inode) {
+                                warn!("unlink: release blocks for ino={} failed: {}", inode.id, e);
+                                reply.error(libc::EIO);
+                                return;
+                            }
+                        }
+                        if let Err(e) = vol.delete_inode_with_omap(dev, alloc, omap, entry.inode_id) {
+                            warn!("unlink: delete inode {} failed: {}", entry.inode_id, e);
+                            reply.error(vol_err_to_errno(&e));
+                            return;
+                        }
                     }
                 } else {
                     // Other links remain: just persist the decremented link_count.
@@ -1710,6 +1908,19 @@ impl Filesystem for EngramFs {
                         _ => {}
                     }
                 }
+            }
+
+            // Reserve the whole compound operation's space BEFORE touching
+            // anything. rename replaces the target by unlinking it first, so an
+            // allocation failure halfway (ENOSPC on a CoW of a B-tree node)
+            // used to leave the destination DELETED and the rename undone —
+            // an editor saving onto a full disk destroyed the file it was
+            // saving. Four tree mutations at BTREE_WRITE_OVERHEAD each.
+            const RENAME_DEMAND: u64 = 4 * 8;
+            if let Err(e) = alloc.ensure_available(RENAME_DEMAND) {
+                warn!("rename: refusing, not enough space: {}", e);
+                reply.error(libc::ENOSPC);
+                return;
             }
 
             // Unlink the target (POSIX: atomically replaced). Same-directory
@@ -3222,6 +3433,9 @@ fn mount_readwrite_inner(
     );
     fs.set_lock_file(lock_path);
     fs.set_max_auto_snapshots(max_auto_snapshots);
+    // Bound the power-loss window: without periodic commits, a workload that
+    // never calls fsync (cp, tar, make) loses the entire session.
+    fs.start_background_commits(COMMIT_INTERVAL_SECS);
 
     let options = vec![
         fuser::MountOption::FSName("engram-fs".to_string()),
