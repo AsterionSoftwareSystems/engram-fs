@@ -1763,6 +1763,7 @@ fn repair_display_format() {
         bitmap_fixes: 0,
         dirs_rebuilt: 1,
         inodes_relinked: 7,
+        usage_corrected: 0,
         post_repair_clean: true,
         initial_report: FsckReport::default(),
     };
@@ -2509,4 +2510,106 @@ fn a_directory_that_is_its_own_ancestor_is_reported() {
     let text = format!("{}", report);
     assert!(text.contains("own ancestor"),
         "the finding must say what is wrong: {}", text);
+}
+
+/// A reserve that only `statfs` believes in is worse than none: it reads as a
+/// guarantee. Before this, a volume with a 5000-block reserve watched another
+/// volume fill the container to zero free.
+#[test]
+fn one_volume_cannot_take_another_volumes_reserve() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("reserve.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 2000).unwrap();
+    crate::fuse_fs::volume_create(img, "reserved", 0, 900).unwrap();
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+        sb.block_count, sb.cib_start).unwrap();
+
+    let free = alloc.free_count();
+    assert!(free > 900, "fixture too small to tell the two cases apart");
+
+    // The largest request the allocator will grant. Measured rather than
+    // assumed, because a transaction reserve is already subtracted and this
+    // test is about the difference the volume reserve makes, not its value.
+    let largest_grantable = |a: &Allocator| -> u64 {
+        let (mut lo, mut hi) = (0u64, free);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if a.ensure_available(mid).is_ok() { lo = mid } else { hi = mid - 1 }
+        }
+        lo
+    };
+
+    let without = largest_grantable(&alloc);
+    assert!(without > 900, "nothing was grantable even with no reserve");
+
+    alloc.set_other_reserves(900);
+    let with = largest_grantable(&alloc);
+
+    assert_eq!(without - with, 900,
+        "a 900-block reserve moved the limit by {} blocks", without - with);
+    assert!(alloc.ensure_available(with).is_ok(),
+        "the reserve took away space it had no claim to");
+    assert!(alloc.ensure_available(with + 1).is_err(),
+        "a volume was offered space another volume had reserved");
+}
+
+/// `used_blocks` is what quota is enforced against, and it is maintained by
+/// hand in two places while blocks are allocated and freed in a dozen. When it
+/// drifts, a volume eventually refuses writes on a container that is nearly
+/// empty — and fsck only ever checked it was smaller than the whole device.
+#[test]
+fn a_drifted_usage_counter_is_reported_and_repaired() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("drift.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
+    crate::fuse_fs::populate_test_data(img).unwrap();
+
+    // A healthy image must be quiet: a check that fires when nothing is wrong
+    // is how the one real drift gets ignored.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let report = fsck(&mut dev, &mut alloc, &sb);
+        assert!(!format!("{}", report).contains("drifted"),
+            "a healthy image reported usage drift:\n{}", report);
+    }
+
+    // Now drift it the way a delete path that bypasses the counter would.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        vol.record.used_blocks += 500;
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    }
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let mut sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+        sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+
+    let report = fsck(&mut dev, &mut alloc, &sb);
+    assert!(format!("{}", report).contains("drifted"),
+        "a 500-block drift went unreported:\n{}", report);
+
+    let fixed = fsck_repair(&mut dev, &mut alloc, &mut sb).unwrap();
+    assert_eq!(fixed.usage_corrected, 1);
+    assert!(fixed.post_repair_clean, "repairing the counter left the image dirty");
 }

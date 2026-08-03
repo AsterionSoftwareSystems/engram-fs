@@ -807,6 +807,7 @@ pub(crate) fn fsck_inner_with_retained(
                 report.merge(phase56_report.into_inner().unwrap());
 
                 verify_no_directory_cycles(dev, sb, &mut report);
+                let _ = recompute_volume_usage(dev, sb, &mut report);
             }
             Err(e) => {
                 report.add(Severity::Error, "volume_catalog",
@@ -1331,6 +1332,77 @@ fn verify_compressed_file(
             format!("inode {} compressed: {} → {} bytes ({:.1}x ratio)",
                 inode.id, inode.size, total_compressed_bytes, ratio));
     }
+}
+
+/// Recompute each volume's `used_blocks` from what it actually reaches.
+///
+/// The counter was maintained by hand at two places — a write that filled a
+/// hole, and a release that took a refcount to zero — so copy-on-write
+/// relocations, B-tree nodes and extent-overflow blocks never moved it, and the
+/// delete paths that bypass `Volume::release_block` never moved it back. It
+/// drifted, and quota is enforced against it, so the end state is a volume that
+/// refuses writes with the container half empty. fsck only ever checked that it
+/// was below the container size, which is a bound loose enough to catch nothing.
+///
+/// Returns the drift per volume so `--repair` can correct it.
+fn recompute_volume_usage(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+) -> Vec<(String, u64, u64)> {
+    use crate::volume::{Volume, VolumeCatalog, VolumeRecord};
+
+    let names: Vec<String> = if sb.volume_catalog_root != 0 {
+        let container_omap = crate::fuse_fs::load_container_omap(sb);
+        let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        match catalog.list(dev, &container_omap) {
+            Ok(v) => { let v: Vec<VolumeRecord> = v; v.into_iter().map(|r| r.name).collect() }
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        vec!["root".to_string()]
+    };
+
+    let mut drift = Vec::new();
+    for name in names {
+        let Ok((record, omap)) = crate::fuse_fs::load_volume(dev, sb, &name, false) else { continue };
+        let vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
+
+        // Data blocks only, which is what `used_blocks` is maintained to mean:
+        // it moves when a write fills a hole and when a release frees one.
+        // Counting the volume's metadata here as well would report a drift on
+        // every healthy image, and a check that fires when nothing is wrong is
+        // how the one real drift gets ignored.
+        let mut blocks: HashSet<BlockAddress> = HashSet::new();
+        let inode_tree = BTree::with_root_versioned(record.inode_tree_root);
+        let mut nodes = Vec::new();
+        let walked = inode_tree.walk_all_with_omap(dev, &omap, &mut nodes, |_k, value| {
+            if let Ok(inode) = Inode::from_bytes(value) {
+                if inode.inode_type != InodeType::Directory {
+                    for e in &inode.extents {
+                        if e.is_hole() { continue }
+                        for b in 0..e.count { blocks.insert(e.start + b); }
+                    }
+                }
+            }
+            Ok(())
+        });
+        // A partial walk would undercount and turn a healthy volume into a
+        // reported drift, so say nothing rather than something wrong.
+        if walked.is_err() { continue }
+
+        let actual = blocks.len() as u64;
+        if actual != record.used_blocks {
+            report.add(Severity::Error, "volume", format!(
+                "volume '{}' reports {} data blocks used but holds {} — the \
+                 counter quota is enforced against has drifted by {}",
+                name, record.used_blocks, actual,
+                (actual as i64) - (record.used_blocks as i64)));
+            drift.push((name, record.used_blocks, actual));
+        }
+        let _ = vol;
+    }
+    drift
 }
 
 /// Report directories that are their own ancestors.
@@ -2511,6 +2583,8 @@ pub struct FsckRepairReport {
     pub dirs_rebuilt: u64,
     /// Inodes linked into /lost+found because no path reached them.
     pub inodes_relinked: u64,
+    /// Volumes whose `used_blocks` was corrected to what they actually reach.
+    pub usage_corrected: u64,
     /// Whether a post-repair fsck is clean.
     pub post_repair_clean: bool,
     /// The initial fsck report (before repairs).
@@ -2525,6 +2599,7 @@ impl std::fmt::Display for FsckRepairReport {
         writeln!(f, "Bitmap fixes:            {}", self.bitmap_fixes)?;
         writeln!(f, "Directories rebuilt:     {}", self.dirs_rebuilt)?;
         writeln!(f, "Inodes into lost+found:  {}", self.inodes_relinked)?;
+        writeln!(f, "Volume usage corrected:  {}", self.usage_corrected)?;
         writeln!(f, "Post-repair fsck clean:  {}", if self.post_repair_clean { "YES" } else { "NO" })?;
         Ok(())
     }
@@ -2609,6 +2684,50 @@ fn plan_namespace(dev: &mut BlockDevice, sb: &Superblock) -> Result<(u64, u64), 
         orphans += survey.orphan_roots().len() as u64;
     }
     Ok((dirs, orphans))
+}
+
+/// Write each volume's recomputed usage back into the catalog.
+fn repair_volume_usage(
+    dev: &mut BlockDevice,
+    alloc: &mut Allocator,
+    sb: &mut Superblock,
+) -> Result<u64, String> {
+    use crate::volume::{Volume, VolumeCatalog};
+
+    let mut scratch = FsckReport::default();
+    let drift = recompute_volume_usage(dev, sb, &mut scratch);
+    if drift.is_empty() {
+        return Ok(0);
+    }
+
+    let mut fixed = 0u64;
+    for (name, _reported, actual) in drift {
+        let Ok((mut record, mut omap)) = crate::fuse_fs::load_volume(dev, sb, &name, false)
+            else { continue };
+        record.used_blocks = actual;
+        let mut vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
+        vol.record.used_blocks = actual;
+
+        // The caller's allocator, so the blocks this rewrite consumes are
+        // flushed and committed with everything else. A private one records the
+        // new catalog root in the superblock and throws its bitmap away, which
+        // leaves the new nodes reachable but marked free.
+        let mut container_omap = crate::fuse_fs::load_container_omap(sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        if sb.volume_catalog_root != 0 {
+            catalog.update(dev, alloc, &mut container_omap, &vol.record)
+                .map_err(|e| format!("repair usage: update catalog: {}", e))?;
+            container_omap.flush(dev, alloc)
+                .map_err(|e| format!("repair usage: flush container omap: {}", e))?;
+            sb.container_omap_root = container_omap.root();
+            sb.container_omap_next_oid = container_omap.next_oid();
+            sb.volume_catalog_root = catalog.root();
+        }
+        sb.used_blocks = actual;
+        let _ = &mut omap;
+        fixed += 1;
+    }
+    Ok(fixed)
 }
 
 /// Rebuild the namespace of every volume in the image.
@@ -2729,11 +2848,18 @@ pub fn fsck_repair(
     repair_report.dirs_rebuilt = namespace.dirs_rebuilt;
     repair_report.inodes_relinked = namespace.inodes_relinked;
 
+    // Correct each volume's usage counter here, alongside the namespace rebuild
+    // and before the re-detect below — rewriting a catalog record allocates,
+    // and the sets from Phase 1 do not know about those blocks. Freeing against
+    // them would reclaim the record just written.
+    repair_report.usage_corrected = repair_volume_usage(dev, alloc, sb)?;
+
+
     // Phase 4: Re-detect if the namespace moved. The sets from Phase 1 describe
     // a filesystem that no longer exists: the rebuild allocated new directory
     // trees and abandoned the damaged ones. Freeing against the stale set would
     // reclaim the blocks the rebuild just wrote.
-    let (computed_refs, reachable) = if namespace.is_empty() {
+    let (computed_refs, reachable) = if namespace.is_empty() && repair_report.usage_corrected == 0 {
         (computed_refs, reachable)
     } else {
         let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);

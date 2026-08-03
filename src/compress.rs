@@ -719,13 +719,27 @@ pub fn compress_file_offline(
         .map_err(|e| CompressError::Io(format!("update inode: {}", e)))?;
 
     // 7. Free old uncompressed blocks (after inode is updated — crash-safe order)
+    //
+    // The volume's own counter has to move with them. Every free here bypassed
+    // Volume::release_block, so compressing a file left `used_blocks` claiming
+    // the uncompressed footprint forever — and quota is enforced against that
+    // number, so a volume that compresses its way to more free space ends up
+    // refusing writes for space it is no longer using.
+    let mut released = 0u64;
     for ext in &inode.extents {
         if ext.is_hole() { continue; } // holes own no physical blocks
         for b in 0..ext.count {
             let addr = ext.start + b;
-            let _ = alloc.unref_block(addr);
+            if let Ok(0) = alloc.unref_block(addr) {
+                released += 1;
+            }
         }
     }
+    let gained: u64 = new_inode.extents.iter().filter(|e| !e.is_hole())
+        .map(|e| e.count).sum();
+    vol.record.used_blocks = vol.record.used_blocks
+        .saturating_sub(released)
+        .saturating_add(gained);
 
     let total_compressed_size: u64 = compressed_chunks.iter().map(|c| c.len() as u64).sum();
     Ok(CompressionStats {
@@ -819,12 +833,21 @@ pub fn decompress_file_offline(
         .map_err(|e| CompressError::Io(format!("update inode: {}", e)))?;
 
     // Free old compressed blocks LAST — crash-safe order; failure only leaks.
+    // The counter moves with them, for the same reason it does on the way in.
+    let mut released = 0u64;
     for ext in &inode.extents {
         if ext.is_hole() { continue; }
         for b in 0..ext.count {
-            let _ = alloc.unref_block(ext.start + b);
+            if let Ok(0) = alloc.unref_block(ext.start + b) {
+                released += 1;
+            }
         }
     }
+    let gained: u64 = new_inode.extents.iter().filter(|e| !e.is_hole())
+        .map(|e| e.count).sum();
+    vol.record.used_blocks = vol.record.used_blocks
+        .saturating_sub(released)
+        .saturating_add(gained);
 
     // Remove compression xattr
     let _ = vol.remove_xattr_with_omap(dev, alloc, omap, inode_id, COMPRESSION_XATTR_NAME);

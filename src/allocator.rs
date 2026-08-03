@@ -194,6 +194,28 @@ pub struct Allocator {
     /// Zero means "do not stamp" — which is what keeps a pre-trailer image
     /// readable and writable in exactly its old format.
     txn_id: u64,
+    /// Blocks other volumes have reserved and this one may not take.
+    ///
+    /// The reserve was persisted, settable, and reported by `statfs` — and
+    /// consulted by nothing that allocates, so a volume with a 5000-block
+    /// reserve watched another volume fill the container to zero free. A
+    /// reserve only the space *report* believes in is worse than none: it reads
+    /// as a guarantee.
+    other_reserves: u64,
+    /// Blocks allocated and released since the last commit.
+    ///
+    /// `used_blocks` on a volume record used to move only when a write filled a
+    /// hole, and down only through `Volume::release_block`. Copy-on-write
+    /// relocations, B-tree nodes and extent-overflow blocks were free, and most
+    /// delete paths freed blocks without telling the volume — so overwriting 50
+    /// blocks of a snapshotted file consumed 54 container blocks while the
+    /// counter moved 0, and a volume with no files at all reported 64 used.
+    /// Since quota is enforced against that counter, the drift ends in ENOSPC
+    /// on a container that is nearly empty.
+    ///
+    /// Counting at the allocator catches every block, whoever asked for it.
+    txn_allocated: u64,
+    txn_released: u64,
 }
 
 impl Allocator {
@@ -218,6 +240,9 @@ impl Allocator {
             deferred_prev: Vec::new(),
             current_chunk: None,
             txn_id: 0,
+            other_reserves: 0,
+            txn_allocated: 0,
+            txn_released: 0,
         }
     }
 
@@ -337,6 +362,9 @@ impl Allocator {
             deferred_prev: Vec::new(),
             current_chunk: None,
             txn_id: checkpoint_seq + 1,
+            other_reserves: 0,
+            txn_allocated: 0,
+            txn_released: 0,
         })
     }
 
@@ -540,6 +568,7 @@ impl Allocator {
                 let local_offset = (addr - chunk.addr) as u32;
                 self.spaceherd.update_alloc_hint(chunk_idx, (local_offset + 1) % chunk.block_count);
                 self.current_chunk = Some(chunk_idx);
+                self.txn_allocated += 1;
                 return Ok(addr);
             }
             // Free count said there was room and the bitmap disagreed; stop
@@ -552,6 +581,7 @@ impl Allocator {
         self.spaceherd.update_free_count(chunk_idx, -1);
         self.cache_set(addr, 1)?;
         self.txn_blocks.insert(addr);
+        self.txn_allocated += 1;
         Ok(addr)
     }
 
@@ -676,6 +706,7 @@ impl Allocator {
             self.checksum_dirty.insert(addr, None); // stale checksum must not outlive the block
             if self.txn_blocks.remove(&addr) {
                 self.bitmap.set_free(addr)?;
+                self.txn_released += 1;
                 let chunk_idx = self.spaceherd.chunk_of(addr);
                 self.spaceherd.update_free_count(chunk_idx, 1);
                 self.refcount_cache.remove(&addr); // prevent zombie entries
@@ -721,6 +752,7 @@ impl Allocator {
                     let chunk_idx = self.spaceherd.chunk_of(addr);
                     self.spaceherd.update_free_count(chunk_idx, 1);
                     self.trim_queue.push(addr);
+                    self.txn_released += 1;
                 }
                 // Already free: force_free (repair) got there first. Harmless.
                 Err(BitmapError::AlreadyFree { .. }) => {}
@@ -852,10 +884,25 @@ impl Allocator {
     /// In a single-threaded FUSE model (global mutex), the check is
     /// race-free: no other thread can allocate between check and use.
     pub fn ensure_available(&self, count: u64) -> Result<(), AllocatorError> {
-        if self.free_count() < count + self.txn_reserve() {
+        if self.free_count() < count + self.txn_reserve() + self.other_reserves {
             return Err(AllocatorError::OutOfSpace);
         }
         Ok(())
+    }
+
+    /// Net blocks this transaction consumed: allocated minus released. Applied
+    /// to the volume's `used_blocks` at commit and reset there.
+    pub fn take_usage_delta(&mut self) -> i64 {
+        let d = self.txn_allocated as i64 - self.txn_released as i64;
+        self.txn_allocated = 0;
+        self.txn_released = 0;
+        d
+    }
+
+    /// Space set aside for volumes other than the one allocating. Set at mount
+    /// from the volume catalog; the allocator refuses to hand it out.
+    pub fn set_other_reserves(&mut self, blocks: u64) {
+        self.other_reserves = blocks;
     }
 
     /// Like `ensure_available`, but WITHOUT the transaction reserve — for
@@ -895,6 +942,7 @@ impl Allocator {
     pub fn force_free(&mut self, addr: BlockAddress) -> Result<(), AllocatorError> {
         self.cache_set(addr, 0)?;
         self.bitmap.set_free(addr)?;
+        self.txn_released += 1;
         let chunk_idx = self.spaceherd.chunk_of(addr);
         self.spaceherd.update_free_count(chunk_idx, 1);
         self.txn_blocks.remove(&addr);

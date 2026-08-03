@@ -754,6 +754,11 @@ impl EngramFs {
         let integrity = IntegrityState::new_with_level(sb.sampling_factor, sb.integrity_level);
         vol.sampling_factor = sb.sampling_factor;
         let volume_catalog_root = sb.volume_catalog_root;
+        // Until now this number was computed, stored, reported by statfs, and
+        // consulted by nothing that allocates. Handing it to the allocator is
+        // what turns the reserve from a label into a limit.
+        let mut alloc = alloc;
+        alloc.set_other_reserves(other_reserves_sum);
         EngramFs {
             state: Arc::new(RwLock::new(FsState {
                 dev, alloc, vol, omap, sb, integrity,
