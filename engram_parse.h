@@ -153,11 +153,25 @@ struct engram_overflow_header {
  *   @16-4087: entries    (variable-length keys/values)
  *   @4088-4095: fletcher64  u64 LE  (covers [0..4088))
  *
+ * A node written with magic 0x32545245 carries an object trailer immediately
+ * before the checksum, and its entries stop 24 bytes earlier:
+ *
+ *   @4064-4071: oid        u64 LE  (OID for omap-routed trees, address for physical)
+ *   @4072-4079: xid        u64 LE  (transaction that wrote this node)
+ *   @4080-4083: type       u32 LE
+ *   @4084-4087: subtype    u32 LE  (reserved, 0)
+ *
+ * The trailer is inside the checksummed range, so a torn write cannot rewrite
+ * an identity unnoticed.
+ *
  * Leaf entry:  [key_len: u16][val_len: u16][key_data][val_data]
  * Internal:    [leftmost_child: u64] then [key_len: u16][key][child: u64]...
  */
 
 #define ENGRAM_BTREE_MAGIC       0x42545245U  /* "BTRE" */
+#define ENGRAM_BTREE_MAGIC_V2    0x32545245U  /* node carries an object trailer */
+#define ENGRAM_BTREE_TRAILER_SIZE 24
+#define ENGRAM_BTREE_OFF_TRAILER  (ENGRAM_BLOCK_SIZE - 8 - ENGRAM_BTREE_TRAILER_SIZE)
 #define ENGRAM_BTREE_FLAG_LEAF   1
 #define ENGRAM_BTREE_HEADER_SIZE 16
 
@@ -172,6 +186,11 @@ struct engram_btree_header {
 	u32 flags;
 	u32 num_keys;
 	u32 reserved;
+	/* Non-zero when magic is V2; the fields below are then meaningful. */
+	u32 has_trailer;
+	u64 oid;
+	u64 xid;
+	u32 node_type;
 };
 
 /* ── Directory entry value (9 bytes in B-tree value) ─────────────────
@@ -408,8 +427,21 @@ static inline int engram_parse_btree_header(const u8 *data, size_t len,
 	hdr->num_keys = engram_get_le32(data + ENGRAM_BTREE_OFF_NUM_KEYS);
 	hdr->reserved = engram_get_le32(data + ENGRAM_BTREE_OFF_RESERVED);
 
-	if (hdr->magic != ENGRAM_BTREE_MAGIC)
+	hdr->has_trailer = 0;
+	hdr->oid = 0;
+	hdr->xid = 0;
+	hdr->node_type = 0;
+
+	if (hdr->magic == ENGRAM_BTREE_MAGIC_V2) {
+		if (len < ENGRAM_BLOCK_SIZE)
+			return -1;
+		hdr->has_trailer = 1;
+		hdr->oid       = engram_get_le64(data + ENGRAM_BTREE_OFF_TRAILER);
+		hdr->xid       = engram_get_le64(data + ENGRAM_BTREE_OFF_TRAILER + 8);
+		hdr->node_type = engram_get_le32(data + ENGRAM_BTREE_OFF_TRAILER + 16);
+	} else if (hdr->magic != ENGRAM_BTREE_MAGIC) {
 		return -1;
+	}
 
 	return 0;
 }

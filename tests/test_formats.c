@@ -284,10 +284,14 @@ static void test_btree_node(FILE *f, u64 block_addr, const char *label)
 		return;
 
 	int is_leaf = (hdr.flags & ENGRAM_BTREE_FLAG_LEAF) != 0;
-	CHECK(hdr.magic == ENGRAM_BTREE_MAGIC,
+	CHECK(hdr.magic == ENGRAM_BTREE_MAGIC || hdr.magic == ENGRAM_BTREE_MAGIC_V2,
 	      "Magic = 0x%08X (BTRE)", hdr.magic);
 	printf("  [INFO] flags=0x%x (leaf=%d), num_keys=%u\n",
 	       hdr.flags, is_leaf, hdr.num_keys);
+	if (hdr.has_trailer)
+		printf("  [INFO] trailer: oid=%llu xid=%llu type=%u\n",
+		       (unsigned long long)hdr.oid,
+		       (unsigned long long)hdr.xid, hdr.node_type);
 
 	/* Walk leaf entries to verify we can parse them */
 	if (is_leaf && hdr.num_keys > 0) {
@@ -517,7 +521,10 @@ static u64 resolve_oid(FILE *f, u64 omap_phys, u64 oid)
 		u16 vl = engram_get_le16(buf + pos + 2);
 		pos += 4;
 		if (pos + kl + vl > 4088) break;
-		if (kl == 8 && vl == 8) {
+		/* An omap value is the physical address, optionally followed by
+		 * the transaction that wrote the object. Both are the same
+		 * mapping; the address is always the first eight bytes. */
+		if (kl == 8 && (vl == 8 || vl == 16)) {
 			u64 entry_oid = engram_get_le64(buf + pos);
 			u64 entry_phys = engram_get_le64(buf + pos + 8);
 			if (entry_oid == oid)
