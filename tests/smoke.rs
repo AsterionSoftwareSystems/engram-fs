@@ -2662,3 +2662,58 @@ fn smoke_z_offline_writes_are_checksummed() {
     let after = fsck::scrub(&mut dev, &sb, true);
     assert!(after.checksum_errors > 0, "a flipped bit in a data block went undetected");
 }
+
+// ── Smoke AA: a session's final commit releases what it deferred ────
+
+/// Every commit retains two generations of freed blocks so a torn newest slot
+/// costs one interval instead of the image. That retention lives in memory: at
+/// process exit nothing releases it, so each mount session left a handful of
+/// blocks allocated and unreachable. Three clean cycles went 0 → 3 → 7 errors,
+/// and fsck reporting ERRORS DETECTED on a healthy filesystem is how operators
+/// learn to ignore fsck.
+#[test]
+fn smoke_aa_repeated_sessions_leak_nothing() {
+    use engram_fs::checkpoint::{checkpoint_commit, checkpoint_commit_retaining, checkpoint_recover};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_aa.img");
+    let blocks = 2000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "aa", 0, 0).unwrap();
+    let catalog = SnapshotCatalog::new();
+    let mut sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+    for cycle in 0..4u64 {
+        // A session: some in-session commits that retain, then a final one
+        // that releases — the shape of mount → writes → unmount.
+        for step in 0..3 {
+            let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap,
+                InodeType::File).unwrap();
+            vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, f.id,
+                &vec![(cycle as u8).wrapping_add(step); 3 * 4096]).unwrap();
+            vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+                &format!("c{}s{}.bin", cycle, step), f.id, InodeType::File).unwrap();
+
+            omap.flush(&mut dev, &mut alloc).unwrap();
+            alloc.flush(&mut dev).unwrap();
+            sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+            sb.checkpoint_seq = checkpoint_recover(&dev).unwrap().checkpoint_seq;
+            checkpoint_commit_retaining(&mut dev, &mut sb, &mut alloc).unwrap();
+        }
+
+        omap.flush(&mut dev, &mut alloc).unwrap();
+        alloc.flush(&mut dev).unwrap();
+        sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+        sb.checkpoint_seq = checkpoint_recover(&dev).unwrap().checkpoint_seq;
+        checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        let report = fsck::fsck(&mut dev, &mut alloc, &sb);
+        assert!(report.is_clean(),
+            "session {} left the image dirty:\n{}", cycle, report);
+    }
+}

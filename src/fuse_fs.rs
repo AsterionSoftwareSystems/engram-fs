@@ -303,6 +303,24 @@ impl FsState {
     }
 
     fn checkpoint(&mut self) -> Result<(), String> {
+        self.checkpoint_inner(false)
+    }
+
+    /// The last checkpoint of the session, at unmount.
+    ///
+    /// Every other commit retains two generations of freed blocks so a torn
+    /// newest slot costs one interval instead of the image. That retention
+    /// lives in memory: once this process exits, nothing will ever release
+    /// those blocks, and they stay allocated and unreachable forever. Clean
+    /// mount/unmount cycles were leaking a handful of blocks each and leaving
+    /// fsck reporting ERRORS DETECTED on a healthy filesystem — which is how
+    /// operators learn to ignore fsck. The final commit releases them, exactly
+    /// as a one-shot CLI command does.
+    fn checkpoint_final(&mut self) -> Result<(), String> {
+        self.checkpoint_inner(true)
+    }
+
+    fn checkpoint_inner(&mut self, release: bool) -> Result<(), String> {
         self.vol.sync_record();
         // Flush buffered omap mutations to B-tree before checkpoint.
         // Omap is volume-level metadata → written with encryption active.
@@ -329,7 +347,7 @@ impl FsState {
         let result = Self::checkpoint_body(
             &mut self.dev, &mut self.alloc, &mut self.vol, &self.omap,
             &mut self.container_omap, &mut self.sb, &mut self.volume_catalog_root,
-            &self.integrity,
+            &self.integrity, release,
         );
         if let Some((vek, start)) = saved_vek {
             self.dev.restore_encryption_key(vek, start);
@@ -358,6 +376,7 @@ impl FsState {
         sb: &mut Superblock,
         volume_catalog_root: &mut u64,
         integrity: &IntegrityState,
+        release: bool,
     ) -> Result<(), String> {
         // Sync volume catalog if multi-volume mode. MUST happen before the
         // container omap flush: catalog.update() mutates the container omap
@@ -391,8 +410,11 @@ impl FsState {
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
         // Root double-checksums are refreshed inside checkpoint_commit.
-        checkpoint::checkpoint_commit_retaining(dev, sb, alloc)
-            .map_err(|e| format!("checkpoint: {}", e))?;
+        if release {
+            checkpoint::checkpoint_commit(dev, sb, alloc)
+        } else {
+            checkpoint::checkpoint_commit_retaining(dev, sb, alloc)
+        }.map_err(|e| format!("checkpoint: {}", e))?;
         Ok(())
     }
 }
@@ -449,7 +471,17 @@ fn lock_file_path(image_path: &str) -> PathBuf {
 
 /// Acquire an exclusive lock file for read-write mount.
 /// Returns the lock file path on success, or an error if another process holds the lock.
+#[cfg(test)]
 fn acquire_lock_file(image_path: &str) -> Result<PathBuf, String> {
+    acquire_lock_file_detecting_crash(image_path).map(|(p, _)| p)
+}
+
+/// As `acquire_lock_file`, and also reports whether the previous session ended
+/// without unmounting. A lock file left behind by a process that no longer
+/// exists is exactly that evidence, and it costs nothing to read — the
+/// alternative is scanning the whole bitmap at every mount to find out.
+fn acquire_lock_file_detecting_crash(image_path: &str) -> Result<(PathBuf, bool), String> {
+    let mut crashed = false;
     let path = lock_file_path(image_path);
     if path.exists() {
         // Check if the PID in the lock file is still alive.
@@ -471,7 +503,9 @@ fn acquire_lock_file(image_path: &str) -> Result<PathBuf, String> {
                         pid, path
                     ));
                 }
-                // Stale lock — process is dead.
+                // Stale lock — process is dead, so the last session never
+                // reached its unmount checkpoint.
+                crashed = true;
                 warn!("removing stale lock file {:?} (PID {} no longer running)", path, pid);
             }
         }
@@ -496,7 +530,7 @@ fn acquire_lock_file(image_path: &str) -> Result<PathBuf, String> {
     f.write_all(format!("{}\n", pid).as_bytes())
         .map_err(|e| format!("write lock file {:?}: {}", path, e))?;
     info!("acquired lock file {:?} (PID {})", path, pid);
-    Ok(path)
+    Ok((path, crashed))
 }
 
 /// Release the lock file (best-effort: ignore errors on removal).
@@ -2589,7 +2623,7 @@ impl Filesystem for EngramFs {
                         // Non-fatal: continue with final checkpoint.
                     }
                 }
-                if let Err(e) = st.checkpoint() {
+                if let Err(e) = st.checkpoint_final() {
                     checkpoint_failed = Some(e);
                 }
             }
@@ -3431,10 +3465,11 @@ pub fn mount_readwrite_with_prune(
     max_auto_snapshots: usize,
 ) -> Result<(), String> {
     // Acquire exclusive lock file before opening the image.
-    let lock_path = acquire_lock_file(image_path)?;
+    let (lock_path, crashed) = acquire_lock_file_detecting_crash(image_path)?;
 
     let result = mount_readwrite_inner(image_path, mountpoint, volume_name,
-                                        passphrase, auto_snapshot, max_auto_snapshots, lock_path.clone());
+                                        passphrase, auto_snapshot, max_auto_snapshots,
+                                        lock_path.clone(), crashed);
 
     // If mount setup fails (before fuser::mount2), release lock.
     // If mount succeeds and unmounts cleanly, destroy() already released the lock.
@@ -3468,11 +3503,12 @@ fn mount_readwrite_inner(
     auto_snapshot: bool,
     max_auto_snapshots: usize,
     lock_path: PathBuf,
+    crashed: bool,
 ) -> Result<(), String> {
     let mut dev = BlockDevice::open(std::path::Path::new(image_path))
         .map_err(|e| format!("open device: {}", e))?;
 
-    let sb = checkpoint::checkpoint_recover(&mut dev)
+    let mut sb = checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
 
     let mut alloc = Allocator::load(
@@ -3484,6 +3520,32 @@ fn mount_readwrite_inner(
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
     require_trusted_bitmap(&alloc, &sb)?;
+
+    // The previous session died without unmounting, so blocks it allocated for
+    // work that never reached a checkpoint are still marked used and reachable
+    // from nothing. checkpoint.rs CONTRACT §6 promises these come back "during
+    // recovery, not eventually", and nothing was doing it: every crash leaked,
+    // and fsck reported ERRORS DETECTED forever after. This runs only on the
+    // crashed path, so a clean mount pays nothing for it.
+    if crashed {
+        let mut sb_for_recovery = sb.clone();
+        match checkpoint::recover_orphans(&mut dev, &mut alloc, &sb_for_recovery) {
+            Ok(report) if report.blocks_reclaimed > 0 => {
+                info!("crash recovery: reclaimed {} orphaned block(s) ({} bytes)",
+                      report.blocks_reclaimed, report.bytes_freed);
+                alloc.flush(&mut dev).map_err(|e| format!("flush after crash recovery: {}", e))?;
+                sb_for_recovery.refcount_tree_root = alloc.refcount_tree_root();
+                sb_for_recovery.checksum_tree_root = alloc.checksum_tree_root();
+                checkpoint::checkpoint_commit(&mut dev, &mut sb_for_recovery, &mut alloc)
+                    .map_err(|e| format!("commit after crash recovery: {}", e))?;
+                sb = sb_for_recovery;
+            }
+            Ok(_) => info!("crash recovery: nothing to reclaim"),
+            // Best-effort: a mount must still come up so the operator can run
+            // fsck and read their data.
+            Err(e) => warn!("crash recovery: orphan scan failed: {} — run `engram-fs fsck`", e),
+        }
+    }
 
     // Load volume from catalog or legacy superblock.
     let (record, omap) = load_volume(&dev, &sb, volume_name, true)?;
