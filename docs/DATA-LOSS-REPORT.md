@@ -8,14 +8,15 @@ what happened to the bytes: pulling power mid-write, tearing individual 4 KiB
 blocks, feeding the receive path a hand-written stream, and running the admin
 commands the documentation tells operators to run.
 
-Re-verified 2026-08-03 against commit `169d11a`. Findings still marked **open**
+Re-verified 2026-08-03 against commit `91e3494`. Findings still marked **open**
 were reproduced and remain reproducible today; findings marked **fixed** were
 re-executed after the fix and are accompanied by the regression test that keeps
 them fixed.
 
-Test surface at time of writing: 1026 tests (983 library, 16 integration, 27
-smoke), a nine-scenario stress harness with eight concurrent writers, and a
-crash-injection suite.
+Test surface at time of writing: 1042 tests (999 library, 16 integration, 27
+smoke), a nine-scenario stress harness with eight concurrent writers, a
+crash-injection suite, and six graded rescue fixtures with a pre-damage
+manifest (`tools/rescue_fixtures.sh`, `tools/rescue_grade.sh`).
 
 ---
 
