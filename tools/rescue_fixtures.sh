@@ -100,14 +100,75 @@ cp "$W/f1-healthy.img" "$W/f4-first-mib.img"
 zero_range "$W/f4-first-mib.img" 0 256
 report f4-first-mib.img "first 1 MiB zeroed"
 
-# ── F5: ring intact, one directory B-tree leaf torn (H13) ────────────
+# ── F5: ring gone AND one directory B-tree leaf torn (H13 + H14) ─────
+# Locate a live leaf whose values are all 9 bytes with a valid type byte —
+# the directory-entry shape — and zero it. Everything else stays intact, so
+# what a rescue loses is exactly the subtree that leaf named.
 cp "$W/f1-healthy.img" "$W/f5-torn-dir.img"
-report f5-torn-dir.img "placeholder — damaged by the caller, needs a located leaf"
+TORN=$(python3 - "$W/f5-torn-dir.img" <<'PY2'
+import sys, struct
+img = sys.argv[1]
+BS = 4096
+def fletcher64(b):
+    s1 = s2 = 0
+    for i in range(0, len(b) // 4 * 4, 4):
+        s1 = (s1 + struct.unpack_from('<I', b, i)[0]) % 0xFFFFFFFF
+        s2 = (s2 + s1) % 0xFFFFFFFF
+    c1 = 0xFFFFFFFF - (s1 + s2) % 0xFFFFFFFF
+    c2 = 0xFFFFFFFF - (s1 + c1) % 0xFFFFFFFF
+    return (c2 << 32) | c1
+data = open(img, 'rb').read()
+victim = None
+for addr in range(len(data) // BS):
+    b = data[addr*BS:(addr+1)*BS]
+    if struct.unpack_from('<I', b, 0)[0] != 0x42545245:
+        continue
+    if struct.unpack_from('<Q', b, BS-8)[0] != fletcher64(b[:BS-8]):
+        continue
+    flags, nkeys = struct.unpack_from('<II', b, 4)
+    if not (flags & 1) or nkeys == 0:
+        continue
+    pos, ok = 16, True
+    for _ in range(nkeys):
+        kl, vl = struct.unpack_from('<HH', b, pos); pos += 4 + kl
+        val = b[pos:pos+vl]; pos += vl
+        if vl != 9 or val[8] not in (1, 2, 3):
+            ok = False; break
+    if ok:
+        victim = addr
+        break
+if victim is None:
+    print(""); sys.exit(0)
+with open(img, 'r+b') as f:
+    f.seek(victim * BS); f.write(b'\x00' * BS)
+print(victim)
+PY2
+)
+zero_range "$W/f5-torn-dir.img" 0 64
+if [ -n "$TORN" ]; then
+  report f5-torn-dir.img "ring gone + directory leaf at block $TORN zeroed"
+else
+  report f5-torn-dir.img "ring gone (no directory leaf located to tear)"
+fi
 
-# ── F6: an image with per-file encryption, which v1 must REFUSE ──────
-"$ENGRAM" mkfs "$W/f6-encrypted.img" 60000 --encrypt hunter2 > /dev/null 2>&1 \
-  && report f6-encrypted.img "encrypted: rescue must refuse, not emit garbage" \
-  || report f6-encrypted.img "SKIPPED (mkfs --encrypt rejected these args)"
+# ── F6: a populated ENCRYPTED image, which rescue must REFUSE ────────
+# The flag precedes the image path; getting that wrong silently formats a
+# PLAIN image and the fixture then proves nothing.
+if "$ENGRAM" mkfs --encrypt "$W/f6-encrypted.img" 60000 hunter2 > /dev/null 2>&1; then
+  setsid "$ENGRAM" mount "$W/f6-encrypted.img" "$W/mnt" --passphrase hunter2 \
+      > "$W/mount-enc.log" 2>&1 < /dev/null &
+  ok=0
+  for _ in $(seq 1 40); do mountpoint -q "$W/mnt" && { ok=1; break; }; sleep 0.25; done
+  if [ "$ok" = 1 ]; then
+    cp -r "$W/src/." "$W/mnt/"; sync "$W/mnt"; sleep 2; unmount_image
+    zero_range "$W/f6-encrypted.img" 0 64
+    report f6-encrypted.img "encrypted + ring gone: rescue must refuse, not emit garbage"
+  else
+    report f6-encrypted.img "SKIPPED (encrypted mount never came up)"
+  fi
+else
+  report f6-encrypted.img "SKIPPED (mkfs --encrypt failed)"
+fi
 
 echo
 echo "fixtures in $W"

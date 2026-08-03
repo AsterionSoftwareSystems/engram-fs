@@ -10,7 +10,8 @@ fn usage() {
     eprintln!("  engram-fs populate            <image>                         Add test files");
     eprintln!("  engram-fs mount               <image> <mountpoint> [--volume <name>] [--passphrase <p>] [--no-auto-snapshot]");
     eprintln!("  engram-fs mount-ro            <image> <mountpoint> [--volume <name>] [--passphrase <p>]");
-    eprintln!("  engram-fs fsck                <image> [--passphrase <pass>]   Offline verification");
+    eprintln!("  engram-fs fsck                <image> [--passphrase <pass>]   Offline verification
+  engram-fs rescue              <image> <outdir> [--report-only] [--into-existing]  Salvage files from an image with no valid checkpoint");
     eprintln!("  engram-fs checkpoint list     <image>                         List valid checkpoints");
     eprintln!("  engram-fs checkpoint rollback <image> <seq> --dry-run|--yes  Rollback to checkpoint (destructive)");
     eprintln!("  engram-fs snapshot create     <image> <name> [--volume <vol>] Create a snapshot");
@@ -241,6 +242,48 @@ fn main() {
             if let Err(e) = result {
                 eprintln!("{} failed: {}", args[1], e);
                 process::exit(1);
+            }
+        }
+        "rescue" => {
+            // Parse: rescue <image> <outdir> [--report-only] [--into-existing]
+            if args.len() < 4 {
+                eprintln!("Error: rescue requires <image> <outdir> [--report-only] [--into-existing]");
+                usage();
+                process::exit(1);
+            }
+            let image = &args[2];
+            let outdir = &args[3];
+            let mut opts = engram_fs::rescue::RescueOptions::default();
+            for a in &args[4..] {
+                match a.as_str() {
+                    "--report-only" => opts.report_only = true,
+                    "--into-existing" => opts.into_existing = true,
+                    other => {
+                        eprintln!("Error: unknown rescue flag '{}'", other);
+                        process::exit(1);
+                    }
+                }
+            }
+            match engram_fs::rescue::rescue(
+                std::path::Path::new(image), std::path::Path::new(outdir), &opts)
+            {
+                Ok(report) => {
+                    eprint!("{}", report);
+                    // A run that recovered nothing is not a success. Exit 3
+                    // distinguishes "the image gave up nothing" from a usage
+                    // error, so a recovery script can branch on it.
+                    if report.refused.is_some() {
+                        process::exit(3);
+                    }
+                    if !opts.report_only {
+                        eprintln!("\nRecovered into {} — see MANIFEST.tsv for per-file provenance.",
+                                  outdir);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rescue failed: {}", e);
+                    process::exit(1);
+                }
             }
         }
         "fsck" => {
