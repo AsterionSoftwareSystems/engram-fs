@@ -12,7 +12,7 @@
 // (encrypt_inode_with_omap).  Internal xattrs (engram.fek_id,
 // engram.compression) are excluded from the stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 
@@ -1132,6 +1132,11 @@ pub fn receive_incremental<R: Read>(
     // What this stream is entitled to delete: the names its own base snapshot
     // held. Anything else in the live tree is none of the stream's business.
     let mut deletable: HashMap<String, (InodeId, InodeId)> = HashMap::new();
+    // Which inodes this stream may touch at all. An incremental stream is
+    // defined relative to its base, so the inodes that existed in the base are
+    // the ones it has any claim to; everything else in the volume is none of
+    // its business.
+    let mut base_inodes: HashSet<InodeId> = HashSet::new();
     if let Some((base_vol, base_omap)) = base {
         // A base that will not walk grants no delete authority — the receive
         // continues and every DELETE is refused and counted. Failing the whole
@@ -1141,6 +1146,8 @@ pub fn receive_incremental<R: Read>(
         {
             deletable.clear();
         }
+        base_inodes.extend(deletable.values().map(|(id, _)| *id));
+        base_inodes.insert(ROOT_INODE);
     }
 
     let per_file_encrypted = vol.record.encryption_mode == 2 && vol.per_file_vek.is_some();
@@ -1222,14 +1229,27 @@ pub fn receive_incremental<R: Read>(
                 // live volume.  Look it up by name_to_id or hope it's
                 // already in id_map.
                 //
-                // Modified inodes keep their stream_id → local mapping.
-                // If not in id_map, add identity mapping (same ID).
-                if !id_map.contains_key(&stream_id) {
-                    // Try to find by existing inode — it may have the same
-                    // ID if the volume was initially populated by receive_full.
-                    id_map.insert(stream_id, stream_id);
-                }
-                let local_id = *id_map.get(&stream_id).unwrap();
+                // The identity fallback here was a hole the same shape as the
+                // one already closed on DELETE and DATA_CHUNK: an unmapped id
+                // resolved to the SAME local inode, so a stream could name any
+                // inode in the volume and truncate it. No DELETE record and no
+                // valid base were needed, and the truncation happens before any
+                // content arrives, so even an aborted stream destroyed the file.
+                //
+                // An inode the base snapshot held may be modified — that is what
+                // an incremental stream is for. Anything else is refused.
+                let local_id = match id_map.get(&stream_id).copied() {
+                    Some(id) => id,
+                    None if base_inodes.contains(&stream_id) => {
+                        id_map.insert(stream_id, stream_id);
+                        stream_id
+                    }
+                    None => {
+                        return Err(SendRecvError::Format(format!(
+                            "stream modifies inode {}, which its own base snapshot \
+                             never contained", stream_id)));
+                    }
+                };
                 // Truncate: set size=0, then release the old blocks.
                 let inode = vol.get_inode_with_omap(dev, omap, local_id)?;
                 if inode.size > 0 || inode.is_compressed() {
@@ -1760,6 +1780,53 @@ mod tests {
         let new_entry = entries.iter().find(|e| e.name == "new.txt").unwrap();
         let new_data = dst_vol.read_at_with_omap(&dev, &dst_omap, new_entry.inode_id, 0, 8).unwrap();
         assert_eq!(&new_data, b"new data");
+    }
+
+    /// ModifyStart kept an identity fallback: an unmapped stream id resolved
+    /// to the SAME local inode id, so a crafted incremental stream could name
+    /// any inode in the target volume and truncate it. No DELETE record and no
+    /// valid base snapshot needed — the truncation happens before any content
+    /// is written, so even an aborted stream destroys the file.
+    #[test]
+    fn a_crafted_stream_cannot_truncate_an_inode_it_never_created() {
+        let (_tmp, dev, mut alloc, _src_vol, _src_omap, mut dst_vol, mut dst_omap) =
+            setup_two_volumes();
+
+        // The operator's file, nothing to do with any stream.
+        let victim = dst_vol.create_inode_with_omap(&dev, &mut alloc, &mut dst_omap,
+            InodeType::File).unwrap();
+        dst_vol.write_at_with_omap(&dev, &mut alloc, &mut dst_omap, victim.id, 0,
+            b"the only copy of something important").unwrap();
+        dst_vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut dst_omap, ROOT_INODE,
+            "important.txt", victim.id, InodeType::File).unwrap();
+        dst_omap.flush(&dev, &mut alloc).unwrap();
+
+        // A stream naming that inode directly.
+        let mut stream = Vec::new();
+        let header = StreamHeader {
+            stream_type: StreamType::Incremental,
+            volume_id: dst_vol.record.volume_id,
+            snap_name: "evil".to_string(),
+            parent_name: "no-such-base".to_string(),
+            timestamp: 0,
+        };
+        let mut cw = ChecksumWriter::new(&mut stream);
+        cw.write_all(&header.to_bytes()).unwrap();
+        write_record(&mut cw, RecordType::ModifyStart,
+            &encode_modify_start(victim.id, 0)).unwrap();
+        let (hash, mut inner, _) = cw.finalize();
+        write_record(&mut inner, RecordType::Footer, &hash.to_vec()).unwrap();
+
+        let result = receive_incremental(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
+            std::io::Cursor::new(&stream), None);
+
+        // Either the stream is refused, or it is ignored — but the file must
+        // be exactly as it was.
+        let inode = dst_vol.get_inode_with_omap(&dev, &dst_omap, victim.id).unwrap();
+        assert_eq!(inode.size, 36,
+            "a stream truncated a file it had no claim to (result: {:?})", result.is_ok());
+        let back = dst_vol.read_at_with_omap(&dev, &dst_omap, victim.id, 0, 36).unwrap();
+        assert_eq!(&back, b"the only copy of something important");
     }
 
     /// A stream that links a directory into its own descendant makes a cycle:
