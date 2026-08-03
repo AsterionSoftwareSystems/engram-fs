@@ -391,7 +391,7 @@ impl FsState {
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
         // Root double-checksums are refreshed inside checkpoint_commit.
-        checkpoint::checkpoint_commit(dev, sb, alloc)
+        checkpoint::checkpoint_commit_retaining(dev, sb, alloc)
             .map_err(|e| format!("checkpoint: {}", e))?;
         Ok(())
     }
@@ -944,8 +944,16 @@ impl EngramFs {
                 let mut fs = lock_status(&self.fsck_status);
                 *fs = OnlineFsckStatus::Verifying { phase: "tree walk + refcount + bitmap" };
             }
+            // Same retained-generation awareness the offline fsck has. Without
+            // it every block the allocator deliberately holds for the previous
+            // checkpoint reads as an orphan, so a healthy idle filesystem
+            // reported errors on every run — and a verifier that always cries
+            // wolf is how a real finding gets ignored.
+            let retained = crate::checkpoint::previous_checkpoint(
+                &st.dev, st.sb.checkpoint_seq);
             let (report, _computed_refs, _reachable) =
-                crate::fsck::fsck_inner(&st.dev, &st.alloc, &st.sb);
+                crate::fsck::fsck_inner_with_retained(
+                    &st.dev, &st.alloc, &st.sb, retained.as_ref());
             fsck_report = report;
         } // write lock released
 
@@ -2778,7 +2786,21 @@ use crate::spaceherd::{cib_blocks_needed, cab_blocks_needed};
 /// directory, commits a checkpoint, and flushes all metadata to disk.
 ///
 /// Returns Ok(()) on success. The image is ready for `mount_readonly`.
+/// Format an image whose data blocks are ALL checksummed.
+///
+/// The default samples one block in 64, so a scrub proves almost nothing about
+/// data — a torn sector in an unsampled block reads back as wrong bytes with
+/// every check reporting CLEAN. Full coverage closes that, at the cost of one
+/// checksum-tree entry per block (~12 bytes per 4 KiB, so ~0.3% of capacity).
+pub fn mkfs_checksummed(image_path: &str, block_count: u64) -> Result<(), String> {
+    mkfs_with_sampling(image_path, block_count, 1)
+}
+
 pub fn mkfs(image_path: &str, block_count: u64) -> Result<(), String> {
+    mkfs_with_sampling(image_path, block_count, crate::integrity::DEFAULT_SAMPLING_FACTOR)
+}
+
+fn mkfs_with_sampling(image_path: &str, block_count: u64, sampling_factor: u64) -> Result<(), String> {
     if block_count < 64 {
         return Err("minimum 64 blocks required".into());
     }
@@ -2859,6 +2881,7 @@ pub fn mkfs(image_path: &str, block_count: u64) -> Result<(), String> {
     sb.cib_block_count = cib_blocks;
     sb.cab_start = cab_start_addr;
     sb.cab_block_count = cab_blks;
+    sb.sampling_factor = sampling_factor;
 
     // Flush allocator (bitmap + refcount tree + CIB) to disk.
     alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
@@ -3386,6 +3409,22 @@ pub fn mount_readwrite_with_prune(
     result
 }
 
+/// Refuse to write against a bitmap that does not match the checkpoint.
+///
+/// A torn bitmap block is not a cosmetic mismatch: the bits it lost read as
+/// free, so the very next allocation hands out storage another file is still
+/// using, and the damage lands in two files at once. Every mutating entry
+/// point goes through here. Read-only paths and fsck do not — repair has to be
+/// able to open exactly this image.
+fn require_trusted_bitmap(alloc: &Allocator, sb: &Superblock) -> Result<(), String> {
+    alloc.verify_bitmap(sb.bitmap_crc32c).map_err(|e| format!(
+        "{}\n\
+         Writing now would allocate blocks that other files still hold. \
+         Run 'engram-fs fsck --repair <image>' to rebuild the bitmap from the \
+         checkpoint, then retry. A read-only mount works meanwhile.", e))
+}
+
+
 fn mount_readwrite_inner(
     image_path: &str,
     mountpoint: &str,
@@ -3409,12 +3448,7 @@ fn mount_readwrite_inner(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
-    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
-        // Warn, do not refuse: fsck --repair has to be able to open exactly
-        // this image. Silence was the bug — the session's allocations then
-        // fought a bitmap nobody trusted.
-        warn!("{}", e);
-    }
+    require_trusted_bitmap(&alloc, &sb)?;
 
     // Load volume from catalog or legacy superblock.
     let (record, omap) = load_volume(&dev, &sb, volume_name, true)?;
@@ -3546,12 +3580,7 @@ pub fn populate_test_data(image_path: &str) -> Result<(), String> {
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
-    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
-        // Warn, do not refuse: fsck --repair has to be able to open exactly
-        // this image. Silence was the bug — the session's allocations then
-        // fought a bitmap nobody trusted.
-        warn!("{}", e);
-    }
+    require_trusted_bitmap(&alloc, &sb)?;
 
     // Load volume from catalog or legacy superblock.
     let (record, omap) = load_volume(&dev, &sb, "root", false)?;
@@ -3687,12 +3716,7 @@ pub fn volume_create(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
-    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
-        // Warn, do not refuse: fsck --repair has to be able to open exactly
-        // this image. Silence was the bug — the session's allocations then
-        // fought a bitmap nobody trusted.
-        warn!("{}", e);
-    }
+    require_trusted_bitmap(&alloc, &sb)?;
 
     // Require multi-volume mode (volume_catalog_root != 0).
     if sb.volume_catalog_root == 0 {
@@ -3789,12 +3813,7 @@ pub fn volume_delete(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
-    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
-        // Warn, do not refuse: fsck --repair has to be able to open exactly
-        // this image. Silence was the bug — the session's allocations then
-        // fought a bitmap nobody trusted.
-        warn!("{}", e);
-    }
+    require_trusted_bitmap(&alloc, &sb)?;
 
     if sb.volume_catalog_root == 0 {
         return Err("image has no volume catalog — reformat with latest mkfs".into());
@@ -3942,12 +3961,7 @@ pub fn compress_file(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
-    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
-        // Warn, do not refuse: fsck --repair has to be able to open exactly
-        // this image. Silence was the bug — the session's allocations then
-        // fought a bitmap nobody trusted.
-        warn!("{}", e);
-    }
+    require_trusted_bitmap(&alloc, &sb)?;
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
     let mut omap = omap;
@@ -4021,12 +4035,7 @@ pub fn decompress_file(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
-    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
-        // Warn, do not refuse: fsck --repair has to be able to open exactly
-        // this image. Silence was the bug — the session's allocations then
-        // fought a bitmap nobody trusted.
-        warn!("{}", e);
-    }
+    require_trusted_bitmap(&alloc, &sb)?;
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
     let mut omap = omap;

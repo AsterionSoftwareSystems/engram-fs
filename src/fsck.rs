@@ -58,6 +58,8 @@ pub struct Finding {
 /// Complete verification report.
 #[derive(Debug, Default)]
 pub struct FsckReport {
+    /// Blocks held by the retained previous checkpoint (in use, not leaked).
+    pub retained_blocks: u64,
     pub findings: Vec<Finding>,
     /// Total B-tree nodes verified.
     pub nodes_checked: u64,
@@ -255,6 +257,9 @@ impl std::fmt::Display for FsckReport {
         writeln!(f, "Inode tree:          {} inodes, {} btree nodes",
             self.inodes_checked, self.nodes_checked)?;
         writeln!(f, "Data blocks:         {}", self.data_blocks_counted)?;
+        if self.retained_blocks > 0 {
+            writeln!(f, "Retained (prev ckpt):{}", format!(" {}", self.retained_blocks))?;
+        }
 
         // ── Allocator ──
         writeln!(f)?;
@@ -416,15 +421,135 @@ pub fn fsck(
     alloc: &Allocator,
     sb: &Superblock,
 ) -> FsckReport {
-    let (report, _computed_refs, _reachable) = fsck_inner(dev, alloc, sb);
+    // The allocator keeps the previous checkpoint's blocks alive on purpose;
+    // pull it in so its storage is counted as in use rather than orphaned.
+    let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
+    let (report, _computed_refs, _reachable) =
+        fsck_inner_with_retained(dev, alloc, sb, retained.as_ref());
     report
 }
 
 /// Internal fsck that also returns computed_refs and reachable sets for repair.
+
+/// Blocks a checkpoint's trees still need, that the bitmap already gave away.
+///
+/// A checkpoint is only recoverable while every block it points at is still
+/// allocated. The allocator retains one generation, so the newest checkpoint
+/// and the one before it qualify; older slots in the ring are addresses whose
+/// storage has been handed to other files. Rolling back to one of those does
+/// not restore old data — it builds a tree over whatever lives there now.
+/// This is the evidence a rollback needs before it is allowed to run.
+pub fn checkpoint_missing_blocks(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    alloc: &Allocator,
+) -> Vec<BlockAddress> {
+    let mut blocks: HashSet<BlockAddress> = HashSet::new();
+    collect_checkpoint_blocks(dev, sb, &mut blocks);
+    let mut missing: Vec<BlockAddress> = blocks
+        .into_iter()
+        .filter(|&b| !alloc.is_used(b).unwrap_or(true))
+        .collect();
+    missing.sort_unstable();
+    missing
+}
+
+/// Every block a checkpoint's trees reference: omap nodes, the physical blocks
+/// those map to, the inode tree, and the raw refcount/checksum trees.
+/// Best-effort — a retained generation that no longer parses simply
+/// contributes nothing.
+fn collect_checkpoint_blocks(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    out: &mut HashSet<BlockAddress>,
+) {
+    for (root, _) in [
+        (sb.refcount_tree_root, "refcount"),
+        (sb.checksum_tree_root, "checksum"),
+    ] {
+        if root != 0 && root != BLOCK_ADDR_INVALID {
+            let tree = BTree::with_root(root);
+            let mut nodes: Vec<BlockAddress> = Vec::new();
+            if tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
+                out.extend(nodes);
+            }
+        }
+    }
+
+    // Container omap: the volume and snapshot catalogs live behind it, and
+    // every catalog update frees its old nodes — which is most of what a
+    // one-shot command retires.
+    if sb.container_omap_root != 0 && sb.container_omap_root != BLOCK_ADDR_INVALID {
+        let cont_tree = BTree::with_root(sb.container_omap_root);
+        let mut nodes: Vec<BlockAddress> = Vec::new();
+        if cont_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
+            out.extend(nodes);
+        }
+        let cont = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        let _ = cont.for_each(dev, |_oid, phys| { out.insert(phys); true });
+
+        // Catalog B-tree nodes are OID-addressed through that omap.
+        for root in [sb.volume_catalog_root, sb.snapshot_catalog_root] {
+            if root == 0 || root == BLOCK_ADDR_INVALID {
+                continue;
+            }
+            let tree = BTree::with_root(root);
+            let mut nodes: Vec<BlockAddress> = Vec::new();
+            let _ = tree.walk_all_with_omap(dev, &cont, &mut nodes, |_k, _v| Ok(()));
+            out.extend(nodes);
+        }
+    }
+
+    if sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID {
+        let omap_tree = BTree::with_root(sb.omap_root);
+        let mut nodes: Vec<BlockAddress> = Vec::new();
+        if omap_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
+            out.extend(nodes);
+        }
+        let om = ObjectMap::with_root(sb.omap_root, sb.next_oid);
+        let _ = om.for_each(dev, |_oid, phys| { out.insert(phys); true });
+
+        // Data blocks of every inode in that generation.
+        if sb.volume_root != BLOCK_ADDR_INVALID {
+            let inode_tree = BTree::with_root(sb.volume_root);
+            let mut nodes: Vec<BlockAddress> = Vec::new();
+            let _ = inode_tree.walk_all_with_omap(dev, &om, &mut nodes, |_k, value| {
+                if let Ok((inode, _ov)) = crate::inode::Inode::from_bytes_ext(value) {
+                    if !inode.is_dir() {
+                        for ext in &inode.extents {
+                            if ext.is_hole() { continue; }
+                            match ext.start.checked_add(ext.count) {
+                                Some(end) if end <= sb.block_count => {
+                                    for b in ext.start..end { out.insert(b); }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            out.extend(nodes);
+        }
+    }
+}
+
 pub(crate) fn fsck_inner(
     dev: &BlockDevice,
     alloc: &Allocator,
     sb: &Superblock,
+) -> (FsckReport, HashMap<BlockAddress, u32>, HashSet<BlockAddress>) {
+    fsck_inner_with_retained(dev, alloc, sb, None)
+}
+
+/// `retained` is the previous checkpoint the allocator deliberately keeps
+/// readable. Its blocks are in use, not orphans — counting them is what makes
+/// "the previous checkpoint is recoverable" true rather than advertised.
+pub(crate) fn fsck_inner_with_retained(
+    dev: &BlockDevice,
+    alloc: &Allocator,
+    sb: &Superblock,
+    retained: Option<&Superblock>,
 ) -> (FsckReport, HashMap<BlockAddress, u32>, HashSet<BlockAddress>) {
     let mut report = FsckReport::default();
 
@@ -454,6 +579,28 @@ pub(crate) fn fsck_inner(
     for i in 0..sb.cib_block_count {
         reachable.insert(sb.cib_start + i);
     }
+    // The retained previous generation: its trees are deliberately kept alive
+    // so a torn newest checkpoint costs one interval instead of the image.
+    // Walking it here is what stops fsck from calling that retention leakage
+    // (and stops --repair from freeing the very thing it protects).
+    if let Some(prev) = retained {
+        let mut prev_blocks: HashSet<BlockAddress> = HashSet::new();
+        collect_checkpoint_blocks(dev, prev, &mut prev_blocks);
+        // Retention is best-effort: a one-shot CLI command commits with the
+        // releasing variant, which frees the previous generation on purpose
+        // (nothing would ever release it otherwise). Counting a deliberately
+        // released block as reachable turns that into a phantom
+        // use-after-free, so only the part that is still allocated counts.
+        prev_blocks.retain(|&b| alloc.is_used(b).unwrap_or(false));
+        report.retained_blocks = prev_blocks.len() as u64;
+        if std::env::var("ENGRAM_DEBUG_RETAIN").is_ok() {
+            let mut v: Vec<_> = prev_blocks.iter().copied().collect();
+            v.sort_unstable();
+            eprintln!("retained blocks: {:?}", v);
+        }
+        reachable.extend(prev_blocks);
+    }
+
     // CAB blocks (CIB address blocks for >2TB)
     for i in 0..sb.cab_block_count {
         reachable.insert(sb.cab_start + i);
@@ -1755,6 +1902,11 @@ pub struct ScrubReport {
     pub blocks_scanned: u64,
     /// Data blocks that had CRC32C verified.
     pub blocks_verified: u64,
+    /// Data blocks that had a recorded checksum to compare against. The rest
+    /// were only proven READABLE — sampling means most blocks carry no
+    /// checksum, and reporting them as "verified" told the operator the data
+    /// was checked when nothing had been compared.
+    pub blocks_checksummed: u64,
     /// Data blocks where CRC32C didn't match.
     pub checksum_errors: u64,
     /// Inodes with at least one checksum error.
@@ -1791,7 +1943,20 @@ impl std::fmt::Display for ScrubReport {
             writeln!(f, "Checksum-tree read failures: {} (tree corrupt — data unverifiable)",
                 self.checksum_lookup_errors)?;
         }
-        writeln!(f, "Blocks verified:     {}", self.blocks_verified)?;
+        writeln!(f, "Blocks read:         {}", self.blocks_verified)?;
+        let pct = if self.blocks_verified > 0 {
+            (self.blocks_checksummed as f64 / self.blocks_verified as f64) * 100.0
+        } else {
+            0.0
+        };
+        if self.blocks_checksummed == self.blocks_verified {
+            writeln!(f, "Blocks checksummed:  {} (100% — full coverage)",
+                     self.blocks_checksummed)?;
+        } else {
+            writeln!(f, "Blocks checksummed:  {} ({:.1}% — the rest were read but \
+                         carry no recorded checksum, so nothing was compared)",
+                     self.blocks_checksummed, pct)?;
+        }
         writeln!(f, "Checksum errors:     {}", self.checksum_errors)?;
         writeln!(f, "Affected inodes:     {}", self.affected_inodes)?;
         writeln!(f, "Root CRC32C errors:  {}", self.root_checksum_errors)?;
@@ -1960,6 +2125,7 @@ fn scrub_data_block(
         Some(c) => c,
         None => return false, // sampling: most blocks carry no checksum
     };
+    report.blocks_checksummed += 1;
     if crate::checksum::crc32c(&block) == expected {
         return false;
     }
@@ -2313,7 +2479,9 @@ pub fn fsck_repair_plan(
     alloc: &Allocator,
     sb: &Superblock,
 ) -> FsckRepairReport {
-    let (report, computed_refs, reachable) = fsck_inner(dev, alloc, sb);
+    let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
+    let (report, computed_refs, reachable) =
+        fsck_inner_with_retained(dev, alloc, sb, retained.as_ref());
 
     let mut repair_report = FsckRepairReport::default();
 
@@ -2354,8 +2522,8 @@ pub fn fsck_repair_plan(
 /// Repairs:
 /// - **Orphan blocks**: allocated in bitmap but unreachable → freed (force_free).
 /// - **Refcount mismatches**: on-disk rc != computed rc → corrected.
-/// - **Use-after-free bitmap**: reachable but not allocated → NOT repaired
-///   (indicates structural corruption — too dangerous to auto-fix).
+/// - **Use-after-free bitmap**: reachable but not allocated → marked allocated.
+///   The trees are authoritative; the bitmap is derived from them.
 ///
 /// After repairs, flushes allocator and commits a checkpoint.
 /// Then re-runs fsck to verify the result.
@@ -2365,7 +2533,11 @@ pub fn fsck_repair(
     sb: &mut Superblock,
 ) -> Result<FsckRepairReport, String> {
     // Phase 1: detect issues with read-only fsck.
-    let (report, computed_refs, reachable) = fsck_inner(dev, alloc as &Allocator, sb as &Superblock);
+    // Without the retained generation, repair would "reclaim" the previous
+    // checkpoint's blocks — the ones that make it recoverable at all.
+    let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
+    let (report, computed_refs, reachable) = fsck_inner_with_retained(
+        dev, alloc as &Allocator, sb as &Superblock, retained.as_ref());
 
     let mut repair_report = FsckRepairReport {
         initial_report: report,
@@ -2389,7 +2561,24 @@ pub fn fsck_repair(
         }
     }
 
-    // Phase 3: Repair refcount mismatches (update on-disk to computed value).
+    // Phase 3: Repair use-after-free — a block the trees reach that the bitmap
+    // calls free. Marking it used is the safe direction: reachability comes
+    // from the committed trees, so the block IS in use, and the worst case of
+    // an over-eager fix is a leaked block a later fsck reclaims. Leaving it
+    // free is what costs data — the next allocation hands it to a second file
+    // and both are corrupted. This runs before the refcount pass so those
+    // blocks get their computed refcount rather than reserve()'s default of 1.
+    for addr in 0..sb.block_count {
+        let used = alloc.is_used(addr)
+            .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
+        if !used && reachable.contains(&addr) {
+            alloc.reserve(addr)
+                .map_err(|e| format!("repair: re-allocate block {}: {}", addr, e))?;
+            repair_report.bitmap_fixes += 1;
+        }
+    }
+
+    // Phase 4: Repair refcount mismatches (update on-disk to computed value).
     for (&addr, &expected_rc) in &computed_refs {
         let actual_rc = alloc.refcount(addr)
             .map_err(|e| format!("repair: read refcount for block {}: {}", addr, e))?;
@@ -2397,19 +2586,6 @@ pub fn fsck_repair(
             alloc.set_refcount(addr, expected_rc)
                 .map_err(|e| format!("repair: set refcount for block {} to {}: {}", addr, expected_rc, e))?;
             repair_report.refcounts_fixed += 1;
-        }
-    }
-
-    // Phase 4: Count use-after-free (do NOT auto-fix — too dangerous).
-    // These require manual intervention or restore from backup.
-    for addr in 0..sb.block_count {
-        let used = alloc.is_used(addr)
-            .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
-        if !used && reachable.contains(&addr) {
-            repair_report.bitmap_fixes += 1;
-            // Note: we do NOT fix use-after-free — marking a block as allocated
-            // when it might be in use by another structure is dangerous.
-            // Log the count but skip the fix.
         }
     }
 

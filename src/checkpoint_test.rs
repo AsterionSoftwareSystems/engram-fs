@@ -377,3 +377,51 @@ fn recover_orphans_preserves_snapshot_blocks() {
     let data = vol.read_at(&mut dev, inode.id, 0, 14).unwrap();
     assert_eq!(&data, b"snapshot data!", "file data must survive orphan recovery");
 }
+
+/// A sequence number belongs to exactly one slot. When a second slot claims
+/// the same sequence — a stale generation whose Fletcher-64 still passes, or a
+/// forged block — recovery has to pick the canonical one. Before the tiebreak
+/// the lowest slot index won, so the impostor could decide which roots the
+/// filesystem mounted.
+#[test]
+fn recover_prefers_canonical_slot_on_duplicate_seq() {
+    let (_dir, mut dev) = temp_device(300);
+    let mut alloc = test_alloc(300);
+
+    let mut real = make_superblock(300);
+    real.volume_root = 200;
+    checkpoint_commit(&mut dev, &mut real, &mut alloc).unwrap();
+    let seq = real.checkpoint_seq;
+    let canonical = slot_for_seq(seq);
+
+    // Same sequence, different roots, written to a slot it has no claim to.
+    let mut impostor = real.clone();
+    impostor.volume_root = 111;
+    let wrong_slot = (canonical + 1) % CHECKPOINT_AREA_BLOCKS;
+    write_slot(&mut dev, wrong_slot, &impostor).unwrap();
+    dev.sync().unwrap();
+
+    let recovered = checkpoint_recover(&mut dev).unwrap();
+    assert_eq!(recovered.checkpoint_seq, seq);
+    assert_eq!(recovered.volume_root, 200,
+        "recovery must mount the canonical slot's roots, not the duplicate's");
+
+    // Also true when the impostor sits at a LOWER slot index — the case the
+    // old `>` comparison got wrong.
+    let (_dir2, mut dev2) = temp_device(300);
+    let mut alloc2 = test_alloc(300);
+    let mut real2 = make_superblock(300);
+    real2.volume_root = 200;
+    // Burn slots so the canonical slot is not slot 0.
+    for _ in 0..3 {
+        checkpoint_commit(&mut dev2, &mut real2, &mut alloc2).unwrap();
+    }
+    let seq2 = real2.checkpoint_seq;
+    let canonical2 = slot_for_seq(seq2);
+    assert!(canonical2 > 0);
+    let mut impostor2 = real2.clone();
+    impostor2.volume_root = 111;
+    write_slot(&mut dev2, canonical2 - 1, &impostor2).unwrap();
+    dev2.sync().unwrap();
+    assert_eq!(checkpoint_recover(&mut dev2).unwrap().volume_root, 200);
+}

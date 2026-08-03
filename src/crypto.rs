@@ -168,6 +168,10 @@ pub struct Keybag {
 }
 
 /// Serialized keybag size in bytes.
+/// Where the redundant keybag copies live inside the keybag block. A 512-byte
+/// torn write spans at most one of them.
+const KEYBAG_COPY_OFFSETS: [usize; 3] = [0, 1024, 2048];
+
 pub const KEYBAG_SERIALIZED_SIZE: usize = 1 + SALT_SIZE + 4 + 4 + 4 + VEK_SIZE + HASH_SIZE; // 141
 
 impl Keybag {
@@ -361,12 +365,42 @@ impl Keybag {
     pub fn to_block(&self) -> Block {
         let mut block = [0u8; BLOCK_SIZE];
         let bytes = self.to_bytes();
-        block[..KEYBAG_SERIALIZED_SIZE].copy_from_slice(&bytes);
+        // Three checksummed copies, far enough apart that no single torn
+        // sector can touch two of them. The keybag is 141 bytes holding the
+        // wrapped VEK: without a copy, one bad sector meant every byte of the
+        // volume stayed on disk and unreadable forever, with nothing to
+        // repair from. Copies cost 3 x 145 bytes of a block that was 96%
+        // padding.
+        for &off in &KEYBAG_COPY_OFFSETS {
+            block[off..off + KEYBAG_SERIALIZED_SIZE].copy_from_slice(&bytes);
+            let crc = crate::checksum::crc32c(&bytes);
+            block[off + KEYBAG_SERIALIZED_SIZE..off + KEYBAG_SERIALIZED_SIZE + 4]
+                .copy_from_slice(&crc.to_le_bytes());
+        }
         block
     }
 
-    /// Deserialize keybag from a block.
+    /// Deserialize a keybag from its block, preferring an intact copy.
+    ///
+    /// Falls back to a bare parse of the first copy for images written before
+    /// the copies existed (their checksum field reads as zero).
     pub fn from_block(block: &Block) -> Result<Self, CryptoError> {
+        for &off in &KEYBAG_COPY_OFFSETS {
+            let end = off + KEYBAG_SERIALIZED_SIZE;
+            let stored = u32::from_le_bytes([
+                block[end], block[end + 1], block[end + 2], block[end + 3],
+            ]);
+            if stored == 0 {
+                continue; // no checksum here (legacy layout, or unwritten copy)
+            }
+            if crate::checksum::crc32c(&block[off..end]) != stored {
+                log::warn!("keybag copy at offset {} is damaged; trying the next", off);
+                continue;
+            }
+            return Self::from_bytes(&block[off..end]);
+        }
+        // Legacy image, or every copy damaged: the bare parse still verifies
+        // the version and the passphrase hash, so a wrong answer is caught.
         Self::from_bytes(block)
     }
 }

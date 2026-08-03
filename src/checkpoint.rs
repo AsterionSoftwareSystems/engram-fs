@@ -101,7 +101,7 @@ fn write_slot(
 /// Returns `Ok(Some(superblock))` if valid, `Ok(None)` if Fletcher-64 mismatch
 /// or superblock parse fails (slot is corrupt/uninitialized).
 fn read_slot(
-    dev: &mut BlockDevice,
+    dev: &BlockDevice,
     slot: BlockAddress,
 ) -> Result<Option<Superblock>, CheckpointError> {
     assert!(slot < CHECKPOINT_AREA_BLOCKS, "slot {} out of ring range", slot);
@@ -126,7 +126,20 @@ fn read_slot(
     // falls back to an older checkpoint instead of mounting garbage.
     match Superblock::from_block(&buf) {
         Ok(sb) => match sb.validate(dev.block_count()) {
-            Ok(()) => Ok(Some(sb)),
+            Ok(()) => {
+                // The slot's own Fletcher-64 only proves the SLOT landed. Each
+                // commit also records a CRC32C of the roots it points at,
+                // precisely so a slot whose metadata never reached the disk can
+                // be told apart from one whose did — and recovery was storing
+                // them without ever looking. Checking here is what turns
+                // "mount, then die on a raw B-tree error" into "fall back to
+                // the previous checkpoint".
+                if let Err(e) = verify_slot_roots(dev, &sb) {
+                    log::warn!("checkpoint slot {} rejected: {}", slot, e);
+                    return Ok(None);
+                }
+                Ok(Some(sb))
+            }
             Err(e) => {
                 log::warn!("checkpoint slot {} rejected: {}", slot, e);
                 Ok(None)
@@ -134,6 +147,39 @@ fn read_slot(
         },
         Err(_) => Ok(None),
     }
+}
+
+/// Check a slot's recorded root checksums against the blocks on disk.
+///
+/// A zero checksum means "not recorded" (older image, or a root that does not
+/// exist) and is skipped — this must never reject an image it simply cannot
+/// judge.
+fn verify_slot_roots(dev: &BlockDevice, sb: &Superblock) -> Result<(), String> {
+    let pairs = [
+        (sb.omap_root, sb.omap_root_crc32c, "omap root"),
+        (sb.refcount_tree_root, sb.refcount_root_crc32c, "refcount tree root"),
+    ];
+    for (addr, expected, name) in pairs {
+        if expected == 0 || addr == 0 || addr == crate::block::BLOCK_ADDR_INVALID {
+            continue;
+        }
+        if addr >= sb.block_count {
+            return Err(format!("{} block {} is outside the container", name, addr));
+        }
+        let mut block = zero_block();
+        if dev.read_block_raw(addr, &mut block).is_err() {
+            return Err(format!("{} block {} is unreadable", name, addr));
+        }
+        let actual = crate::checksum::crc32c(&block);
+        if actual != expected {
+            return Err(format!(
+                "{} at block {} does not match the checkpoint \
+                 (recorded {:#010x}, found {:#010x}) — the metadata this slot \
+                 points at never reached the disk",
+                name, addr, expected, actual));
+        }
+    }
+    Ok(())
 }
 
 // ── Checkpoint Commit ───────────────────────────────────────────────
@@ -202,11 +248,63 @@ fn refresh_root_crcs(dev: &mut BlockDevice, sb: &mut Superblock) {
 /// Not reduced: the CIB is rewritten in full by every `Allocator::flush`, even
 /// when no chunk count moved. Making that conditional belongs in the SpaceHerd
 /// (dirty-chunk tracking), not here.
+/// Commit, keeping one previous generation of freed blocks alive.
+///
+/// For a LONG-RUNNING session (a mount): the retained generation is what makes
+/// the previous checkpoint genuinely recoverable, so a torn newest slot costs
+/// one commit interval instead of the filesystem.
+pub fn checkpoint_commit_retaining(
+    dev: &mut BlockDevice,
+    sb: &mut Superblock,
+    alloc: &mut Allocator,
+) -> Result<(), CheckpointError> {
+    commit_inner(dev, sb, alloc)
+}
+
+/// Commit and release everything: for a process that is about to exit.
+///
+/// A one-shot CLI command rotates one generation and dies, so anything still
+/// deferred would stay allocated and unreachable forever — the next process
+/// starts with empty deferred lists and has no way to learn about them.
 pub fn checkpoint_commit(
     dev: &mut BlockDevice,
     sb: &mut Superblock,
     alloc: &mut Allocator,
 ) -> Result<(), CheckpointError> {
+    commit_inner(dev, sb, alloc)?;
+    if alloc.release_all_deferred() > 0 {
+        alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
+            format!("flush after final release: {}", e)))?;
+        sb.bitmap_crc32c = alloc.bitmap_digest();
+        dev.sync()?;
+        sb.checkpoint_seq += 1;
+        let slot = slot_for_seq(sb.checkpoint_seq);
+        write_slot(dev, slot, sb)?;
+        dev.sync()?;
+        alloc.seal_transaction();
+    }
+    Ok(())
+}
+
+fn commit_inner(
+    dev: &mut BlockDevice,
+    sb: &mut Superblock,
+    alloc: &mut Allocator,
+) -> Result<(), CheckpointError> {
+    // Release the generation that is now two checkpoints old, BEFORE the
+    // bitmap is made durable. Doing it after the slot write forced a second
+    // commit to persist the freed bits, and that follow-up burned a ring
+    // generation — so "the previous checkpoint" was no longer the one whose
+    // blocks are retained, and fsck saw the retention as orphans.
+    //
+    // Safety: these blocks were freed during transaction N-1, so only
+    // checkpoints N-2 and older reference them. Checkpoint N-1 (the rollback
+    // target) does not, and neither does the checkpoint about to be written.
+    if alloc.end_transaction() > 0 {
+        alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
+            format!("flush after releasing retained blocks: {}", e)))?;
+    }
+
     // Record the bitmap's digest with the state it belongs to: it is the only
     // integrity signal the bitmap has, and a torn bitmap block is otherwise
     // accepted silently at the next mount.
@@ -229,32 +327,9 @@ pub fn checkpoint_commit(
         alloc.abort_transaction();
         return Err(e.into());
     }
-    // The new checkpoint is durable and references none of the blocks freed
-    // during this transaction — NOW they may return to the free pool.
-    // Taking `alloc` here makes it impossible to commit without draining.
-    if alloc.end_transaction() > 0 {
-        // Persist the released bitmap bits, but WITHOUT a second ring slot:
-        // the durable checkpoint written above references none of these
-        // blocks, so freeing them on disk cannot contradict it.
-        //
-        // The flush is still mandatory. Without it, one-shot processes (CLI
-        // commands, the final unmount checkpoint) would strand every block
-        // they freed as a used-but-unreachable orphan — the on-disk bitmap
-        // still says "used" and there is no next checkpoint to reconcile it.
-        // A crash anywhere inside this block is safe in both directions: bits
-        // that reached the disk describe unreferenced blocks, bits that did
-        // not are orphans, reclaimed by recovery.
-        alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
-            format!("post-commit bitmap flush: {}", e)))?;
-        if let Err(e) = dev.sync() {
-            alloc.abort_transaction();
-            return Err(e.into());
-        }
-        // The follow-up flush cannot defer anything new (its dirty sets are
-        // empty — it only rewrites bitmap + CIB), but seal the txn set the
-        // flush may have touched.
-        alloc.end_transaction();
-    }
+    // The blocks allocated in this transaction are now referenced by a durable
+    // checkpoint: no more in-place writes to them.
+    alloc.seal_transaction();
     Ok(())
 }
 
@@ -284,16 +359,24 @@ pub fn checkpoint_format(
 ///
 /// CONTRACT §7: crash reverts to the last valid checkpoint.
 pub fn checkpoint_recover(
-    dev: &mut BlockDevice,
+    dev: &BlockDevice,
 ) -> Result<Superblock, CheckpointError> {
     let mut best: Option<Superblock> = None;
 
     for slot in 0..CHECKPOINT_AREA_BLOCKS {
         if let Some(sb) = read_slot(dev, slot)? {
+            // A sequence lives in exactly one slot: slot_for_seq(seq). A second
+            // slot claiming the same sequence is a stale or forged copy that
+            // happens to checksum, and the loop used to hand the tie to the
+            // lower slot number — so the impostor could win and recovery would
+            // mount its roots. The canonical slot is the tiebreak.
+            let canonical = slot == slot_for_seq(sb.checkpoint_seq);
             match &best {
                 None => best = Some(sb),
                 Some(current) => {
-                    if sb.checkpoint_seq > current.checkpoint_seq {
+                    let better = sb.checkpoint_seq > current.checkpoint_seq
+                        || (sb.checkpoint_seq == current.checkpoint_seq && canonical);
+                    if better {
                         best = Some(sb);
                     }
                 }
@@ -308,7 +391,7 @@ pub fn checkpoint_recover(
 ///
 /// Useful for admin tools, rollback selection, and forensic analysis.
 pub fn checkpoint_list(
-    dev: &mut BlockDevice,
+    dev: &BlockDevice,
 ) -> Result<Vec<(BlockAddress, u64)>, CheckpointError> {
     let mut valid: Vec<(BlockAddress, u64)> = Vec::new();
 
@@ -322,13 +405,39 @@ pub fn checkpoint_list(
     Ok(valid)
 }
 
+
+/// Superblock of the newest checkpoint strictly older than `seq`, if the ring
+/// still holds one.
+///
+/// The allocator retains a freed block for one extra generation so this
+/// checkpoint stays readable (see `Allocator::end_transaction`). Anything that
+/// computes reachability — fsck, orphan recovery — has to count its blocks as
+/// in use, or it reports the retention as leakage and, worse, frees it.
+pub fn previous_checkpoint(
+    dev: &BlockDevice,
+    seq: u64,
+) -> Option<Superblock> {
+    let mut best: Option<Superblock> = None;
+    for slot in 0..CHECKPOINT_AREA_BLOCKS {
+        if let Ok(Some(sb)) = read_slot(dev, slot) {
+            if sb.checkpoint_seq >= seq {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| sb.checkpoint_seq > b.checkpoint_seq) {
+                best = Some(sb);
+            }
+        }
+    }
+    best
+}
+
 /// Rollback to a specific checkpoint sequence number.
 ///
 /// Finds the slot containing the requested seq, validates it,
 /// and returns the superblock. The caller is responsible for
 /// committing this as the new active state if desired.
 pub fn checkpoint_rollback(
-    dev: &mut BlockDevice,
+    dev: &BlockDevice,
     target_seq: u64,
 ) -> Result<Superblock, CheckpointError> {
     let slot = slot_for_seq(target_seq);

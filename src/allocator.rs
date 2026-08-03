@@ -172,10 +172,12 @@ pub struct Allocator {
     /// Only dirty entries live in memory — lookups fall through to the tree,
     /// so the footprint does not grow with image size.
     checksum_dirty: HashMap<BlockAddress, Option<u32>>,
-    /// Blocks logically freed this transaction (rc→0) that the last durable
-    /// checkpoint still references. Released to the bitmap only by
-    /// `end_transaction()`, after the next commit is durable.
+    /// Blocks logically freed in the CURRENT transaction. The last durable
+    /// checkpoint still references them.
     deferred_free: Vec<BlockAddress>,
+    /// Blocks freed in the PREVIOUS transaction, held one generation longer so
+    /// the previous checkpoint stays readable — see `end_transaction`.
+    deferred_prev: Vec<BlockAddress>,
 }
 
 impl Allocator {
@@ -197,6 +199,7 @@ impl Allocator {
             checksum_tree: BTree::new(),
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
+            deferred_prev: Vec::new(),
         }
     }
 
@@ -306,6 +309,7 @@ impl Allocator {
             checksum_tree: BTree::new(),
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
+            deferred_prev: Vec::new(),
         })
     }
 
@@ -619,6 +623,7 @@ impl Allocator {
         if new_rc == 0 {
             self.checksum_dirty.insert(addr, None); // stale checksum must not outlive the block
             if self.txn_blocks.remove(&addr) {
+                eprintln!("TRACE unref-immediate {}", addr);
                 self.bitmap.set_free(addr)?;
                 let chunk_idx = self.spaceherd.chunk_of(addr);
                 self.spaceherd.update_free_count(chunk_idx, 1);
@@ -645,8 +650,21 @@ impl Allocator {
     /// re-marks them used (orphans — safe). Returns how many blocks were
     /// released so the caller can decide to persist the updated bitmap.
     pub fn end_transaction(&mut self) -> usize {
-        let released = self.deferred_free.len();
-        for addr in std::mem::take(&mut self.deferred_free) {
+        // TWO-GENERATION RETENTION. Releasing this transaction's frees right
+        // here made the PREVIOUS checkpoint a dangling pointer the instant this
+        // one committed: its trees referenced blocks that were now free and
+        // immediately reusable. The ring advertised 63 rollback targets and
+        // exactly one of them was real — so a torn newest slot meant total
+        // loss, with a "valid" older slot that recovered into garbage.
+        //
+        // Now a block freed in transaction N is released after commit N+1, so
+        // checkpoint N-1 is genuinely readable: a torn newest slot costs one
+        // checkpoint interval, not the filesystem. The price is that freed
+        // space returns one commit later.
+        let to_release = std::mem::take(&mut self.deferred_prev);
+        self.deferred_prev = std::mem::take(&mut self.deferred_free);
+        let released = to_release.len();
+        for addr in to_release {
             match self.bitmap.set_free(addr) {
                 Ok(()) => {
                     let chunk_idx = self.spaceherd.chunk_of(addr);
@@ -660,10 +678,25 @@ impl Allocator {
             self.refcount_cache.remove(&addr);
             self.refcount_dirty.remove(&addr);
         }
-        // Blocks allocated in the committed transaction are now referenced by
-        // a durable checkpoint — no longer writable in place.
-        self.txn_blocks.clear();
         released
+    }
+
+    /// Release BOTH deferred generations. For a process that is about to exit:
+    /// the retention protects a running session from a crash, and a one-shot
+    /// command that finished successfully has nothing left to protect — while
+    /// leaving the blocks pinned would strand them as orphans forever, since
+    /// the next process starts with empty deferred lists and cannot know.
+    pub fn release_all_deferred(&mut self) -> usize {
+        let mut n = self.end_transaction();
+        n += self.end_transaction();
+        n
+    }
+
+    /// Seal the transaction after its checkpoint is durable: the blocks it
+    /// allocated are now referenced by a committed checkpoint, so they can no
+    /// longer be written in place.
+    pub fn seal_transaction(&mut self) {
+        self.txn_blocks.clear();
     }
 
     /// CRC32C over the whole bitmap as it currently stands in memory.
@@ -694,7 +727,7 @@ impl Allocator {
 
     /// Deferred frees waiting for the next commit (diagnostics / pressure).
     pub fn deferred_len(&self) -> usize {
-        self.deferred_free.len()
+        self.deferred_free.len() + self.deferred_prev.len()
     }
 
     /// Conservative seal after a commit attempt that MAY have made a new

@@ -5,7 +5,7 @@ fn usage() {
     eprintln!("ENGRAM-fs — virtual filesystem with APFS-like structure");
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  engram-fs mkfs                <image> <block_count>           Format a new image");
+    eprintln!("  engram-fs mkfs                <image> <block_count> [--checksum-all]  Format a new image");
     eprintln!("  engram-fs mkfs --encrypt      <image> <block_count> <pass>    Format encrypted image");
     eprintln!("  engram-fs populate            <image>                         Add test files");
     eprintln!("  engram-fs mount               <image> <mountpoint> [--volume <name>] [--passphrase <p>] [--no-auto-snapshot]");
@@ -135,7 +135,8 @@ fn main() {
                 eprintln!("Created encrypted {} ({} blocks, {} bytes)",
                     image, blocks, blocks * 4096);
             } else {
-                if args.len() != 4 {
+                // <image> <block_count> plus optional flags.
+                if args.len() < 4 {
                     eprintln!("Error: mkfs requires <image> <block_count>");
                     usage();
                     process::exit(1);
@@ -148,12 +149,19 @@ fn main() {
                         process::exit(1);
                     }
                 };
-                if let Err(e) = engram_fs::fuse_fs::mkfs(image, blocks) {
+                let all = args.iter().any(|a| a == "--checksum-all");
+                let r = if all {
+                    engram_fs::fuse_fs::mkfs_checksummed(image, blocks)
+                } else {
+                    engram_fs::fuse_fs::mkfs(image, blocks)
+                };
+                if let Err(e) = r {
                     eprintln!("mkfs failed: {}", e);
                     process::exit(1);
                 }
-                eprintln!("Created {} ({} blocks, {} bytes)",
-                    image, blocks, blocks * 4096);
+                eprintln!("Created {} ({} blocks, {} bytes){}",
+                    image, blocks, blocks * 4096,
+                    if all { ", every data block checksummed" } else { "" });
             }
         }
         "populate" => {
@@ -1219,7 +1227,7 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
         eprintln!("--- Repair plan (dry-run) ---");
         eprintln!("Orphan blocks to free:     {}", plan.orphans_freed);
         eprintln!("Refcounts to correct:      {}", plan.refcounts_fixed);
-        eprintln!("Use-after-free detected:   {} (NOT auto-repairable)", plan.bitmap_fixes);
+        eprintln!("Bitmap blocks to re-allocate: {} (reachable but marked free)", plan.bitmap_fixes);
         if plan.orphans_freed == 0 && plan.refcounts_fixed == 0 && plan.bitmap_fixes == 0 {
             eprintln!("\nNo repairs needed.");
         } else {
@@ -1411,12 +1419,35 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
 
     if checkpoints.is_empty() {
         eprintln!("No valid checkpoints found.");
-    } else {
-        eprintln!("Valid checkpoints ({}):", checkpoints.len());
-        eprintln!("  {:>6}  {:>12}", "SLOT", "SEQ");
-        for (slot, seq) in &checkpoints {
-            eprintln!("  {:>6}  {:>12}", slot, seq);
-        }
+        return Ok(());
+    }
+
+    // A slot in the ring is not a rollback target by itself. Only the ones
+    // whose blocks the allocator still owns can be restored; the rest are
+    // addresses that now belong to other files. Say which is which here, or
+    // the list reads as 64 offers when at most two are real.
+    let newest = engram_fs::checkpoint::checkpoint_recover(&mut dev)
+        .map_err(|e| format!("read current checkpoint: {}", e))?;
+    let alloc = engram_fs::allocator::Allocator::load(
+        &mut dev, newest.bitmap_start, newest.refcount_tree_root,
+        newest.block_count, newest.cib_start,
+    ).map_err(|e| format!("load allocator: {}", e))?;
+
+    eprintln!("Valid checkpoints ({}):", checkpoints.len());
+    eprintln!("  {:>6}  {:>12}  {}", "SLOT", "SEQ", "ROLLBACK TARGET");
+    for (slot, seq) in &checkpoints {
+        let state = match engram_fs::checkpoint::checkpoint_rollback(&mut dev, *seq) {
+            Ok(target) => {
+                let missing = engram_fs::fsck::checkpoint_missing_blocks(&dev, &target, &alloc);
+                if missing.is_empty() {
+                    "yes".to_string()
+                } else {
+                    format!("no — {} block(s) reused", missing.len())
+                }
+            }
+            Err(e) => format!("no — {}", e),
+        };
+        eprintln!("  {:>6}  {:>12}  {}", slot, seq, state);
     }
     Ok(())
 }
@@ -1459,6 +1490,26 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+
+    // Is this target actually recoverable? The allocator retains one
+    // generation, so the newest checkpoint and its predecessor still own every
+    // block they point at. Older slots in the ring are stale addresses: the
+    // storage behind them belongs to other files now. Rolling back to one of
+    // those does not restore the old filesystem, it fabricates one over live
+    // data — and the orphan sweep below would then free everything the
+    // fabricated tree fails to reach. Refuse before writing anything.
+    let missing = engram_fs::fsck::checkpoint_missing_blocks(&dev, &sb, &alloc);
+    if !missing.is_empty() {
+        let sample: Vec<String> = missing.iter().take(5).map(|b| b.to_string()).collect();
+        return Err(format!(
+            "checkpoint seq {} is no longer recoverable.\n\
+             {} of the blocks it references have been freed and reused (e.g. {}).\n\
+             Only the newest checkpoint and the one before it are retained; everything\n\
+             older is a stale address. Rolling back here would build a filesystem over\n\
+             other files' data, not restore the old one.\n\
+             Run 'engram-fs checkpoint list' to see which targets are recoverable.",
+            target_seq, missing.len(), sample.join(", ")));
+    }
 
     let report = recover_orphans(&mut dev, &mut alloc, &sb)
         .map_err(|e| format!("orphan recovery: {}", e))?;
@@ -2058,6 +2109,21 @@ fn run_move(image: &str, src_spec: &str, dst_spec: &str) -> Result<(), String> {
     sb.container_omap_root = container_omap.root();
     sb.container_omap_next_oid = container_omap.next_oid();
     sb.volume_catalog_root = catalog.root();
+
+    // The legacy single-volume fields still describe volume 1, and fsck walks
+    // them alongside the catalog. Left stale, they point at the pre-move roots
+    // whose blocks this operation just freed — reported as use-after-free, and
+    // a legacy-path reader would follow them into freed storage.
+    for v in [&src_vol, &dst_vol] {
+        if v.record.volume_id == 1 {
+            sb.volume_root = v.record.inode_tree_root;
+            sb.omap_root = v.record.omap_root;
+            sb.next_oid = v.record.next_oid;
+            sb.next_inode_id = v.record.next_inode_id;
+            sb.used_blocks = v.record.used_blocks;
+        }
+    }
+
     alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
     sb.refcount_tree_root = alloc.refcount_tree_root();
     sb.checksum_tree_root = alloc.checksum_tree_root();

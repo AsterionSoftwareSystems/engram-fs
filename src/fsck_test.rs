@@ -2353,3 +2353,107 @@ fn fsck_verifies_inode_checksums() {
     assert_eq!(report.inode_checksums_missing, 0,
         "all inodes should be v4 format");
 }
+
+/// A torn bitmap block reads its lost bits as free, so the trees still reach
+/// blocks the allocator is about to hand to somebody else. Repair used to
+/// count these and refuse to touch them, which left the image permanently
+/// unwritable once mutating paths started refusing an untrusted bitmap.
+/// Reachability comes from the committed trees, so re-marking is the safe
+/// direction: worst case leaks a block, best case saves two files.
+#[test]
+fn repair_reallocates_reachable_blocks_the_bitmap_lost() {
+    let (_dir, mut dev, mut alloc) = setup(400);
+    reserve_meta(&mut alloc);
+
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "t", 0, 0).unwrap();
+    let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let payload = vec![0xA5u8; 3 * BLOCK_SIZE];
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, f.id, &payload).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "f.bin", f.id, InodeType::File).unwrap();
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    let mut sb = make_sb(400, vol.inode_tree_root());
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.checksum_tree_root = alloc.checksum_tree_root();
+    crate::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    assert!(fsck(&mut dev, &mut alloc, &sb).is_clean());
+
+    // Tear the bitmap: drop the bits for the file's data blocks.
+    let inode = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+    let victims: Vec<BlockAddress> = inode.extents.iter()
+        .filter(|e| !e.is_hole())
+        .flat_map(|e| (0..e.count).map(move |i| e.start + i))
+        .collect();
+    assert!(victims.len() >= 3);
+    for &b in &victims {
+        alloc.force_free(b).unwrap();
+    }
+
+    let plan = fsck_repair_plan(&mut dev, &alloc, &sb);
+    assert!(plan.bitmap_fixes >= victims.len() as u64,
+        "plan must offer to re-allocate every lost block");
+
+    let report = fsck_repair(&mut dev, &mut alloc, &mut sb).unwrap();
+    assert!(report.bitmap_fixes >= victims.len() as u64);
+    assert!(report.post_repair_clean, "repair must leave the image clean");
+    for &b in &victims {
+        assert!(alloc.is_used(b).unwrap(), "block {} must be allocated again", b);
+    }
+
+    // The file still reads back byte-exact — repair fixed the bookkeeping,
+    // not the data.
+    let back = vol.read_at_with_omap(&mut dev, &omap, f.id, 0, payload.len() as u64).unwrap();
+    assert_eq!(back, payload);
+}
+
+/// The evidence the rollback gate runs on: a checkpoint is only a legal target
+/// while every block it points at is still allocated.
+#[test]
+fn missing_blocks_marks_a_released_generation_unrecoverable() {
+    let (_dir, mut dev, mut alloc) = setup(400);
+    reserve_meta(&mut alloc);
+
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "t", 0, 0).unwrap();
+    let mut sb = make_sb(400, vol.inode_tree_root());
+
+    let commit = |dev: &mut BlockDevice, alloc: &mut Allocator,
+                      vol: &Volume, omap: &mut ObjectMap, sb: &mut Superblock| {
+        omap.flush(dev, alloc).unwrap();
+        alloc.flush(dev).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        crate::checkpoint::checkpoint_commit(dev, sb, alloc).unwrap();
+    };
+
+    let mut seqs = Vec::new();
+    for i in 0..4 {
+        let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, f.id,
+            &vec![i as u8; 2 * BLOCK_SIZE]).unwrap();
+        vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("f{}.bin", i), f.id, InodeType::File).unwrap();
+        commit(&mut dev, &mut alloc, &vol, &mut omap, &mut sb);
+        seqs.push(sb.checkpoint_seq);
+    }
+
+    // The newest checkpoint is always a legal target.
+    assert!(checkpoint_missing_blocks(&dev, &sb, &alloc).is_empty(),
+        "the current checkpoint must be recoverable");
+
+    // The first one is not: its blocks went back to the free pool generations
+    // ago and now belong to other files.
+    let oldest = crate::checkpoint::checkpoint_rollback(&mut dev, seqs[0]).unwrap();
+    assert!(!checkpoint_missing_blocks(&dev, &oldest, &alloc).is_empty(),
+        "a released generation must be reported as unrecoverable");
+}
