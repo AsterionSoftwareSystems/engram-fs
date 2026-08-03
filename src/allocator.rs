@@ -218,11 +218,20 @@ impl Allocator {
         // Load chunk-based space herd from CIB blocks.
         // cib_start == 0 means no CIB persisted yet (legacy or test images).
         let spaceherd = if cib_start != 0 {
-            SpaceHerd::load(dev, cib_start, total_blocks)
-                .map_err(|e| AllocatorError::Inconsistent {
-                    addr: cib_start,
-                    detail: format!("load CIB: {}", e),
-                })?
+            match SpaceHerd::load(dev, cib_start, total_blocks) {
+                Ok(sh) => sh,
+                Err(e) => {
+                    // The CIB is a free-count INDEX over the bitmap, and the
+                    // bitmap is the authority. Refusing to mount because a
+                    // derived cache is damaged bricked images over a structure
+                    // that costs one bitmap pass to rebuild — a torn 512-byte
+                    // sector was enough. Rebuild instead, and say so.
+                    log::warn!("CIB unreadable ({}) — rebuilding it from the bitmap", e);
+                    let mut sh = SpaceHerd::new(total_blocks, cib_start);
+                    sh.resync_from_bitmap(&bitmap);
+                    sh
+                }
+            }
         } else {
             SpaceHerd::new(total_blocks, 0)
         };
@@ -655,6 +664,32 @@ impl Allocator {
         // a durable checkpoint — no longer writable in place.
         self.txn_blocks.clear();
         released
+    }
+
+    /// CRC32C over the whole bitmap as it currently stands in memory.
+    /// Recorded in the superblock at each commit; checked at load.
+    pub fn bitmap_digest(&self) -> u32 {
+        self.bitmap.digest()
+    }
+
+    /// Compare the loaded bitmap against a recorded digest. `expected == 0`
+    /// means the image predates the check.
+    pub fn verify_bitmap(&self, expected: u32) -> Result<(), AllocatorError> {
+        if expected == 0 {
+            return Ok(());
+        }
+        let actual = self.bitmap.digest();
+        if actual != expected {
+            return Err(AllocatorError::Inconsistent {
+                addr: self.bitmap.start_addr(),
+                detail: format!(
+                    "bitmap does not match the committed checkpoint \
+                     (recorded {:#010x}, found {:#010x}) — a torn or damaged \
+                     bitmap block; run fsck --repair",
+                    expected, actual),
+            });
+        }
+        Ok(())
     }
 
     /// Deferred frees waiting for the next commit (diagnostics / pressure).

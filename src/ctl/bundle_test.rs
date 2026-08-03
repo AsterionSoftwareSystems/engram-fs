@@ -74,9 +74,13 @@ fn version_reports_every_documented_field() {
 
 #[test]
 fn the_sub_version_is_the_letter_form() {
+    // Derived from the format constant, not pinned to a letter: the assertion
+    // is the ENCODING (version + letter), not which version this build writes.
+    let expected_letter =
+        (b'a' + crate::superblock::CURRENT_SUB_VERSION - 1) as char;
     assert_eq!(
         sub_version_display(),
-        format!("{}h", crate::superblock::SUPERBLOCK_VERSION)
+        format!("{}{}", crate::superblock::SUPERBLOCK_VERSION, expected_letter)
     );
 }
 

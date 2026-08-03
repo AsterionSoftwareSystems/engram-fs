@@ -40,7 +40,7 @@ pub const ENVELOPE_VERSION: &str = "1";
 /// Spec version this implementation follows.
 pub const SPEC_VERSION: &str = "1.0.0";
 /// Sub-version letter index this build writes (`Superblock::new`): 8 ⇒ `"8h"`.
-const CURRENT_SUB_VERSION: u8 = 8;
+use crate::superblock::CURRENT_SUB_VERSION;
 
 /// The single value every command returns.
 pub struct CmdOutput {

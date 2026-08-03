@@ -27,6 +27,11 @@ use crate::block::{Block, BlockAddress, BlockDevice, BlockError, BLOCK_SIZE, BLO
 
 const SUPERBLOCK_MAGIC: u32 = 0x454E4653; // "ENFS"
 pub const SUPERBLOCK_VERSION: u32 = 8;
+
+/// Sub-version this build writes: 0 = "8", 1 = "8a" ... 9 = "8i".
+/// Bumped whenever the on-disk layout gains a field; readers use it to tell a
+/// newer image apart from a corrupt one.
+pub const CURRENT_SUB_VERSION: u8 = 9;
 const SUPERBLOCK_ADDR: BlockAddress = 0;
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -62,6 +67,10 @@ impl From<BlockError> for SuperblockError {
 /// Fixed byte offset of `checksum_tree_root`, chosen to sit past the
 /// length-prefixed container label (max 203 + 1 + 255 = 459 bytes).
 const SB_OFF_CHECKSUM_TREE: usize = 460;
+
+/// Fixed byte offset of `bitmap_crc32c`. Pre-8i images read 0, which means
+/// "not recorded" and skips verification.
+const SB_OFF_BITMAP_CRC: usize = 468;
 
 // ── Superblock ──────────────────────────────────────────────────────
 
@@ -130,6 +139,12 @@ pub struct Superblock {
     /// checksum cannot live inside the block it protects. Written at the fixed
     /// offset SB_OFF_CHECKSUM_TREE, past the label, so old images read 0.
     pub checksum_tree_root: BlockAddress,
+    /// CRC32C over every bitmap block, as they were at the last commit.
+    /// The bitmap carries no checksum of its own (its blocks are packed bits,
+    /// with no room for a footer without changing the layout), so a torn
+    /// sector used to be accepted at mount and quietly wrecked allocation for
+    /// the rest of the session. 0 = not recorded (older image).
+    pub bitmap_crc32c: u32,
 }
 
 impl Superblock {
@@ -164,9 +179,10 @@ impl Superblock {
             container_omap_root: 0,
             container_omap_next_oid: 1,
             integrity_level: 0,
-            sub_version: 8, // 'h' — out-of-band data checksum tree
+            sub_version: CURRENT_SUB_VERSION,
             container_label: String::new(),
             checksum_tree_root: 0,
+            bitmap_crc32c: 0,
         }
     }
 
@@ -248,6 +264,8 @@ impl Superblock {
 
         buf[SB_OFF_CHECKSUM_TREE..SB_OFF_CHECKSUM_TREE + 8]
             .copy_from_slice(&self.checksum_tree_root.to_le_bytes());
+        buf[SB_OFF_BITMAP_CRC..SB_OFF_BITMAP_CRC + 4]
+            .copy_from_slice(&self.bitmap_crc32c.to_le_bytes());
 
         buf
     }
@@ -320,6 +338,7 @@ impl Superblock {
 
         // Fixed offset, past the label. Pre-8h images have zeros here → no tree.
         let checksum_tree_root = read_u64(buf, SB_OFF_CHECKSUM_TREE);
+        let bitmap_crc32c = read_u32(buf, SB_OFF_BITMAP_CRC);
 
         Ok(Superblock {
             block_size,
@@ -352,6 +371,7 @@ impl Superblock {
             sub_version,
             container_label,
             checksum_tree_root,
+            bitmap_crc32c,
         })
     }
 

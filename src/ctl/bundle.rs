@@ -25,7 +25,7 @@ use super::table::{rfc3339_now, Column, Table};
 use super::{CmdOutput, ENVELOPE_VERSION, SPEC_VERSION};
 
 /// Sub-version letter index this build writes (`Superblock::new`): 8 ⇒ `"8h"`.
-const CURRENT_SUB_VERSION: u8 = 8;
+use crate::superblock::CURRENT_SUB_VERSION;
 /// The `report.txt` section separator.
 const RULE: &str = "--------------------------------------------------------------";
 

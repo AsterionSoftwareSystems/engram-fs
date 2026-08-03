@@ -37,7 +37,7 @@ use super::table::human_bytes;
 
 /// Sub-version letter this build writes (`superblock::Superblock::new`).
 /// An image above it was written by a newer engramctl: `ENG-W-0101`.
-const CURRENT_SUB_VERSION: u8 = 8;
+use crate::superblock::CURRENT_SUB_VERSION;
 
 /// An opened container image plus everything a command needs to read or
 /// mutate it.

@@ -184,6 +184,19 @@ impl Bitmap {
         Ok(())
     }
 
+    /// CRC32C over every bitmap block, in order.
+    ///
+    /// The blocks are already resident, so this costs a hash pass over the
+    /// bitmap and nothing else. It is the only integrity signal the bitmap
+    /// has: its blocks are dense bits with no room for a per-block footer.
+    pub fn digest(&self) -> u32 {
+        let mut hasher_input: Vec<u8> = Vec::with_capacity(self.blocks.len() * BLOCK_SIZE);
+        for b in &self.blocks {
+            hasher_input.extend_from_slice(b);
+        }
+        crate::checksum::crc32c(&hasher_input)
+    }
+
     /// Where the bitmap itself lives on disk.
     pub fn start_addr(&self) -> BlockAddress {
         self.start_addr

@@ -207,6 +207,11 @@ pub fn checkpoint_commit(
     sb: &mut Superblock,
     alloc: &mut Allocator,
 ) -> Result<(), CheckpointError> {
+    // Record the bitmap's digest with the state it belongs to: it is the only
+    // integrity signal the bitmap has, and a torn bitmap block is otherwise
+    // accepted silently at the next mount.
+    sb.bitmap_crc32c = alloc.bitmap_digest();
+
     // Barrier 1: everything written so far (bitmap, refcount/checksum trees,
     // CIB, omap, catalogs) becomes durable.
     dev.sync()?;

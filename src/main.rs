@@ -1822,7 +1822,6 @@ fn run_clone(image: &str, src_path: &str, dest_path: &str) -> Result<(), String>
     use engram_fs::clone::{clone_file_with_omap, clone_directory_with_omap};
     use engram_fs::inode::{InodeType, ROOT_INODE};
     use engram_fs::volume::Volume;
-    use engram_fs::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
@@ -1872,17 +1871,10 @@ fn run_clone(image: &str, src_path: &str, dest_path: &str) -> Result<(), String>
         }
     }
 
-    // Flush and checkpoint.
-    omap.flush(&mut dev, &mut alloc).map_err(|e| format!("flush omap: {}", e))?;
-    sb.volume_root = vol.inode_tree_root();
-    sb.next_inode_id = vol.record.next_inode_id;
-    sb.used_blocks = vol.used_blocks();
-    sb.omap_root = omap.root();
-    sb.next_oid = omap.next_oid();
-    alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
-    sb.refcount_tree_root = alloc.refcount_tree_root();
-    sb.checksum_tree_root = alloc.checksum_tree_root();
-    checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
+    // Persist through the shared path: the volume catalog is the authority on
+    // a multi-volume image, and updating only the legacy superblock fields
+    // left it pointing at blocks the omap flush had already freed.
+    engram_fs::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
 
     Ok(())
 }
@@ -1898,7 +1890,6 @@ fn run_restore(
     use engram_fs::inode::{InodeType, ROOT_INODE};
     use engram_fs::snapshot::{SnapshotCatalog, snapshot_open};
     use engram_fs::volume::Volume;
-    use engram_fs::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
 
@@ -1958,17 +1949,10 @@ fn run_restore(
         }
     }
 
-    // Flush and checkpoint.
-    omap.flush(&mut dev, &mut alloc).map_err(|e| format!("flush omap: {}", e))?;
-    sb.volume_root = vol.inode_tree_root();
-    sb.next_inode_id = vol.record.next_inode_id;
-    sb.used_blocks = vol.used_blocks();
-    sb.omap_root = omap.root();
-    sb.next_oid = omap.next_oid();
-    alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
-    sb.refcount_tree_root = alloc.refcount_tree_root();
-    sb.checksum_tree_root = alloc.checksum_tree_root();
-    checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
+    // Persist through the shared path: the volume catalog is the authority on
+    // a multi-volume image, and updating only the legacy superblock fields
+    // left it pointing at blocks the omap flush had already freed.
+    engram_fs::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
 
     Ok(())
 }

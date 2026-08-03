@@ -3409,6 +3409,12 @@ fn mount_readwrite_inner(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
+        // Warn, do not refuse: fsck --repair has to be able to open exactly
+        // this image. Silence was the bug — the session's allocations then
+        // fought a bitmap nobody trusted.
+        warn!("{}", e);
+    }
 
     // Load volume from catalog or legacy superblock.
     let (record, omap) = load_volume(&dev, &sb, volume_name, true)?;
@@ -3540,6 +3546,12 @@ pub fn populate_test_data(image_path: &str) -> Result<(), String> {
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
+        // Warn, do not refuse: fsck --repair has to be able to open exactly
+        // this image. Silence was the bug — the session's allocations then
+        // fought a bitmap nobody trusted.
+        warn!("{}", e);
+    }
 
     // Load volume from catalog or legacy superblock.
     let (record, omap) = load_volume(&dev, &sb, "root", false)?;
@@ -3675,6 +3687,12 @@ pub fn volume_create(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
+        // Warn, do not refuse: fsck --repair has to be able to open exactly
+        // this image. Silence was the bug — the session's allocations then
+        // fought a bitmap nobody trusted.
+        warn!("{}", e);
+    }
 
     // Require multi-volume mode (volume_catalog_root != 0).
     if sb.volume_catalog_root == 0 {
@@ -3771,6 +3789,12 @@ pub fn volume_delete(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
+        // Warn, do not refuse: fsck --repair has to be able to open exactly
+        // this image. Silence was the bug — the session's allocations then
+        // fought a bitmap nobody trusted.
+        warn!("{}", e);
+    }
 
     if sb.volume_catalog_root == 0 {
         return Err("image has no volume catalog — reformat with latest mkfs".into());
@@ -3918,6 +3942,12 @@ pub fn compress_file(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
+        // Warn, do not refuse: fsck --repair has to be able to open exactly
+        // this image. Silence was the bug — the session's allocations then
+        // fought a bitmap nobody trusted.
+        warn!("{}", e);
+    }
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
     let mut omap = omap;
@@ -3991,6 +4021,12 @@ pub fn decompress_file(
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    if let Err(e) = alloc.verify_bitmap(sb.bitmap_crc32c) {
+        // Warn, do not refuse: fsck --repair has to be able to open exactly
+        // this image. Silence was the bug — the session's allocations then
+        // fought a bitmap nobody trusted.
+        warn!("{}", e);
+    }
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
     let mut omap = omap;
@@ -4100,6 +4136,53 @@ fn retire_stale_checkpoints(dev: &BlockDevice) -> Result<(), String> {
         warn!("trim: retired {} stale checkpoint(s); only the newest remains \
                recoverable (trim punches the blocks the older ones reference)", retired);
     }
+    Ok(())
+}
+
+
+/// Persist a volume's mutated state and commit it.
+///
+/// Offline commands kept re-deriving this sequence by hand and kept getting it
+/// wrong the same way: updating the legacy superblock fields but not the VOLUME
+/// CATALOG, which is the authority on a multi-volume image. The omap flush has
+/// already freed the previous roots by then, so the catalog is left pointing at
+/// freed blocks — fsck reports use-after-free and the work is invisible on the
+/// next mount. One function, one order, every caller.
+pub fn commit_volume_state(
+    dev: &mut BlockDevice,
+    alloc: &mut Allocator,
+    sb: &mut Superblock,
+    vol: &mut Volume,
+    omap: &mut ObjectMap,
+) -> Result<(), String> {
+    vol.sync_record();
+    omap.flush(dev, alloc).map_err(|e| format!("flush omap: {}", e))?;
+
+    sb.volume_root = vol.inode_tree_root();
+    sb.next_inode_id = vol.record.next_inode_id;
+    sb.used_blocks = vol.used_blocks();
+    sb.omap_root = omap.root();
+    sb.next_oid = omap.next_oid();
+
+    if sb.volume_catalog_root != 0 {
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        let mut container_omap = load_container_omap(sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(dev, alloc, &mut container_omap, &vol.record)
+            .map_err(|e| format!("update volume catalog: {}", e))?;
+        container_omap.flush(dev, alloc)
+            .map_err(|e| format!("flush container omap: {}", e))?;
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.volume_catalog_root = catalog.root();
+    }
+
+    alloc.flush(dev).map_err(|e| format!("flush allocator: {}", e))?;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.checksum_tree_root = alloc.checksum_tree_root();
+    checkpoint::checkpoint_commit(dev, sb, alloc)
+        .map_err(|e| format!("checkpoint: {}", e))?;
     Ok(())
 }
 

@@ -149,7 +149,7 @@ fn superblock_integrity_level_backward_compat() {
 #[test]
 fn superblock_sub_version_default() {
     let sb = Superblock::new(100, 1, 1, 2, 1);
-    assert_eq!(sb.sub_version, 8); // 'h' — out-of-band data checksum tree
+    assert_eq!(sb.sub_version, 9); // 'i' — bitmap integrity check
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn superblock_container_label_roundtrip() {
 
     let loaded = Superblock::read(&mut dev).unwrap();
     assert_eq!(loaded.container_label, "my-container");
-    assert_eq!(loaded.sub_version, 8);
+    assert_eq!(loaded.sub_version, 9);
     // Verify other fields still intact.
     assert_eq!(loaded.block_count, 100);
     assert_eq!(loaded.integrity_level, 0);
@@ -192,8 +192,8 @@ fn superblock_container_label_empty_default() {
 fn superblock_version_display() {
     let mut sb = Superblock::new(100, 1, 1, 2, 1);
 
-    // Default new SB: sub_version = 8 → "8h"
-    assert_eq!(sb.version_display(), "8h");
+    // Default new SB: sub_version = 9 → "8i"
+    assert_eq!(sb.version_display(), "8i");
 
     // Old image: sub_version = 0 → "8"
     sb.sub_version = 0;
