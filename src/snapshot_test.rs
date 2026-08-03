@@ -368,7 +368,7 @@ fn snapshot_open_reads_file_content() {
     let rec = snapshot_create(&dev, &mut alloc, &omap, &sb, &mut cat, &mut container_omap, "v1", 1).unwrap();
 
     // Open snapshot and read file
-    let (snap_omap, snap_vol) = snapshot_open(&rec);
+    let (snap_omap, snap_vol) = snapshot_open(&rec, 0);
     let data = snap_vol.read_at_with_omap(&mut dev, &snap_omap, file.id, 0, 14).unwrap();
     assert_eq!(&data, b"hello snapshot");
 }
@@ -396,7 +396,7 @@ fn snapshot_open_sees_pre_modification_data() {
     assert_eq!(&live_data, b"version2");
 
     // Snapshot still sees v1
-    let (snap_omap, snap_vol) = snapshot_open(&rec);
+    let (snap_omap, snap_vol) = snapshot_open(&rec, 0);
     let snap_data = snap_vol.read_at_with_omap(&mut dev, &snap_omap, file.id, 0, 8).unwrap();
     assert_eq!(&snap_data, b"version1");
 }
@@ -423,7 +423,7 @@ fn snapshot_open_lists_directory() {
     let rec = snapshot_create(&dev, &mut alloc, &omap, &sb, &mut cat, &mut container_omap, "v1", 1).unwrap();
 
     // Open snapshot and list root directory
-    let (snap_omap, snap_vol) = snapshot_open(&rec);
+    let (snap_omap, snap_vol) = snapshot_open(&rec, 0);
     let entries = snap_vol.list_dir_entries_with_omap(&mut dev, &snap_omap, ROOT_INODE).unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"alpha.txt"));
@@ -650,7 +650,7 @@ fn snapshot_open_uses_volume_id() {
         used_blocks: 10,
         volume_id: 5,
     };
-    let (_omap, vol) = snapshot_open(&rec);
+    let (_omap, vol) = snapshot_open(&rec, 0);
     assert_eq!(vol.volume_id(), 5, "snapshot_open must use record.volume_id");
     assert_eq!(vol.used_blocks(), 10);
 }

@@ -396,15 +396,25 @@ impl Volume {
     }
 
     /// Open an existing volume from its persisted record.
-    pub fn open(record: VolumeRecord) -> Self {
+    ///
+    /// `sampling_factor` comes from the superblock and decides which data
+    /// blocks get a recorded checksum on write and get it verified on read.
+    /// It is a required argument because it used to default to 0 — meaning
+    /// "checksum nothing" — and only the FUSE mount path ever overrode it.
+    /// Every offline command therefore wrote data with no integrity record at
+    /// all, including images formatted with `mkfs --checksum-all`, and scrub
+    /// then had nothing to compare. Passing it here makes forgetting a compile
+    /// error. Use 0 only where there is genuinely no superblock in reach.
+    pub fn open(record: VolumeRecord, sampling_factor: u64) -> Self {
         let inode_tree = BTree::with_root(record.inode_tree_root);
-        Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None }
+        Volume { record, inode_tree, sampling_factor, per_file_vek: None }
     }
 
-    /// Open an existing volume with always-CoW B-tree (for omap-backed rollback).
-    pub fn open_versioned(record: VolumeRecord) -> Self {
+    /// Open an existing volume with always-CoW B-tree (for omap-backed
+    /// rollback). See `open` for `sampling_factor`.
+    pub fn open_versioned(record: VolumeRecord, sampling_factor: u64) -> Self {
         let inode_tree = BTree::with_root_versioned(record.inode_tree_root);
-        Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None }
+        Volume { record, inode_tree, sampling_factor, per_file_vek: None }
     }
 
     /// Sync the in-memory state back to the record (for persistence).

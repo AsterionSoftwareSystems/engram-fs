@@ -1631,7 +1631,7 @@ mod tests {
         record.inode_tree_root = vol.inode_tree_root();
         record.omap_root = omap.root();
         record.next_oid = omap.next_oid();
-        (Volume::open_versioned(record),
+        (Volume::open_versioned(record, 0),
          ObjectMap::with_root(omap.root(), omap.next_oid()))
     }
 

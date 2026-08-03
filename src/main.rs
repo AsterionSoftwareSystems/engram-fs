@@ -1823,7 +1823,7 @@ fn run_history(
                        "SNAPSHOT", "CREATED", "SIZE");
             let mut found_any = false;
             for s in &snapshots {
-                let (snap_omap, snap_vol) = snapshot_open(s);
+                let (snap_omap, snap_vol) = snapshot_open(s, sb.sampling_factor);
                 match snap_vol.resolve_path_with_omap(&mut dev, &snap_omap, file_path) {
                     Ok(inode_id) => {
                         match snap_vol.get_inode_with_omap(&dev, &snap_omap, inode_id) {
@@ -1880,7 +1880,7 @@ fn run_clone(image: &str, src_path: &str, dest_path: &str) -> Result<(), String>
     let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true)
         .map_err(|e| format!("load volume: {}", e))?;
     let mut omap = omap;
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
 
     // Resolve source path.
     let source_id = vol.resolve_path_with_omap(&mut dev, &omap, src_path)
@@ -1948,7 +1948,7 @@ fn run_restore(
     let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true)
         .map_err(|e| format!("load volume: {}", e))?;
     let mut omap = omap;
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
 
     // Load snapshot catalog and look up the snapshot.
     if sb.snapshot_catalog_root == 0 {
@@ -1975,7 +1975,7 @@ fn run_restore(
     };
 
     // Detect source type in snapshot to choose file or dir restore.
-    let (snap_omap, snap_vol) = snapshot_open(&snap_record);
+    let (snap_omap, snap_vol) = snapshot_open(&snap_record, sb.sampling_factor);
     let snap_inode_id = snap_vol.resolve_path_with_omap(&mut dev, &snap_omap, snap_path)
         .map_err(|e| format!("resolve snapshot path '{}': {}", snap_path, e))?;
     let source_inode = snap_vol.get_inode_with_omap(&mut dev, &snap_omap, snap_inode_id)
@@ -2041,12 +2041,12 @@ fn run_move(image: &str, src_spec: &str, dst_spec: &str) -> Result<(), String> {
     // Load source volume.
     let (src_record, src_omap) = load_volume(&dev, &sb, src_vol_name, true)?;
     let mut src_omap = src_omap;
-    let mut src_vol = Volume::open_versioned(src_record);
+    let mut src_vol = Volume::open_versioned(src_record, sb.sampling_factor);
 
     // Load destination volume.
     let (dst_record, dst_omap) = load_volume(&dev, &sb, dst_vol_name, true)?;
     let mut dst_omap = dst_omap;
-    let mut dst_vol = Volume::open_versioned(dst_record);
+    let mut dst_vol = Volume::open_versioned(dst_record, sb.sampling_factor);
 
     // Parse source path into (parent, name).
     let src_trimmed = src_path.trim_end_matches('/');
@@ -2378,7 +2378,7 @@ fn run_send(
     // Look up the target snapshot.
     let snap_rec = catalog.lookup(&dev, &container_omap, snap_name)
         .map_err(|e| format!("snapshot lookup '{}': {}", snap_name, e))?;
-    let (snap_omap, snap_vol) = snapshot_open(&snap_rec);
+    let (snap_omap, snap_vol) = snapshot_open(&snap_rec, sb.sampling_factor);
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -2418,14 +2418,13 @@ fn run_receive(
     passphrase: Option<&str>,
 ) -> Result<(), String> {
     use engram_fs::fuse_fs::load_volume;
-    use engram_fs::checkpoint::checkpoint_commit;
     use engram_fs::sendrecv;
 
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
 
     // Load volume.
     let (record, mut omap) = load_volume(&dev, &sb, volume_name, false)?;
-    let mut vol = engram_fs::volume::Volume::open(record.clone());
+    let mut vol = engram_fs::volume::Volume::open(record.clone(), sb.sampling_factor);
 
     // If per-file encrypted, unlock so writes can re-encrypt.
     let mut per_file_vek = None;
@@ -2466,7 +2465,7 @@ fn run_receive(
                     sb.snapshot_catalog_root);
                 catalog.lookup(&dev, &container_omap, &header.parent_name)
                     .ok()
-                    .map(|rec| engram_fs::snapshot::snapshot_open(&rec))
+                    .map(|rec| engram_fs::snapshot::snapshot_open(&rec, sb.sampling_factor))
             } else {
                 None
             };
@@ -2481,30 +2480,11 @@ fn run_receive(
         }
     };
 
-    // Persist: flush omap, update volume record, flush allocator, commit.
-    omap.flush(&dev, &mut alloc).map_err(|e| format!("flush omap: {}", e))?;
-
-    // Update volume record in catalog if multi-volume.
-    if sb.volume_catalog_root != 0 {
-        let container_omap_obj = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut container_omap = container_omap_obj;
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
-        let mut updated_record = vol.record.clone();
-        updated_record.omap_root = omap.root();
-        updated_record.next_oid = omap.next_oid();
-        updated_record.inode_tree_root = vol.inode_tree_root();
-        updated_record.next_inode_id = vol.record.next_inode_id;
-        catalog.update(&dev, &mut alloc, &mut container_omap, &updated_record)
-            .map_err(|e| format!("update volume catalog: {:?}", e))?;
-        container_omap.flush(&dev, &mut alloc).map_err(|e| format!("flush container omap: {}", e))?;
-        sb.container_omap_root = container_omap.root();
-        sb.container_omap_next_oid = container_omap.next_oid();
-    }
-
-    alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
-    sb.refcount_tree_root = alloc.refcount_tree_root();
-    sb.checksum_tree_root = alloc.checksum_tree_root();
-    checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
+    // Persist through the shared path: it updates the volume catalog AND the
+    // legacy superblock fields. Updating only the catalog left sb.volume_root
+    // and sb.omap_root pointing at the pre-receive volume, so the command
+    // reported success on an image fsck could no longer even open.
+    engram_fs::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
 
     eprintln!("Receive complete: {} inodes created, {} deleted, {} modified, {} bytes written",
         report.inodes_created, report.inodes_deleted, report.inodes_modified, report.bytes_written);

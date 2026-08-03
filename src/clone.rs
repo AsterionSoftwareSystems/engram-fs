@@ -427,7 +427,7 @@ pub fn restore_file_from_snapshot(
     dest_name: &str,
 ) -> Result<Inode, CloneError> {
     // Step 1: Open frozen snapshot state.
-    let (snap_omap, snap_vol) = snapshot_open(snap_record);
+    let (snap_omap, snap_vol) = snapshot_open(snap_record, live_vol.sampling_factor);
 
     // Step 2: Resolve path in the frozen tree.
     let snap_inode_id = snap_vol.resolve_path_with_omap(dev, &snap_omap, snap_path)
@@ -504,7 +504,7 @@ pub fn restore_dir_from_snapshot(
     dest_name: &str,
 ) -> Result<Inode, CloneError> {
     // Open frozen snapshot state.
-    let (snap_omap, snap_vol) = snapshot_open(snap_record);
+    let (snap_omap, snap_vol) = snapshot_open(snap_record, live_vol.sampling_factor);
 
     // Resolve path in the frozen tree.
     let snap_dir_id = snap_vol.resolve_path_with_omap(dev, &snap_omap, snap_path)

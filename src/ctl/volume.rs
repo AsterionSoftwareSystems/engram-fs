@@ -828,7 +828,7 @@ fn note_truncation(table: &mut Table, total: usize) {
 /// applies before delegating (§2.3).
 fn root_entry_count(img: &Image, name: &str) -> Result<u64, CtlError> {
     let (record, omap) = img.volume(name)?;
-    let volume = Volume::open_versioned(record);
+    let volume = Volume::open_versioned(record, img.sb.sampling_factor);
     let entries = volume
         .list_dir_entries_with_omap(&img.dev, &omap, ROOT_INODE)
         .map_err(|e| {

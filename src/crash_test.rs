@@ -389,7 +389,7 @@ fn crash_mid_txn_rolls_back_content() {
         omap_root: sb.omap_root, next_oid: sb.next_oid,
         encrypted: false, keybag_block: 0, encryption_mode: 0,
     };
-    let vol = Volume::open_versioned(record);
+    let vol = Volume::open_versioned(record, 0);
     let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
 
     // F reads back content A — byte-exact.

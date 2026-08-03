@@ -411,7 +411,7 @@ fn clone(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let mut img = image::open_rw(ctx, image_path)?;
     let (record, mut omap) = img.volume(volume_name)?;
     refuse_volume_encryption(&record)?;
-    let mut volume = Volume::open_versioned(record);
+    let mut volume = Volume::open_versioned(record, img.sb.sampling_factor);
 
     let source_id = resolve(&img, &volume, &omap, source_path)?;
     let source = read_inode(&img, &volume, &omap, source_id)?;
@@ -575,8 +575,8 @@ fn move_across(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     if dst_record.encrypted {
         return Err(encrypted_refusal(&dst_record.name));
     }
-    let mut src_vol = Volume::open_versioned(src_record);
-    let mut dst_vol = Volume::open_versioned(dst_record);
+    let mut src_vol = Volume::open_versioned(src_record, img.sb.sampling_factor);
+    let mut dst_vol = Volume::open_versioned(dst_record, img.sb.sampling_factor);
 
     let source_id = resolve(&img, &src_vol, &src_omap, src_path)?;
     let source = read_inode(&img, &src_vol, &src_omap, source_id)?;
@@ -732,7 +732,7 @@ fn compress_action(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     if record.encrypted {
         return Err(encrypted_refusal(&record.name));
     }
-    let volume = Volume::open_versioned(record);
+    let volume = Volume::open_versioned(record, img.sb.sampling_factor);
     let inode_id = resolve(&img, &volume, &omap, path)?;
     let inode = read_inode(&img, &volume, &omap, inode_id)?;
     if inode.inode_type != InodeType::File {
@@ -845,7 +845,7 @@ fn decompress_action(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError>
     if record.encrypted {
         return Err(encrypted_refusal(&record.name));
     }
-    let volume = Volume::open_versioned(record);
+    let volume = Volume::open_versioned(record, img.sb.sampling_factor);
     let inode_id = resolve(&img, &volume, &omap, path)?;
     let inode = read_inode(&img, &volume, &omap, inode_id)?;
     if !is_compressed(&inode) {
@@ -889,7 +889,7 @@ fn decompress_action(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError>
 
     let img = image::open_ro(ctx, image_path)?;
     let (record, omap) = img.volume(volume_name)?;
-    let volume = Volume::open_versioned(record);
+    let volume = Volume::open_versioned(record, img.sb.sampling_factor);
     let after = read_inode(&img, &volume, &omap, inode_id)?;
 
     let mut pairs: Vec<(String, JsonValue)> = vec![
@@ -992,7 +992,7 @@ fn open_volume(
         None
     };
     let vek = img.unlock(&record, pass.as_ref())?;
-    let mut volume = Volume::open_versioned(record);
+    let mut volume = Volume::open_versioned(record, img.sb.sampling_factor);
     if let Some(vek) = vek {
         volume.set_per_file_vek(vek);
     }

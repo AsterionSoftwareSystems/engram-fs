@@ -45,7 +45,7 @@ impl Fixture {
             Ok(pair) => pair,
             Err(e) => panic!("load volume: {} {}", e.code, e.message),
         };
-        let mut vol = Volume::open_versioned(record);
+        let mut vol = Volume::open_versioned(record, 0);
         let inode = match vol.create_inode_with_omap(
             &image.dev,
             &mut image.alloc,

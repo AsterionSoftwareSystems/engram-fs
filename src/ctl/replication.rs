@@ -147,7 +147,7 @@ fn send(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         Some(name) => Some(lookup(&image, &catalog, name, "ENG-E-0705")?),
         None => None,
     };
-    let (snap_omap, snap_vol) = snapshot_open(&snap_record);
+    let (snap_omap, snap_vol) = snapshot_open(&snap_record, image.sb.sampling_factor);
 
     let mut sink = Sink::open(output.as_deref())?;
     let (bytes, change_count) = match (&base_name, &base_record) {
@@ -302,7 +302,7 @@ fn receive(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let vek = unlock_if_encrypted(ctx, inv, &image, &record)?;
     let volume_label = record.name.clone();
     let volume_id = record.volume_id;
-    let mut volume = Volume::open_versioned(record);
+    let mut volume = Volume::open_versioned(record, image.sb.sampling_factor);
     if let Some(vek) = vek {
         volume.set_per_file_vek(vek);
     }
@@ -322,7 +322,7 @@ fn receive(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         let found = image
             .snapshot_catalog()
             .and_then(|cat| cat.lookup(&image.dev, &image.container_omap, &header.parent_name).ok())
-            .map(|rec| snapshot_open(&rec));
+            .map(|rec| snapshot_open(&rec, image.sb.sampling_factor));
         if found.is_none() {
             ctx.warn(
                 "ENG-W-0706",

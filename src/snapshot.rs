@@ -248,7 +248,14 @@ impl SnapshotRecord {
 /// Returns (ObjectMap, Volume) constructed from the frozen record.
 /// The ObjectMap is rooted at the snapshot's omap_root.
 /// The Volume uses the snapshot's frozen volume_root.
-pub fn snapshot_open(record: &SnapshotRecord) -> (ObjectMap, crate::volume::Volume) {
+/// `sampling_factor` comes from the superblock; it decides which data blocks
+/// get their recorded checksum verified when this frozen view is read. A
+/// snapshot read with 0 verifies nothing, which is how `send` used to copy
+/// unverified bytes into a backup stream.
+pub fn snapshot_open(
+    record: &SnapshotRecord,
+    sampling_factor: u64,
+) -> (ObjectMap, crate::volume::Volume) {
     let omap = ObjectMap::with_root(record.omap_root, record.next_oid);
     let vol_record = crate::volume::VolumeRecord {
         volume_id: record.volume_id,
@@ -266,7 +273,7 @@ pub fn snapshot_open(record: &SnapshotRecord) -> (ObjectMap, crate::volume::Volu
     keybag_block: 0,
     encryption_mode: 0,
     };
-    let vol = crate::volume::Volume::open(vol_record);
+    let vol = crate::volume::Volume::open(vol_record, sampling_factor);
     (omap, vol)
 }
 
@@ -741,9 +748,11 @@ pub fn snapshot_diff(
     snap_a: &SnapshotRecord,
     snap_b: &SnapshotRecord,
 ) -> Result<Vec<SnapshotDiffEntry>, SnapshotError> {
-    // Open both frozen states
-    let (omap_a, vol_a) = snapshot_open(snap_a);
-    let (omap_b, vol_b) = snapshot_open(snap_b);
+    // Open both frozen states. 0 is correct here: a diff compares inode
+    // metadata — names, sizes, types — and never reads a data block, so there
+    // is no data checksum to verify.
+    let (omap_a, vol_a) = snapshot_open(snap_a, 0);
+    let (omap_b, vol_b) = snapshot_open(snap_b, 0);
 
     // Collect inode maps: InodeId → (InodeType, size, modified_timestamp)
     let inodes_a = collect_inode_map(dev, &omap_a, snap_a.volume_root)?;

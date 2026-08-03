@@ -534,14 +534,6 @@ fn collect_checkpoint_blocks(
     }
 }
 
-pub(crate) fn fsck_inner(
-    dev: &BlockDevice,
-    alloc: &Allocator,
-    sb: &Superblock,
-) -> (FsckReport, HashMap<BlockAddress, u32>, HashSet<BlockAddress>) {
-    fsck_inner_with_retained(dev, alloc, sb, None)
-}
-
 /// `retained` is the previous checkpoint the allocator deliberately keeps
 /// readable. Its blocks are in use, not orphans — counting them is what makes
 /// "the previous checkpoint is recoverable" true rather than advertised.

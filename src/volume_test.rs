@@ -1036,7 +1036,7 @@ fn nlink_persists_after_checkpoint() {
     keybag_block: 0,
     encryption_mode: 0,
     };
-    let vol2 = Volume::open_versioned(record);
+    let vol2 = Volume::open_versioned(record, 0);
 
     let reloaded = vol2.get_inode_with_omap(&mut dev, &omap2, file.id).unwrap();
     assert_eq!(reloaded.link_count, 3, "link_count must survive checkpoint/reload");
@@ -1396,7 +1396,7 @@ fn volume_delete_nonempty_fails() {
     ).unwrap();
 
     let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, 0);
     let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
     vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"hello").unwrap();
     vol.add_dir_entry_with_omap(
@@ -1481,7 +1481,7 @@ fn volume_quota_enforced_on_write() {
 
     let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "tiny", true).unwrap();
     assert_eq!(record.quota_blocks, 10);
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, 0);
 
     // Write a file that fits within quota (5 blocks = 5 * 4096 bytes).
     let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -1534,7 +1534,7 @@ fn volume_quota_zero_unlimited() {
 
     let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "big", true).unwrap();
     assert_eq!(record.quota_blocks, 0);
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, 0);
 
     // Write 50 blocks — should succeed with no quota limit.
     let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -2180,7 +2180,7 @@ fn move_rejects_same_volume() {
     vol1.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap1, ROOT_INODE, "f", f.id, InodeType::File).unwrap();
 
     // Same volume (same volume_id) — should fail.
-    let mut vol1_dup = Volume::open_versioned(vol1.record.clone());
+    let mut vol1_dup = Volume::open_versioned(vol1.record.clone(), 0);
     let result = move_file_cross_volume(
         &dev, &mut alloc,
         &mut vol1, &mut omap1,

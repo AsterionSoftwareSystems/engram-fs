@@ -78,7 +78,7 @@ fn seed(image: &str, volume_name: &str, name: &str, data: &[u8]) {
         Ok(pair) => pair,
         Err(e) => panic!("load volume '{}': {}", volume_name, e),
     };
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, 0);
     let inode = match vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File) {
         Ok(inode) => inode,
         Err(e) => panic!("create inode: {}", e),

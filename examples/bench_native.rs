@@ -27,7 +27,7 @@ fn main() {
     keybag_block: 0,
     encryption_mode: 0,
     };
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, 0);
     let mut omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
 
     // Benchmark: create 2000 files

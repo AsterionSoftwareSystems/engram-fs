@@ -3354,7 +3354,7 @@ pub fn mount_readonly_volume_with_passphrase(
 
     let other_reserves = compute_other_reserves(&dev, &sb, record.volume_id);
     let container_omap = load_container_omap(&sb);
-    let mut vol = Volume::open(record);
+    let mut vol = Volume::open(record, sb.sampling_factor);
     if let Some(vek) = per_file_vek {
         vol.set_per_file_vek(vek);
     }
@@ -3498,7 +3498,7 @@ fn mount_readwrite_inner(
 
     let other_reserves = compute_other_reserves(&dev, &sb, record.volume_id);
     let container_omap = load_container_omap(&sb);
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
     if let Some(vek) = per_file_vek {
         vol.set_per_file_vek(vek);
     }
@@ -3569,7 +3569,7 @@ pub fn mount_snapshot(
         .map_err(|e| format!("snapshot lookup: {}", e))?;
 
     // Open snapshot state
-    let (omap, vol) = snapshot_open(&record);
+    let (omap, vol) = snapshot_open(&record, sb.sampling_factor);
 
     // Snapshots are read-only, reserve enforcement not needed.
     let fs = EngramFs::new(dev, alloc, vol, omap, sb, true, false, 0, container_omap);
@@ -3621,7 +3621,7 @@ pub fn populate_test_data(image_path: &str) -> Result<(), String> {
     let (record, omap) = load_volume(&dev, &sb, "root", false)?;
     // Versioned tree: every omap-routed mutation must CoW its nodes, or the
     // old ones are freed while the volume catalog still points at them.
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
     let mut omap = omap;
 
     // 1) /hello.txt — small text file
@@ -3874,7 +3874,7 @@ pub fn volume_delete(
     } else {
         ObjectMap::new(crate::omap::OID_FIRST)
     };
-    let vol = Volume::open_versioned(record.clone());
+    let vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
 
     // Check if root dir has any entries.
     let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE)
@@ -4000,7 +4000,7 @@ pub fn compress_file(
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
     let mut omap = omap;
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
 
     // Resolve path to inode ID
     let inode_id = vol.resolve_path_with_omap(&dev, &omap, path)
@@ -4074,7 +4074,7 @@ pub fn decompress_file(
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
     let mut omap = omap;
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
 
     // Resolve path to inode ID
     let inode_id = vol.resolve_path_with_omap(&dev, &omap, path)
@@ -4341,7 +4341,7 @@ pub fn defrag_run(
 
     let (record, _) = load_volume(dev, sb, volume_name, false)?;
     let mut omap = ObjectMap::with_root(record.omap_root, record.next_oid);
-    let mut vol = Volume::open_versioned(record);
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
     let report = crate::defrag::defrag_volume(
         dev, alloc, &mut vol, &mut omap, threshold, sb.sampling_factor, dry_run)?;
 

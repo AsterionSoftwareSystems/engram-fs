@@ -574,7 +574,7 @@ fn history(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
             table.set_empty_message(format!("Path '{}' is in no snapshot.", path));
             let mut rows = 0usize;
             for snapshot in &records {
-                let (snap_omap, snap_vol) = snapshot_open(snapshot);
+                let (snap_omap, snap_vol) = snapshot_open(snapshot, image.sb.sampling_factor);
                 let inode_id = match snap_vol.resolve_path_with_omap(&image.dev, &snap_omap, path) {
                     Ok(id) => id,
                     Err(_) => continue,
@@ -640,9 +640,9 @@ fn restore(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         unlock_if_encrypted(ctx, inv, &image, &record)?;
         let catalog = require_catalog(&image)?;
         let snap_record = lookup(&image, &catalog, &snapshot_name)?;
-        let live = Volume::open(record);
+        let live = Volume::open(record, image.sb.sampling_factor);
         let parent_id = resolve_parent(&image, &live, &volume_omap, parent_path)?;
-        let (snap_omap, snap_vol) = snapshot_open(&snap_record);
+        let (snap_omap, snap_vol) = snapshot_open(&snap_record, image.sb.sampling_factor);
         let source_id = snap_vol
             .resolve_path_with_omap(&image.dev, &snap_omap, &snap_path)
             .map_err(|e| {
@@ -683,13 +683,13 @@ fn restore(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let catalog = require_catalog(&image)?;
     let snap_record = lookup(&image, &catalog, &snapshot_name)?;
 
-    let mut live = Volume::open_versioned(record);
+    let mut live = Volume::open_versioned(record, image.sb.sampling_factor);
     if let Some(vek) = vek {
         live.set_per_file_vek(vek);
     }
     let parent_id = resolve_parent(&image, &live, &volume_omap, parent_path)?;
 
-    let (snap_omap, snap_vol) = snapshot_open(&snap_record);
+    let (snap_omap, snap_vol) = snapshot_open(&snap_record, image.sb.sampling_factor);
     let source_id = snap_vol
         .resolve_path_with_omap(&image.dev, &snap_omap, &snap_path)
         .map_err(|e| {

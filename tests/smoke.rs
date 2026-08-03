@@ -671,7 +671,7 @@ fn smoke_h_multi_volume() {
             &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        let mut vol = Volume::open_versioned(record);
+        let mut vol = Volume::open_versioned(record, 0);
         let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"root volume data").unwrap();
         vol.add_dir_entry_with_omap(
@@ -708,7 +708,7 @@ fn smoke_h_multi_volume() {
             &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
-        let mut vol = Volume::open_versioned(record);
+        let mut vol = Volume::open_versioned(record, 0);
         let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"data volume content").unwrap();
         vol.add_dir_entry_with_omap(
@@ -782,7 +782,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
 
         // Write to root.
         let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        let mut vol_root = Volume::open_versioned(rec_root);
+        let mut vol_root = Volume::open_versioned(rec_root, 0);
         let f = vol_root.create_inode_with_omap(&dev, &mut alloc, &mut omap_root, InodeType::File).unwrap();
         vol_root.write_file_with_omap(&dev, &mut alloc, &mut omap_root, f.id, b"root file data").unwrap();
         vol_root.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap_root, ROOT_INODE, "moveme.txt", f.id, InodeType::File).unwrap();
@@ -793,7 +793,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
 
         // Write to data.
         let (rec_data, mut omap_data) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
-        let mut vol_data = Volume::open_versioned(rec_data);
+        let mut vol_data = Volume::open_versioned(rec_data, 0);
         let f2 = vol_data.create_inode_with_omap(&dev, &mut alloc, &mut omap_data, InodeType::File).unwrap();
         vol_data.write_file_with_omap(&dev, &mut alloc, &mut omap_data, f2.id, b"data vol content").unwrap();
         vol_data.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap_data, ROOT_INODE, "stay.txt", f2.id, InodeType::File).unwrap();
@@ -865,9 +865,9 @@ fn smoke_j_multi_volume_full_lifecycle() {
         ).unwrap();
 
         let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        let mut vol_root = Volume::open_versioned(rec_root);
+        let mut vol_root = Volume::open_versioned(rec_root, 0);
         let (rec_data, mut omap_data) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
-        let mut vol_data = Volume::open_versioned(rec_data);
+        let mut vol_data = Volume::open_versioned(rec_data, 0);
 
         let new_id = move_file_cross_volume(
             &dev, &mut alloc,
@@ -1029,7 +1029,7 @@ fn smoke_k_encryption() {
         assert!(record.keybag_block > 0, "keybag_block must be set");
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
-        let mut vol = Volume::open_versioned(record);
+        let mut vol = Volume::open_versioned(record, 0);
 
         // Create files.
         let f1 = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -1085,7 +1085,7 @@ fn smoke_k_encryption() {
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
-        let vol = Volume::open(record);
+        let vol = Volume::open(record, 0);
 
         // List root directory to find actual inode IDs.
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
@@ -1180,7 +1180,7 @@ fn smoke_k_encryption() {
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
 
-        let vol = Volume::open(record);
+        let vol = Volume::open(record, 0);
         // Find secret.txt inode and verify data.
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
         let secret_entry = entries.iter().find(|e| e.name == "secret.txt").expect("secret.txt must survive rekey");
@@ -1404,7 +1404,7 @@ fn smoke_m_trim_defrag_encrypted() {
 
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
-        let mut vol = Volume::open_versioned(record);
+        let mut vol = Volume::open_versioned(record, 0);
 
         // Create 2 fragmented files with 20 scattered extents each (>= MIN_BLOCKS_FOR_DEFRAG=16).
         for fi in 0..2u8 {
@@ -1498,7 +1498,7 @@ fn smoke_m_trim_defrag_encrypted() {
 
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
-        let mut vol = Volume::open_versioned(record);
+        let mut vol = Volume::open_versioned(record, 0);
 
         let defrag_report = defrag_volume(&dev, &mut alloc, &mut vol, &mut omap,
             DEFAULT_THRESHOLD, sb.sampling_factor, false).unwrap();
@@ -2191,13 +2191,13 @@ fn smoke_s_auto_snapshot_history() {
     assert!(names.contains(&"auto.unmount.2025"));
 
     // ── Part 5: Verify file data in each snapshot ──
-    let (snap_omap1, snap_vol1) = snapshot_open(&rec1);
+    let (snap_omap1, snap_vol1) = snapshot_open(&rec1, 0);
     let snap_inode1 = snap_vol1.resolve_path_with_omap(&dev, &snap_omap1, "/data.txt").unwrap();
     let data1 = snap_vol1.read_at_with_omap(&dev, &snap_omap1, snap_inode1, 0, 64).unwrap();
     assert_eq!(&data1, b"version-one",
         "SMOKE S: snapshot 1 should see version-one");
 
-    let (snap_omap2, snap_vol2) = snapshot_open(&rec2);
+    let (snap_omap2, snap_vol2) = snapshot_open(&rec2, 0);
     let snap_inode2 = snap_vol2.resolve_path_with_omap(&dev, &snap_omap2, "/data.txt").unwrap();
     let data2 = snap_vol2.read_at_with_omap(&dev, &snap_omap2, snap_inode2, 0, 64).unwrap();
     assert_eq!(&data2, b"version-two-longer",
@@ -2603,4 +2603,62 @@ fn smoke_y_data_checksum_detects_corruption() {
     let report = fsck::scrub(&mut dev, &sb, true);
     assert_eq!(report.checksum_errors, 1,
                "SMOKE Y: scrub must catch the flipped bit at block {}", data_addr);
+}
+
+// ── Smoke Z: offline writes record data checksums ───────────────────
+
+/// `mkfs --checksum-all` sets `sampling_factor = 1`, but every offline
+/// command opened its volume with the factor hardcoded to 0 — "checksum
+/// nothing". Only the FUSE mount path passed the superblock's value. So an
+/// image formatted for full coverage had no checksums for anything written by
+/// `populate`, `receive`, `clone` or `restore`, and scrub compared nothing
+/// while reporting success.
+#[test]
+fn smoke_z_offline_writes_are_checksummed() {
+    use engram_fs::checkpoint::checkpoint_commit;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_z.img");
+    let blocks = 1000u64;
+
+    let mut dev = BlockDevice::create(&path, blocks).unwrap();
+    let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, blocks, 0);
+    for _ in 0..(FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "z", 0, 0).unwrap();
+    // Full coverage, the way `mkfs --checksum-all` sets it.
+    vol.sampling_factor = 1;
+
+    let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    let payload: Vec<u8> = (0..8 * 4096).map(|i| (i % 251) as u8).collect();
+    vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, f.id, &payload).unwrap();
+    vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+        "data.bin", f.id, InodeType::File).unwrap();
+
+    omap.flush(&mut dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    let catalog = SnapshotCatalog::new();
+    let mut sb = build_sb(blocks, &alloc, &vol, &omap, &catalog);
+    sb.sampling_factor = 1;
+    checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+    let report = fsck::scrub(&mut dev, &sb, true);
+    assert!(report.blocks_checksummed >= 8,
+        "a full-coverage image must have a checksum for every data block, got {}",
+        report.blocks_checksummed);
+    assert_eq!(report.checksum_errors, 0, "clean image must scrub clean");
+
+    // And the recorded checksums must actually catch tampering.
+    let victim = {
+        let inode = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+        inode.extents.iter().find(|e| !e.is_hole()).unwrap().start
+    };
+    let mut buf = [0u8; 4096];
+    dev.read_block(victim, &mut buf).unwrap();
+    buf[100] ^= 0xFF;
+    dev.write_block(victim, &buf).unwrap();
+    dev.sync().unwrap();
+
+    let after = fsck::scrub(&mut dev, &sb, true);
+    assert!(after.checksum_errors > 0, "a flipped bit in a data block went undetected");
 }

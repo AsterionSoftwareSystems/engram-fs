@@ -2303,7 +2303,7 @@ fn fsck_inner_on_snapshot_state() {
     sb.refcount_tree_root = alloc.refcount_tree_root();
 
     // Run fsck_inner (now pub(crate)) — should be CLEAN.
-    let (report, _refs, _reach) = fsck_inner(&dev, &alloc, &sb);
+    let (report, _refs, _reach) = fsck_inner_with_retained(&dev, &alloc, &sb, None);
     assert!(report.is_clean(),
         "fsck_inner on snapshot state should be CLEAN:\n{}", report);
     assert!(report.inodes_checked >= 6, "root + 5 files, got {}", report.inodes_checked);
