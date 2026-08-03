@@ -143,7 +143,7 @@ fn flush_and_load_roundtrip() {
 
     let rc_tree_root = alloc.refcount_tree_root();
     let free_before_reload = alloc.free_count();
-    let loaded = Allocator::load(&mut dev, bitmap_start, rc_tree_root, total, 0).unwrap();
+    let loaded = Allocator::load(&mut dev, 0, bitmap_start, rc_tree_root, total, 0).unwrap();
     assert_eq!(loaded.refcount(a).unwrap(), 2);
     assert_eq!(loaded.refcount(b).unwrap(), 1);
     // free_count may be less than 98 because flush allocates B-tree node(s)
@@ -184,7 +184,7 @@ fn allocator_btree_refcount_roundtrip() {
     let root = alloc.refcount_tree_root();
 
     // Reload from disk.
-    let loaded = Allocator::load(&mut dev, bitmap_start, root, total, 0).unwrap();
+    let loaded = Allocator::load(&mut dev, 0, bitmap_start, root, total, 0).unwrap();
     assert_eq!(loaded.refcount(a).unwrap(), 3);
     assert_eq!(loaded.refcount(b).unwrap(), 1);
     assert_eq!(loaded.refcount(c).unwrap(), 2);
@@ -217,7 +217,7 @@ fn allocator_btree_flush_persist() {
     let root1 = alloc.refcount_tree_root();
 
     // Second session: reload, modify, flush again.
-    let mut alloc2 = Allocator::load(&mut dev, bitmap_start, root1, total, 0).unwrap();
+    let mut alloc2 = Allocator::load(&mut dev, 0, bitmap_start, root1, total, 0).unwrap();
     assert_eq!(alloc2.refcount(x).unwrap(), 2);
 
     alloc2.ref_block(y).unwrap(); // y: rc=2
@@ -226,7 +226,7 @@ fn allocator_btree_flush_persist() {
     let root2 = alloc2.refcount_tree_root();
 
     // Third session: verify final state.
-    let alloc3 = Allocator::load(&mut dev, bitmap_start, root2, total, 0).unwrap();
+    let alloc3 = Allocator::load(&mut dev, 0, bitmap_start, root2, total, 0).unwrap();
     assert_eq!(alloc3.refcount(x).unwrap(), 1); // unshared
     assert_eq!(alloc3.refcount(y).unwrap(), 2); // shared
     assert!(!alloc3.is_shared(x).unwrap());
@@ -323,7 +323,7 @@ fn sparse_cache_memory_bounded() {
     // Flush + reload: only rc >= 2 entries survive in cache.
     alloc.flush(&mut dev).unwrap();
     let root = alloc.refcount_tree_root();
-    let loaded = Allocator::load(&mut dev, 0, root, total, 0).unwrap();
+    let loaded = Allocator::load(&mut dev, 0, 0, root, total, 0).unwrap();
 
     // After reload, cache only has the 2 shared entries (rc >= 2).
     assert_eq!(loaded.cache_entries(), 2, "reload should only cache shared blocks");
@@ -368,7 +368,7 @@ fn sparse_cache_reload_equivalence() {
     let root = alloc.refcount_tree_root();
 
     // Reload and verify shared blocks match.
-    let loaded = Allocator::load(&mut dev, 0, root, total, 0).unwrap();
+    let loaded = Allocator::load(&mut dev, 0, 0, root, total, 0).unwrap();
     assert_eq!(loaded.refcount(addrs[0]).unwrap(), 3);
     assert_eq!(loaded.refcount(addrs[1]).unwrap(), 2);
     assert_eq!(loaded.refcount(addrs[2]).unwrap(), 2);
@@ -461,7 +461,7 @@ fn flush_persists_cib() {
     let free_after_flush = alloc.free_count();
 
     // Reload — CIB should be loaded from disk.
-    let loaded = Allocator::load(&mut dev, bitmap_start, rc_root, total, cib_start).unwrap();
+    let loaded = Allocator::load(&mut dev, 0, bitmap_start, rc_root, total, cib_start).unwrap();
 
     // Verify allocator state roundtrips.
     assert_eq!(loaded.refcount(a).unwrap(), 2);

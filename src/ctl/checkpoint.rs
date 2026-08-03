@@ -343,6 +343,7 @@ fn rollback(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     sb.checkpoint_seq = sb.checkpoint_seq.max(previous_seq);
     let mut alloc = Allocator::load(
         &mut image.dev,
+        sb.checkpoint_seq,
         sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
@@ -355,6 +356,10 @@ fn rollback(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
             .map_err(|e| lib("ENG-E-0500", "load CAB", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     let recovery = recover_orphans(&mut image.dev, &mut alloc, &sb)
         .map_err(|e| lib("ENG-E-0104", "orphan recovery", e))?;
 

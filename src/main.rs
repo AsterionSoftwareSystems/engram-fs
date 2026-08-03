@@ -1208,13 +1208,17 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
     // Load allocator BEFORE installing VEK. Container metadata (bitmap,
     // CIB, refcount tree) is always written as plaintext, so it must
     // be read without encryption active.
-    let mut alloc = Allocator::load(&mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start)
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start)
         .map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
 
     // If passphrase provided, unlock the default volume's encryption.
     // For volume-wide mode, VEK is installed in BlockDevice.
@@ -1518,7 +1522,7 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
     let newest = engram_fs::checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("read current checkpoint: {}", e))?;
     let alloc = engram_fs::allocator::Allocator::load(
-        &mut dev, newest.bitmap_start, newest.refcount_tree_root,
+        &mut dev, newest.checkpoint_seq, newest.bitmap_start, newest.refcount_tree_root,
         newest.block_count, newest.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
 
@@ -1572,13 +1576,17 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
     // Run orphan recovery to reclaim blocks that are allocated in the bitmap
     // but unreachable from the restored tree structure.
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
 
     // Is this target actually recoverable? The allocator retains one
     // generation, so the newest checkpoint and its predecessor still own every

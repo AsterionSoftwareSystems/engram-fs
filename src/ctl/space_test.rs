@@ -60,8 +60,7 @@ fn assert_fsck_clean(path: &str) {
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(path)).expect("open image");
     let sb = crate::checkpoint::checkpoint_recover(&mut dev).expect("recover checkpoint");
     let mut alloc = crate::allocator::Allocator::load(
-        &mut dev,
-        sb.bitmap_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
         sb.cib_start,
@@ -83,8 +82,7 @@ fn take_snapshot(path: &str, name: &str) {
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(path)).expect("open image");
     let mut sb = crate::checkpoint::checkpoint_recover(&mut dev).expect("recover checkpoint");
     let mut alloc = crate::allocator::Allocator::load(
-        &mut dev,
-        sb.bitmap_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
         sb.cib_start,

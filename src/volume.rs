@@ -318,7 +318,7 @@ impl Volume {
         }
 
         let ts = now_ns();
-        let mut inode_tree = BTree::new_versioned();
+        let mut inode_tree = BTree::new_versioned().typed(crate::btree::NodeType::InodeTree);
 
         // Create root directory inode via omap.
         let root_inode = Inode::new_directory(ROOT_INODE);
@@ -364,7 +364,7 @@ impl Volume {
 
         let ts = now_ns();
         let mut inode_tree = if versioned {
-            BTree::new_versioned()
+            BTree::new_versioned().typed(crate::btree::NodeType::InodeTree)
         } else {
             BTree::new()
         };
@@ -413,7 +413,8 @@ impl Volume {
     /// Open an existing volume with always-CoW B-tree (for omap-backed
     /// rollback). See `open` for `sampling_factor`.
     pub fn open_versioned(record: VolumeRecord, sampling_factor: u64) -> Self {
-        let inode_tree = BTree::with_root_versioned(record.inode_tree_root);
+        let inode_tree = BTree::with_root_versioned(record.inode_tree_root)
+            .typed(crate::btree::NodeType::InodeTree);
         Volume { record, inode_tree, sampling_factor, per_file_vek: None }
     }
 
@@ -2537,12 +2538,12 @@ pub struct VolumeCatalog {
 impl VolumeCatalog {
     /// Create a new empty volume catalog (omap-virtualized).
     pub fn new() -> Self {
-        VolumeCatalog { tree: BTree::new_versioned() }
+        VolumeCatalog { tree: BTree::new_versioned().typed(crate::btree::NodeType::VolumeCatalog) }
     }
 
     /// Load an existing catalog from a known B-tree root OID.
     pub fn with_root(root: BlockAddress) -> Self {
-        VolumeCatalog { tree: BTree::with_root_versioned(root) }
+        VolumeCatalog { tree: BTree::with_root_versioned(root).typed(crate::btree::NodeType::VolumeCatalog) }
     }
 
     /// B-tree root OID (resolved through container omap).

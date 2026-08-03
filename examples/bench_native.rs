@@ -16,7 +16,7 @@ fn main() {
     let mut dev = BlockDevice::open(std::path::Path::new(image)).unwrap();
     let mut sb = checkpoint::checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).unwrap();
     let record = engram_fs::volume::VolumeRecord {
         volume_id: 1, name: "root".into(),

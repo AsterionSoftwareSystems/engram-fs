@@ -3430,7 +3430,7 @@ pub fn mount_readonly_volume_with_passphrase(
 
     // Load allocator from disk (metadata is unencrypted).
     let alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
 
     // Load volume from catalog or legacy superblock.
@@ -3570,13 +3570,17 @@ fn mount_readwrite_inner(
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
 
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     require_trusted_bitmap(&alloc, &sb)?;
 
     // The previous session died without unmounting, so blocks it allocated for
@@ -3676,7 +3680,7 @@ pub fn mount_snapshot(
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
 
     let alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
 
     // Load snapshot catalog
@@ -3728,13 +3732,17 @@ pub fn populate_test_data(image_path: &str) -> Result<(), String> {
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
 
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     require_trusted_bitmap(&alloc, &sb)?;
 
     // Load volume from catalog or legacy superblock.
@@ -3864,13 +3872,17 @@ pub fn volume_create(
     let mut sb = checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     require_trusted_bitmap(&alloc, &sb)?;
 
     // Require multi-volume mode (volume_catalog_root != 0).
@@ -3961,13 +3973,17 @@ pub fn volume_delete(
     let mut sb = checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     require_trusted_bitmap(&alloc, &sb)?;
 
     if sb.volume_catalog_root == 0 {
@@ -4109,13 +4125,17 @@ pub fn compress_file(
     let mut sb = checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     require_trusted_bitmap(&alloc, &sb)?;
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;
@@ -4183,13 +4203,17 @@ pub fn decompress_file(
     let mut sb = checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("checkpoint recovery: {}", e))?;
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
         alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count)
             .map_err(|e| format!("load CAB: {}", e))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     require_trusted_bitmap(&alloc, &sb)?;
 
     let (record, omap) = load_volume(&dev, &sb, "root", true)?;

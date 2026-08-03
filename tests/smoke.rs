@@ -668,7 +668,7 @@ fn smoke_h_multi_volume() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
@@ -705,7 +705,7 @@ fn smoke_h_multi_volume() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
@@ -751,7 +751,7 @@ fn smoke_h_multi_volume() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE H: fsck must be CLEAN:\n{}", report);
@@ -777,7 +777,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         // Write to root.
@@ -825,7 +825,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let (rec, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
@@ -850,7 +850,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE J step 4: fsck must be CLEAN after per-volume snapshot:\n{}", report);
@@ -861,7 +861,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
@@ -914,7 +914,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
@@ -942,7 +942,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
@@ -977,7 +977,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE J step 9: final fsck must be CLEAN:\n{}", report);
@@ -1009,7 +1009,7 @@ fn smoke_k_encryption() {
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE K step 1b: fsck must be CLEAN right after mkfs:\n{}", report);
@@ -1020,7 +1020,7 @@ fn smoke_k_encryption() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         // Unlock volume with correct passphrase.
@@ -1131,7 +1131,7 @@ fn smoke_k_encryption() {
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE K step 6: fsck must be CLEAN with passphrase:\n{}", report);
@@ -1143,7 +1143,7 @@ fn smoke_k_encryption() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
@@ -1196,7 +1196,7 @@ fn smoke_k_encryption() {
         engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
 
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE K step 10: final fsck must be CLEAN after rekey:\n{}", report);
@@ -1399,7 +1399,7 @@ fn smoke_m_trim_defrag_encrypted() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
@@ -1493,7 +1493,7 @@ fn smoke_m_trim_defrag_encrypted() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
@@ -1558,7 +1558,7 @@ fn smoke_m_trim_defrag_encrypted() {
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         let trim_report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
@@ -1574,7 +1574,7 @@ fn smoke_m_trim_defrag_encrypted() {
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(),
@@ -1687,7 +1687,7 @@ fn smoke_o_cab_verification() {
     assert_eq!(sb1.cab_block_count, 0, "SMOKE O: small image should have cab_block_count=0");
 
     // fsck should be CLEAN.
-    let alloc1 = Allocator::load(&mut dev1, sb1.bitmap_start, sb1.refcount_tree_root,
+    let alloc1 = Allocator::load(&mut dev1, sb1.checkpoint_seq, sb1.bitmap_start, sb1.refcount_tree_root,
                                   sb1.block_count, sb1.cib_start).unwrap();
     let report1 = fsck::fsck(&mut dev1, &alloc1, &sb1);
     assert!(report1.is_clean(),
@@ -2493,7 +2493,8 @@ fn smoke_w_mkfs_multichunk_layout() {
 
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let alloc = Allocator::load(&mut dev, sb.bitmap_start, sb.refcount_tree_root,
+        let alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
                                     sb.block_count, sb.cib_start).unwrap();
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "mkfs {} blocks not clean: {:?}", blocks, report.summary());

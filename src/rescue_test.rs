@@ -305,6 +305,7 @@ fn forged_catalog_leaf(volume_id: u64, omap_root: BlockAddress) -> [u8; BLOCK_SI
         keys: vec![volume_id.to_le_bytes().to_vec()],
         values: vec![record.to_bytes()],
         children: vec![],
+        identity: None,
     };
     node.to_block().unwrap()
 }
@@ -381,7 +382,7 @@ fn a_file_named_like_the_manifest_is_not_clobbered() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = crate::allocator::Allocator::load(
-            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         alloc.set_checksum_tree_root(sb.checksum_tree_root);
         let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         let mut vol = crate::volume::Volume::open_versioned(record, sb.sampling_factor);

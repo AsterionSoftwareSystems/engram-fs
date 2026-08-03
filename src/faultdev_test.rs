@@ -36,7 +36,7 @@ fn open(path: &std::path::Path) -> (BlockDevice, Allocator, Superblock) {
     let mut dev = BlockDevice::open(path).unwrap();
     let sb = checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
     (dev, alloc, sb)
 }
@@ -312,7 +312,7 @@ fn a_torn_bitmap_is_refused_by_the_write_gate() {
     let mut dev = BlockDevice::open(&fx.path).unwrap();
     let sb = checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(
-        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     assert!(alloc.verify_bitmap(sb.bitmap_crc32c).is_err(),
         "a torn bitmap passed the digest check");
 
@@ -363,4 +363,118 @@ fn a_block_freed_this_transaction_outlives_the_next_commit() {
     assert!(missing.is_empty(),
         "the retained checkpoint is missing {} block(s) — retention is not working",
         missing.len());
+}
+
+// ── The failure the object trailer exists to close ──────────────────
+
+/// Add one file through the shared persistence path and commit.
+fn add_file_and_commit(path: &std::path::Path, name: &str, tag: u8) {
+    let mut dev = BlockDevice::open(path).unwrap();
+    let mut sb = checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![tag; 2 * BLOCK_SIZE]).unwrap();
+    vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+        name, f.id, InodeType::File).unwrap();
+
+    crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+}
+
+/// Every live node of the ROOT DIRECTORY's tree, with its bytes right now.
+///
+/// A directory leaf holds name -> (inode id, type) and no block addresses at
+/// all, which is what makes it the silent case: swapping one generation for
+/// another changes the namespace without changing which blocks are reachable,
+/// so every allocator-level cross-check fsck performs still balances.
+fn snapshot_root_dir_nodes(path: &std::path::Path) -> Vec<(u64, [u8; BLOCK_SIZE])> {
+    let mut dev = BlockDevice::open(path).unwrap();
+    let sb = checkpoint_recover(&mut dev).unwrap();
+    let (record, omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let vol = Volume::open_versioned(record, sb.sampling_factor);
+    let root = vol.get_inode_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    let dir_root = root.extents.first().map(|e| e.start).unwrap_or(0);
+    let tree = crate::btree::BTree::with_root_versioned(dir_root);
+    let mut nodes = Vec::new();
+    let _ = tree.walk_all_with_omap(&dev, &omap, &mut nodes, |_, _| Ok(()));
+    nodes.into_iter().map(|a| {
+        let mut buf = zero_block();
+        dev.read_block(a, &mut buf).unwrap();
+        (a, buf)
+    }).collect()
+}
+
+/// Substituting a superseded-but-valid generation of a live node must be a hard
+/// error, not a silent loss.
+///
+/// This was reproduced before the object trailer existed: the file vanished
+/// from the namespace and fsck reported the image CLEAN. Every checksum still
+/// verified, because Fletcher-64 covers a block's own bytes and nothing
+/// positional, and nothing on disk recorded which transaction wrote a node — so
+/// an older copy was, to every check this filesystem had, identical in kind to
+/// the current one.
+///
+/// Now the object map records the transaction that last wrote each OID and the
+/// node carries the transaction that wrote it. One `u64` comparison turns the
+/// CLEAN into a refusal that names both.
+#[test]
+fn a_superseded_node_substituted_for_a_live_one_is_rejected() {
+    let fx = fixture("substitute");
+
+    add_file_and_commit(&fx.path, "first.bin", 11);
+    let old_generation = snapshot_root_dir_nodes(&fx.path);
+
+    // The inode tree is copy-on-write, so this moves its nodes and the
+    // generation captured above becomes superseded.
+    add_file_and_commit(&fx.path, "second.bin", 22);
+
+    {
+        let (mut dev, mut alloc, sb) = open(&fx.path);
+        assert!(crate::fsck::fsck(&mut dev, &mut alloc, &sb).is_clean(),
+            "the fixture is not clean before the substitution");
+        let (record, omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let vol = Volume::open_versioned(record, sb.sampling_factor);
+        assert!(vol.lookup_dir_entry_with_omap(&dev, &omap, ROOT_INODE, "second.bin")
+            .unwrap().is_some(), "the second file should exist before the substitution");
+    }
+
+    // Put an OLD leaf over a LIVE one. Nothing is corrupted in any sense the
+    // format can express: these are bytes this filesystem wrote itself, with
+    // their own valid checksum.
+    let substituted = {
+        let dev = BlockDevice::open(&fx.path).unwrap();
+        let live = snapshot_root_dir_nodes(&fx.path);
+        let is_leaf = |b: &[u8; BLOCK_SIZE]| {
+            crate::btree::BTreeNode::from_block(b, 0).map(|n| n.is_leaf).unwrap_or(false)
+        };
+        let (_, old_bytes) = old_generation.iter().find(|(_, b)| is_leaf(b))
+            .expect("no leaf in the first generation");
+        let (target, _) = live.iter().find(|(_, b)| is_leaf(b))
+            .expect("no live leaf");
+        dev.write_block(*target, old_bytes).unwrap();
+        dev.sync().unwrap();
+        *target
+    };
+
+    let (mut dev, mut alloc, sb) = open(&fx.path);
+    let (record, omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let vol = Volume::open_versioned(record, sb.sampling_factor);
+
+    // Reading through the substituted node must fail, and say why.
+    let err = vol
+        .lookup_dir_entry_with_omap(&dev, &omap, ROOT_INODE, "second.bin")
+        .expect_err("a superseded node was accepted as the current one");
+    let msg = format!("{}", err);
+    assert!(msg.contains("transaction"),
+        "the refusal must name the transactions that disagree, got: {}", msg);
+
+    // And the verifier must not call this image clean.
+    let report = crate::fsck::fsck(&mut dev, &mut alloc, &sb);
+    assert!(!report.is_clean(),
+        "block {} holds a superseded generation and fsck still reports CLEAN:\n{}",
+        substituted, report);
 }

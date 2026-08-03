@@ -92,12 +92,12 @@ pub struct Directory {
 impl Directory {
     /// Create a new empty directory (no B-tree root yet).
     pub fn new() -> Self {
-        Directory { tree: BTree::new() }
+        Directory { tree: BTree::new().typed(crate::btree::NodeType::Directory) }
     }
 
     /// Load a directory with a known B-tree root.
     pub fn with_root(root: BlockAddress) -> Self {
-        Directory { tree: BTree::with_root(root) }
+        Directory { tree: BTree::with_root(root).typed(crate::btree::NodeType::Directory) }
     }
 
     /// Get the B-tree root address (for storing in inode).

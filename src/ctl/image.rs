@@ -123,6 +123,7 @@ fn open_inner(path: &str, lock: Option<LockGuard>, mounted: bool) -> Result<Imag
         .map_err(|e| lib("ENG-E-0104", "recover checkpoint", e).ctx("image", JsonValue::s(path)))?;
     let mut alloc = Allocator::load(
         &mut dev,
+        sb.checkpoint_seq,
         sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
@@ -135,6 +136,10 @@ fn open_inner(path: &str, lock: Option<LockGuard>, mounted: bool) -> Result<Imag
             .map_err(|e| lib("ENG-E-0500", "load CAB", e).ctx("image", JsonValue::s(path)))?;
     }
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    // Nodes written from here on belong to the checkpoint this work will land
+    // in, which is the next one. That id is what makes a superseded node
+    // detectable later.
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
     let container_omap = fuse_fs::load_container_omap(&sb);
     Ok(Image {
         path: path.to_string(),

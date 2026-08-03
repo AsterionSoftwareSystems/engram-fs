@@ -72,8 +72,7 @@ fn assert_fsck_clean(path: &str, passphrase: Option<&str>) {
         crate::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes()).expect("unlock volume");
     }
     let mut alloc = crate::allocator::Allocator::load(
-        &mut dev,
-        sb.bitmap_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
         sb.cib_start,

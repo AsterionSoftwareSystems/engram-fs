@@ -58,8 +58,7 @@ fn seed(image: &str, volume_name: &str, name: &str, data: &[u8]) {
         Err(e) => panic!("recover checkpoint: {}", e),
     };
     let mut alloc = match Allocator::load(
-        &mut dev,
-        sb.bitmap_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
         sb.cib_start,
@@ -206,8 +205,7 @@ fn assert_fsck_clean(path: &str) {
         Err(e) => panic!("recover checkpoint: {}", e),
     };
     let mut alloc = match Allocator::load(
-        &mut dev,
-        sb.bitmap_start,
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root,
         sb.block_count,
         sb.cib_start,

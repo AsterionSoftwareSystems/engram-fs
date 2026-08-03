@@ -39,6 +39,13 @@ use crate::omap::ObjectMap;
 /// Node magic. Written little-endian, so on disk the bytes read "ERTB" — a
 /// byte-grep for "BTRE" finds nothing.
 pub const BTREE_MAGIC: u32 = 0x42545245;
+
+/// Magic for a node carrying an object trailer. A separate magic rather than a
+/// flag inside the header, because `from_block` has no access to the superblock
+/// at any of its call sites and so cannot be told which format to expect: the
+/// node has to say what it is. Every pre-trailer image keeps reading byte for
+/// byte under the old magic.
+pub const BTREE_MAGIC_V2: u32 = 0x32545245;
 const HEADER_SIZE: usize = 16;
 
 /// Ceiling on tree height. A B-tree over a 2^64-block container never comes
@@ -52,8 +59,77 @@ const FLAG_LEAF: u32 = 1;
 const CHECKSUM_SIZE: usize = 8;
 /// Byte offset where the Fletcher-64 checksum is stored within the node block.
 const CHECKSUM_OFFSET: usize = BLOCK_SIZE - CHECKSUM_SIZE;
+/// Object trailer: who this node is and which transaction wrote it.
+///
+/// Fletcher-64 proves a block's bytes are the bytes that were written. It says
+/// nothing about *when* they were written or *where they belong*, so an older
+/// generation of a node is, to every check this filesystem had, identical in
+/// kind to the current one — and writing one over the other loses a file while
+/// fsck reports the image CLEAN. That is reproduced in
+/// `faultdev_test.rs::a_superseded_node_substituted_for_a_live_one_is_not_detected`.
+///
+/// Laid out immediately before the checksum so the checksum still covers it.
+const TRAILER_SIZE: usize = 24;
+const TRAILER_OFFSET: usize = BLOCK_SIZE - CHECKSUM_SIZE - TRAILER_SIZE;
+
 /// Maximum usable space for node data (header + entries), excluding checksum footer.
 const USABLE_SIZE: usize = BLOCK_SIZE - CHECKSUM_SIZE;
+/// The same, for a node that carries an object trailer.
+const USABLE_SIZE_V2: usize = BLOCK_SIZE - CHECKSUM_SIZE - TRAILER_SIZE;
+
+/// The limit every split decision uses: the smaller of the two, unconditionally.
+///
+/// A node does not know at split time whether it will be stamped — that is
+/// decided by the writer, several frames up. Splitting against the tighter
+/// bound means a node that fits always fits, whichever format it lands in. The
+/// cost is 24 bytes of capacity on a pre-trailer image and nothing else.
+const SPLIT_LIMIT: usize = USABLE_SIZE_V2;
+
+/// What kind of tree a node belongs to, so a node cannot be read as something
+/// it is not. A file's data block that happens to look like a leaf has no
+/// trailer at all; a leaf from another tree has the wrong type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NodeType {
+    Unknown = 0,
+    Omap = 1,
+    InodeTree = 2,
+    Directory = 3,
+    Xattr = 4,
+    Refcount = 5,
+    Checksum = 6,
+    VolumeCatalog = 7,
+    SnapshotCatalog = 8,
+}
+
+impl NodeType {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => NodeType::Omap,
+            2 => NodeType::InodeTree,
+            3 => NodeType::Directory,
+            4 => NodeType::Xattr,
+            5 => NodeType::Refcount,
+            6 => NodeType::Checksum,
+            7 => NodeType::VolumeCatalog,
+            8 => NodeType::SnapshotCatalog,
+            _ => NodeType::Unknown,
+        }
+    }
+}
+
+/// The identity stamped into a node when it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeIdentity {
+    /// Where this node belongs: its OID for an omap-routed tree, its block
+    /// address for a physical one. A node read from anywhere else is a
+    /// misdirected write, which is otherwise entirely undetectable.
+    pub oid: u64,
+    /// The transaction that wrote it. A node from an older transaction than the
+    /// checkpoint that references it is stale, whatever its checksum says.
+    pub xid: u64,
+    pub node_type: NodeType,
+}
 
 // ── Errors ──────────────────────────────────────────────────────────
 
@@ -78,6 +154,13 @@ pub enum BTreeError {
     KeyOrderingViolation { addr: BlockAddress, index: usize },
     /// Internal node has mismatched children count (expected keys + 1).
     ChildCountMismatch { addr: BlockAddress, keys: usize, children: usize },
+    /// The node at this address belongs to an earlier transaction than the one
+    /// the object map records — a superseded generation standing in for the
+    /// current one. Undetectable before nodes carried a transaction id.
+    StaleNode { addr: BlockAddress, oid: u64, expected: u64, found: u64 },
+    /// The node at this address says it is a different object. A misdirected
+    /// write: the bytes are intact and in the wrong place.
+    MisdirectedNode { addr: BlockAddress, expected: u64, found: u64 },
 }
 
 impl std::fmt::Display for BTreeError {
@@ -97,6 +180,14 @@ impl std::fmt::Display for BTreeError {
             BTreeError::ChildCountMismatch { addr, keys, children } =>
                 write!(f, "btree: child count mismatch at block {}: {} keys but {} children (expected {})",
                     addr, keys, children, keys + 1),
+            BTreeError::StaleNode { addr, oid, expected, found } => write!(f,
+                "block {} holds OID {} from transaction {}, but the object map \
+                 says that OID was last written in transaction {} — a superseded \
+                 generation is standing in for the current one",
+                addr, oid, found, expected),
+            BTreeError::MisdirectedNode { addr, expected, found } => write!(f,
+                "block {} holds OID {} but was reached as OID {} — a misdirected write",
+                addr, found, expected),
         }
     }
 }
@@ -122,6 +213,10 @@ pub struct BTreeNode {
     /// Child block addresses — only present in internal nodes.
     /// Length = keys.len() + 1 for internal nodes.
     pub children: Vec<BlockAddress>,
+    /// Present when this node was read from, or is being written in, the
+    /// trailer format. `None` means a pre-trailer node: readable, but nothing
+    /// can be said about which transaction wrote it.
+    pub identity: Option<NodeIdentity>,
 }
 
 impl BTreeNode {
@@ -132,6 +227,7 @@ impl BTreeNode {
             keys: Vec::new(),
             values: Vec::new(),
             children: Vec::new(),
+            identity: None,
         }
     }
 
@@ -142,6 +238,7 @@ impl BTreeNode {
             keys: Vec::new(),
             values: Vec::new(),
             children: Vec::new(),
+            identity: None,
         }
     }
 
@@ -175,7 +272,7 @@ impl BTreeNode {
         } else {
             2 + key.len() + 8
         };
-        self.serialized_size() + extra > USABLE_SIZE
+        self.serialized_size() + extra > SPLIT_LIMIT
     }
 
     /// Serialize this node into a block with CRC32 integrity footer.
@@ -184,7 +281,10 @@ impl BTreeNode {
     /// CRC32 covers bytes [0..BLOCK_SIZE-4).
     pub fn to_block(&self) -> Result<Block, BTreeError> {
         let size = self.serialized_size();
-        if size > USABLE_SIZE {
+        // A node with an identity spends 24 bytes on it, so it splits slightly
+        // sooner. Nothing else changes.
+        let limit = if self.identity.is_some() { USABLE_SIZE_V2 } else { USABLE_SIZE };
+        if size > limit {
             return Err(BTreeError::NodeOverflow);
         }
 
@@ -192,7 +292,8 @@ impl BTreeNode {
         let mut pos = 0;
 
         // Header
-        buf[pos..pos + 4].copy_from_slice(&BTREE_MAGIC.to_le_bytes());
+        let magic = if self.identity.is_some() { BTREE_MAGIC_V2 } else { BTREE_MAGIC };
+        buf[pos..pos + 4].copy_from_slice(&magic.to_le_bytes());
         pos += 4;
         let flags = if self.is_leaf { FLAG_LEAF } else { 0 };
         buf[pos..pos + 4].copy_from_slice(&flags.to_le_bytes());
@@ -231,6 +332,17 @@ impl BTreeNode {
             }
         }
 
+        // Object trailer, immediately before the checksum so the checksum
+        // covers it too — an identity a torn write could rewrite unnoticed
+        // would be worse than none.
+        if let Some(id) = self.identity {
+            buf[TRAILER_OFFSET..TRAILER_OFFSET + 8].copy_from_slice(&id.oid.to_le_bytes());
+            buf[TRAILER_OFFSET + 8..TRAILER_OFFSET + 16].copy_from_slice(&id.xid.to_le_bytes());
+            buf[TRAILER_OFFSET + 16..TRAILER_OFFSET + 20]
+                .copy_from_slice(&(id.node_type as u32).to_le_bytes());
+            buf[TRAILER_OFFSET + 20..TRAILER_OFFSET + 24].copy_from_slice(&0u32.to_le_bytes());
+        }
+
         // Fletcher-64 footer: covers bytes [0..CHECKSUM_OFFSET)
         let checksum = fletcher64(&buf[..CHECKSUM_OFFSET]);
         buf[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8].copy_from_slice(&checksum.to_le_bytes());
@@ -262,7 +374,20 @@ impl BTreeNode {
         let mut pos = 0;
 
         let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        if magic != BTREE_MAGIC {
+        // The magic is what says whether a trailer is there, so a pre-trailer
+        // image keeps parsing exactly as it did.
+        let identity = if magic == BTREE_MAGIC_V2 {
+            let rd8 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+            let rd4 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+            Some(NodeIdentity {
+                oid: rd8(TRAILER_OFFSET),
+                xid: rd8(TRAILER_OFFSET + 8),
+                node_type: NodeType::from_u32(rd4(TRAILER_OFFSET + 16)),
+            })
+        } else {
+            None
+        };
+        if magic != BTREE_MAGIC && magic != BTREE_MAGIC_V2 {
             return Err(BTreeError::Format("invalid magic".into()));
         }
         pos += 4;
@@ -339,7 +464,7 @@ impl BTreeNode {
             }
         }
 
-        Ok(BTreeNode { is_leaf, keys, values, children })
+        Ok(BTreeNode { is_leaf, keys, values, children, identity })
     }
 
     /// Find the position where `key` should be inserted (binary search).
@@ -408,6 +533,8 @@ impl BTreeNode {
             keys: right_keys,
             values: right_values,
             children: Vec::new(),
+            // A split half is stamped by whoever writes it, like any new node.
+            identity: self.identity,
         };
         (right, promoted)
     }
@@ -430,6 +557,7 @@ impl BTreeNode {
             keys: right_keys,
             values: Vec::new(),
             children: right_children,
+            identity: self.identity,
         };
         (right, promoted)
     }
@@ -457,27 +585,44 @@ pub struct BTree {
     /// (it may be needed by previous checkpoints). These addresses are collected
     /// here and drained by the owner (e.g., ObjectMap) when it's safe to free them.
     pub stale_blocks: Vec<BlockAddress>,
+    /// What this tree is, stamped into every node it writes. `Unknown` leaves
+    /// nodes unstamped, which is how a tree that has not been told its own kind
+    /// keeps producing the pre-trailer format instead of a wrong one.
+    node_type: NodeType,
 }
 
 impl BTree {
     /// Create a new empty B-tree (no root yet). Normal CoW mode.
     pub fn new() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new() }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
     }
 
     /// Create a B-tree with a known root address. Normal CoW mode.
     pub fn with_root(root: BlockAddress) -> Self {
-        BTree { root, always_cow: false, stale_blocks: Vec::new() }
+        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
     }
 
     /// Create a new empty B-tree with always-CoW mode enabled.
     pub fn new_versioned() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new() }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
     }
 
     /// Create a B-tree with a known root and always-CoW mode enabled.
     pub fn with_root_versioned(root: BlockAddress) -> Self {
-        BTree { root, always_cow: true, stale_blocks: Vec::new() }
+        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
+    }
+
+    /// Declare what this tree is, so its nodes carry a type a reader can check.
+    /// Chainable so a caller can say it at construction:
+    /// `BTree::with_root_versioned(r).typed(NodeType::InodeTree)`.
+    pub fn typed(mut self, node_type: NodeType) -> Self {
+        self.node_type = node_type;
+        self
+    }
+
+    /// What this tree stamps its nodes as.
+    pub fn node_type(&self) -> NodeType {
+        self.node_type
     }
 
     /// Current root address.
@@ -499,6 +644,32 @@ impl BTree {
 
     /// Write a node to a block. If the block is shared (refcount > 1),
     /// allocates a new block (CoW). Returns the address where the node was written.
+    /// Stamp a node with who it is and which transaction is writing it.
+    ///
+    /// `oid` is the tree's own notion of the node's identity: its block address
+    /// for a physical tree, its object id for an omap-routed one. Returns the
+    /// node unchanged when no transaction id is set, which is what keeps a
+    /// pre-trailer image writing its old format.
+    fn stamped(&self, node: &BTreeNode, alloc: &Allocator, oid: u64) -> BTreeNode {
+        let xid = alloc.transaction_id();
+        if xid == 0 || self.node_type == NodeType::Unknown {
+            return node.clone();
+        }
+        let mut out = node.clone();
+        out.identity = Some(NodeIdentity { oid, xid, node_type: self.node_type });
+        out
+    }
+
+    /// As `stamped`, for the raw trees, which carry their own transaction id.
+    fn stamped_raw(&self, node: &BTreeNode, ctx: &RawTxn, oid: u64) -> BTreeNode {
+        if ctx.xid == 0 || self.node_type == NodeType::Unknown {
+            return node.clone();
+        }
+        let mut out = node.clone();
+        out.identity = Some(NodeIdentity { oid, xid: ctx.xid, node_type: self.node_type });
+        out
+    }
+
     fn write_node(
         &mut self,
         dev: &BlockDevice,
@@ -506,7 +677,6 @@ impl BTree {
         addr: BlockAddress,
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
-        let buf = node.to_block()?;
         let shared = alloc.is_shared(addr).map_err(|e| BTreeError::Format(e.to_string()))?;
 
         // In-place is only sound for blocks allocated in the current
@@ -515,7 +685,9 @@ impl BTree {
         if self.always_cow || shared || !alloc.is_txn_block(addr) {
             // CoW: allocate new block, write there (metadata zone preferred).
             let new_addr = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-            dev.write_block(new_addr, &buf)?;
+            // A physical tree identifies a node by where it lives, so the stamp
+            // has to wait until the address is decided.
+            dev.write_block(new_addr, &self.stamped(node, alloc, new_addr).to_block()?)?;
             if !self.always_cow {
                 // Normal CoW: unref old block (may free if rc → 0)
                 alloc.unref_block(addr).map_err(|e| BTreeError::Format(e.to_string()))?;
@@ -527,7 +699,7 @@ impl BTree {
             Ok(new_addr)
         } else {
             // Sole owner, no versioning: write in place
-            dev.write_block(addr, &buf)?;
+            dev.write_block(addr, &self.stamped(node, alloc, addr).to_block()?)?;
             Ok(addr)
         }
     }
@@ -539,9 +711,8 @@ impl BTree {
         alloc: &mut Allocator,
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
-        let buf = node.to_block()?;
         let addr = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(addr, &buf)?;
+        dev.write_block(addr, &self.stamped(node, alloc, addr).to_block()?)?;
         Ok(addr)
     }
 
@@ -642,7 +813,7 @@ impl BTree {
         if node.is_leaf {
             node.leaf_insert(key, value);
 
-            if node.serialized_size() <= USABLE_SIZE {
+            if node.serialized_size() <= SPLIT_LIMIT {
                 let new_addr = self.write_node(dev, alloc, addr, &node)?;
                 Ok(InsertResult::Done(new_addr))
             } else {
@@ -672,7 +843,7 @@ impl BTree {
                     node.keys.insert(child_idx, promoted);
                     node.children.insert(child_idx + 1, right_child);
 
-                    if node.serialized_size() <= USABLE_SIZE {
+                    if node.serialized_size() <= SPLIT_LIMIT {
                         let new_addr = self.write_node(dev, alloc, addr, &node)?;
                         Ok(InsertResult::Done(new_addr))
                     } else {
@@ -873,9 +1044,43 @@ impl BTree {
         oid: u64,
         omap: &ObjectMap,
     ) -> Result<BTreeNode, BTreeError> {
-        let phys = omap.lookup(dev, oid)
+        self.resolve_and_read(dev, oid, omap).map(|(_, node)| node)
+    }
+
+    /// Resolve an OID and read the node there, checking it is the node that OID
+    /// names and the generation the object map records. Returns the physical
+    /// address alongside, because the walkers need it for their block lists.
+    fn resolve_and_read(
+        &self,
+        dev: &BlockDevice,
+        oid: u64,
+        omap: &ObjectMap,
+    ) -> Result<(BlockAddress, BTreeNode), BTreeError> {
+        let (phys, expected_xid) = omap.lookup_versioned(dev, oid)
             .map_err(|e| BTreeError::Format(format!("omap resolve OID {}: {}", oid, e)))?;
-        self.read_node(dev, phys)
+        let node = self.read_node(dev, phys)?;
+
+        // The block checksummed correctly, so these bytes are the bytes that
+        // were written. That says nothing about *which* write they came from:
+        // copy-on-write keeps the OID and moves the block, so two generations
+        // of one node are identical in kind and an older one placed over the
+        // current one loses data with every checksum still passing.
+        //
+        // The object map remembers which transaction last wrote each OID. A
+        // node that disagrees is not this node.
+        if let Some(id) = node.identity {
+            if expected_xid != 0 && id.xid != expected_xid {
+                return Err(BTreeError::StaleNode {
+                    addr: phys, oid, expected: expected_xid, found: id.xid,
+                });
+            }
+            if id.oid != oid {
+                return Err(BTreeError::MisdirectedNode {
+                    addr: phys, expected: oid, found: id.oid,
+                });
+            }
+        }
+        Ok((phys, node))
     }
 
     /// Write a node via omap: always allocate new physical block, update mapping.
@@ -888,9 +1093,13 @@ impl BTree {
         node: &BTreeNode,
         omap: &mut ObjectMap,
     ) -> Result<u64, BTreeError> {
-        let buf = node.to_block()?;
+        // An omap-routed tree identifies a node by its OID, not its address:
+        // the address changes on every copy-on-write while the OID is the
+        // stable name the parent points at. Stamping the OID is what lets a
+        // reader tell "this is the node I asked for" from "this is a valid node
+        // that happens to live here".
         let new_phys = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(new_phys, &buf)?;
+        dev.write_block(new_phys, &self.stamped(node, alloc, oid).to_block()?)?;
         // Update omap: OID now points to new physical block.
         // omap.update() automatically registers old_phys as stale;
         // it will be freed when omap.flush() is called.
@@ -908,11 +1117,14 @@ impl BTree {
         node: &BTreeNode,
         omap: &mut ObjectMap,
     ) -> Result<u64, BTreeError> {
-        let buf = node.to_block()?;
+        // The OID does not exist until alloc_oid hands one out, so the block is
+        // written twice: once to claim an address, then stamped once its
+        // identity is known. Only on node creation, not on every update.
         let phys = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(phys, &buf)?;
+        dev.write_block(phys, &node.to_block()?)?;
         let oid = omap.alloc_oid(dev, alloc, phys)
             .map_err(|e| BTreeError::Format(format!("omap alloc_oid: {}", e)))?;
+        dev.write_block(phys, &self.stamped(node, alloc, oid).to_block()?)?;
         Ok(oid)
     }
 
@@ -997,7 +1209,7 @@ impl BTree {
         if node.is_leaf {
             node.leaf_insert(key, value);
 
-            if node.serialized_size() <= USABLE_SIZE {
+            if node.serialized_size() <= SPLIT_LIMIT {
                 let new_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
                 Ok(InsertResult::Done(new_oid))
             } else {
@@ -1024,7 +1236,7 @@ impl BTree {
                     node.keys.insert(child_idx, promoted);
                     node.children.insert(child_idx + 1, right_child);
 
-                    if node.serialized_size() <= USABLE_SIZE {
+                    if node.serialized_size() <= SPLIT_LIMIT {
                         let new_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
                         Ok(InsertResult::Done(new_oid))
                     } else {
@@ -1305,10 +1517,11 @@ impl BTree {
             return Err(BTreeError::Format(format!(
                 "btree depth exceeds {} — cycle in child pointers?", MAX_BTREE_DEPTH)));
         }
-        let phys = omap.lookup(dev, oid)
-            .map_err(|e| BTreeError::Format(format!("omap resolve OID {}: {}", oid, e)))?;
+        // Through resolve_and_read, so a walk sees the same staleness and
+        // misdirection checks a lookup does. fsck walks; if the walk skipped
+        // them, fsck would keep calling a substituted node clean.
+        let (phys, node) = self.resolve_and_read(dev, oid, omap)?;
         node_blocks.push(phys);
-        let node = self.read_node(dev, phys)?;
         node.validate_ordering(phys)?;
 
         if node.is_leaf {
@@ -1348,6 +1561,10 @@ pub struct RawTxn<'a> {
     pub bitmap: &'a mut Bitmap,
     pub txn_blocks: &'a mut std::collections::HashSet<BlockAddress>,
     pub deferred_free: &'a mut Vec<BlockAddress>,
+    /// The transaction stamped into nodes written through this context. The raw
+    /// trees cannot reach the allocator — that is the whole point of RawTxn —
+    /// so the id is handed in with the rest of the borrowed state.
+    pub xid: u64,
 }
 
 impl<'a> RawTxn<'a> {
@@ -1386,13 +1603,13 @@ impl BTree {
         addr: BlockAddress,
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
-        let buf = node.to_block()?;
+        // The raw trees are physical: identity is the address.
         if ctx.is_txn(addr) {
-            dev.write_block(addr, &buf)?;
+            dev.write_block(addr, &self.stamped_raw(node, ctx, addr).to_block()?)?;
             Ok(addr)
         } else {
             let new_addr = ctx.alloc()?;
-            dev.write_block(new_addr, &buf)?;
+            dev.write_block(new_addr, &self.stamped_raw(node, ctx, new_addr).to_block()?)?;
             ctx.free(addr)?;
             Ok(new_addr)
         }
@@ -1405,9 +1622,8 @@ impl BTree {
         ctx: &mut RawTxn,
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
-        let buf = node.to_block()?;
         let addr = ctx.alloc()?;
-        dev.write_block(addr, &buf)?;
+        dev.write_block(addr, &self.stamped_raw(node, ctx, addr).to_block()?)?;
         Ok(addr)
     }
 
@@ -1460,7 +1676,7 @@ impl BTree {
 
         if node.is_leaf {
             node.leaf_insert(key, value);
-            if node.serialized_size() <= USABLE_SIZE {
+            if node.serialized_size() <= SPLIT_LIMIT {
                 let new_addr = self.write_node_raw(dev, ctx, addr, &node)?;
                 Ok(InsertResult::Done(new_addr))
             } else {
@@ -1490,7 +1706,7 @@ impl BTree {
                     node.keys.insert(child_idx, promoted);
                     node.children.insert(child_idx + 1, right_child);
 
-                    if node.serialized_size() <= USABLE_SIZE {
+                    if node.serialized_size() <= SPLIT_LIMIT {
                         let new_addr = self.write_node_raw(dev, ctx, addr, &node)?;
                         Ok(InsertResult::Done(new_addr))
                     } else {

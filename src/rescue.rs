@@ -442,9 +442,13 @@ fn omap_targets(dev: &BlockDevice, live: &LiveMap) -> HashSet<BlockAddress> {
         }
         // Every entry must have the omap shape, or this is some other tree
         // that happens to contain a few 8/8 pairs.
-        if node.keys.iter().zip(node.values.iter()).all(|(k, v)| k.len() == 8 && v.len() == 8) {
+        // An omap value is the physical address, optionally followed by the
+        // transaction that wrote the object. Both shapes are the same mapping.
+        if node.keys.iter().zip(node.values.iter())
+            .all(|(k, v)| k.len() == 8 && (v.len() == 8 || v.len() == 16))
+        {
             for v in &node.values {
-                targets.insert(u64::from_le_bytes(v.as_slice().try_into().unwrap()));
+                targets.insert(u64::from_le_bytes(v[..8].try_into().unwrap()));
             }
         }
     }
@@ -624,9 +628,9 @@ fn load_volume(dev: &BlockDevice, live: &LiveMap, rec: &VolumeRecord) -> VolumeT
     // Everything else in the volume is addressed through it.
     let mut omap: HashMap<u64, BlockAddress> = HashMap::new();
     walk_physical(dev, live, rec.omap_root, &mut |k, v| {
-        if k.len() == 8 && v.len() == 8 {
+        if k.len() == 8 && (v.len() == 8 || v.len() == 16) {
             let oid = u64::from_le_bytes(k.try_into().unwrap());
-            let phys = u64::from_le_bytes(v.try_into().unwrap());
+            let phys = u64::from_le_bytes(v[..8].try_into().unwrap());
             omap.insert(oid, phys);
         }
     });

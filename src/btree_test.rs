@@ -527,3 +527,59 @@ fn a_cyclic_child_pointer_terminates() {
     let _ = tree.for_each_tolerant_with_omap(&dev, &omap, |_, _| { seen += 1; });
     assert!(seen > 0, "a cycle must not cost every entry");
 }
+
+/// A node written with an identity must read it back unchanged, and a node
+/// without one must still parse — every image that predates the trailer stays
+/// readable byte for byte.
+#[test]
+fn the_object_trailer_round_trips_and_legacy_nodes_still_parse() {
+    let mut node = BTreeNode::new_leaf();
+    node.keys.push(b"k".to_vec());
+    node.values.push(b"v".to_vec());
+
+    // Without an identity: the old magic, the old usable size.
+    let legacy = node.to_block().unwrap();
+    assert_eq!(u32::from_le_bytes(legacy[0..4].try_into().unwrap()), BTREE_MAGIC);
+    let back = BTreeNode::from_block(&legacy, 1).unwrap();
+    assert!(back.identity.is_none());
+    assert_eq!(back.keys, node.keys);
+
+    // With one: the new magic, and the trailer survives the round trip.
+    node.identity = Some(NodeIdentity {
+        oid: 0xDEAD_BEEF,
+        xid: 42,
+        node_type: NodeType::InodeTree,
+    });
+    let stamped = node.to_block().unwrap();
+    assert_eq!(u32::from_le_bytes(stamped[0..4].try_into().unwrap()), BTREE_MAGIC_V2);
+    let back = BTreeNode::from_block(&stamped, 1).unwrap();
+    let id = back.identity.expect("the trailer did not survive");
+    assert_eq!(id.oid, 0xDEAD_BEEF);
+    assert_eq!(id.xid, 42);
+    assert_eq!(id.node_type, NodeType::InodeTree);
+    assert_eq!(back.keys, node.keys);
+}
+
+/// The trailer sits inside the checksummed range, so an identity cannot be
+/// rewritten without the checksum noticing. An identity a torn write could
+/// alter unnoticed would be worse than none at all.
+#[test]
+fn tampering_with_the_trailer_breaks_the_checksum() {
+    let mut node = BTreeNode::new_leaf();
+    node.keys.push(b"k".to_vec());
+    node.values.push(b"v".to_vec());
+    node.identity = Some(NodeIdentity { oid: 7, xid: 3, node_type: NodeType::Directory });
+
+    let mut block = node.to_block().unwrap();
+    assert!(BTreeNode::from_block(&block, 1).is_ok());
+
+    // Move the transaction forward by one, the way an attacker would to make a
+    // stale node look current.
+    let off = BLOCK_SIZE - 8 - 24 + 8;
+    let xid = u64::from_le_bytes(block[off..off + 8].try_into().unwrap());
+    block[off..off + 8].copy_from_slice(&(xid + 1).to_le_bytes());
+
+    assert!(matches!(BTreeNode::from_block(&block, 1),
+                     Err(BTreeError::ChecksumMismatch { .. })),
+        "the trailer is outside the checksum's coverage");
+}

@@ -187,6 +187,13 @@ pub struct Allocator {
     /// it is exhausted makes those allocations contiguous, which is what lets
     /// them collapse into a single extent.
     current_chunk: Option<usize>,
+    /// The transaction every node written from now on is stamped with.
+    ///
+    /// It lives here because every B-tree write path already holds the
+    /// allocator, so stamping costs no new parameters on six write functions.
+    /// Zero means "do not stamp" — which is what keeps a pre-trailer image
+    /// readable and writable in exactly its old format.
+    txn_id: u64,
 }
 
 impl Allocator {
@@ -201,15 +208,16 @@ impl Allocator {
             bitmap: Bitmap::new(bitmap_start, total_blocks),
             refcount_cache: HashMap::new(),
             refcount_dirty: HashSet::new(),
-            refcount_tree: BTree::new(),
+            refcount_tree: BTree::new().typed(crate::btree::NodeType::Refcount),
             txn_blocks: HashSet::new(),
             spaceherd: SpaceHerd::new(total_blocks, cib_start),
             trim_queue: Vec::new(),
-            checksum_tree: BTree::new(),
+            checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum),
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
             current_chunk: None,
+            txn_id: 0,
         }
     }
 
@@ -219,8 +227,15 @@ impl Allocator {
     /// - No O(N) bitmap scan — cache starts empty.
     /// - B-tree entries (rc >= 2) are loaded into the cache.
     /// - Missing entries derive rc from bitmap: 1 if used, 0 if free.
+    /// `checkpoint_seq` is the sequence of the checkpoint being opened; nodes
+    /// written through this allocator are stamped with the next one. It is a
+    /// required argument because forgetting it silently disables staleness
+    /// detection everywhere downstream — the node carries no transaction, the
+    /// object map records none, and a superseded generation becomes acceptable
+    /// again without anything saying so.
     pub fn load(
         dev: &mut BlockDevice,
+        checkpoint_seq: u64,
         bitmap_start: BlockAddress,
         refcount_tree_root: BlockAddress,
         total_blocks: u64,
@@ -316,11 +331,12 @@ impl Allocator {
             txn_blocks: HashSet::new(),
             spaceherd,
             trim_queue: Vec::new(),
-            checksum_tree: BTree::new(),
+            checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum),
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
             current_chunk: None,
+            txn_id: checkpoint_seq + 1,
         })
     }
 
@@ -353,10 +369,12 @@ impl Allocator {
         // are deferred until the commit is durable. This keeps the previous
         // checkpoint's trees intact under their old roots.
         {
+            let txn_id = self.txn_id;
             let mut ctx = crate::btree::RawTxn {
                 bitmap: &mut self.bitmap,
                 txn_blocks: &mut self.txn_blocks,
                 deferred_free: &mut self.deferred_free,
+                xid: txn_id,
             };
 
             for addr in dirty_addrs {
@@ -535,6 +553,17 @@ impl Allocator {
         self.cache_set(addr, 1)?;
         self.txn_blocks.insert(addr);
         Ok(addr)
+    }
+
+    /// Stamp every node written from now on with this transaction id.
+    /// Set from `sb.checkpoint_seq + 1` — the checkpoint this work will land in.
+    pub fn set_transaction_id(&mut self, xid: u64) {
+        self.txn_id = xid;
+    }
+
+    /// The transaction id nodes are being stamped with, or 0 for none.
+    pub fn transaction_id(&self) -> u64 {
+        self.txn_id
     }
 
     /// Mark a specific block as used — for fixed-layout regions (checkpoint

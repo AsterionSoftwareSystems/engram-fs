@@ -143,7 +143,7 @@ fn crash_orphan_blocks_reclaimed() {
     let recovered_sb = checkpoint_recover(&mut dev).unwrap();
     // Reload allocator from recovered state.
     let mut alloc2 = Allocator::load(
-        &mut dev, recovered_sb.bitmap_start, recovered_sb.refcount_tree_root,
+        &mut dev, recovered_sb.checkpoint_seq, recovered_sb.bitmap_start, recovered_sb.refcount_tree_root,
         recovered_sb.block_count, recovered_sb.cib_start,
     ).unwrap();
 
@@ -294,7 +294,7 @@ fn crash_failed_alloc_orphans_detected() {
     // Recover and run orphan scan.
     let recovered_sb = checkpoint_recover(&mut dev).unwrap();
     let mut alloc2 = Allocator::load(
-        &mut dev, recovered_sb.bitmap_start, recovered_sb.refcount_tree_root,
+        &mut dev, recovered_sb.checkpoint_seq, recovered_sb.bitmap_start, recovered_sb.refcount_tree_root,
         recovered_sb.block_count, recovered_sb.cib_start,
     ).unwrap();
 
@@ -377,7 +377,8 @@ fn crash_mid_txn_rolls_back_content() {
     assert_eq!(sb.checkpoint_seq, committed_seq,
         "recovery must land on the committed checkpoint");
 
-    let mut alloc = Allocator::load(&mut dev, sb.bitmap_start, sb.refcount_tree_root,
+    let mut alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
                                     sb.block_count, sb.cib_start).unwrap();
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
 

@@ -116,7 +116,9 @@ pub struct ObjectMap {
     next_oid: ObjectId,
     /// Buffered inserts/updates: OID → physical address.
     /// Written to B-tree only on flush().
-    pending: HashMap<ObjectId, BlockAddress>,
+    /// Buffered mappings: OID -> (physical address, transaction that wrote it).
+    /// The xid rides along so `flush` can persist it without a second pass.
+    pending: HashMap<ObjectId, (BlockAddress, u64)>,
     /// OIDs deleted since last flush. Removed from B-tree on flush().
     deleted: HashSet<ObjectId>,
     /// Physical blocks made stale by CoW rewrites (old_phys from omap.update).
@@ -129,7 +131,7 @@ impl ObjectMap {
     /// Create a new empty object map.
     pub fn new(next_oid: ObjectId) -> Self {
         ObjectMap {
-            tree: BTree::new_versioned(),
+            tree: BTree::new_versioned().typed(crate::btree::NodeType::Omap),
             next_oid,
             pending: HashMap::new(),
             deleted: HashSet::new(),
@@ -140,7 +142,7 @@ impl ObjectMap {
     /// Load an existing object map from a known B-tree root.
     pub fn with_root(root: BlockAddress, next_oid: ObjectId) -> Self {
         ObjectMap {
-            tree: BTree::with_root_versioned(root),
+            tree: BTree::with_root_versioned(root).typed(crate::btree::NodeType::Omap),
             next_oid,
             pending: HashMap::new(),
             deleted: HashSet::new(),
@@ -163,12 +165,12 @@ impl ObjectMap {
     pub fn alloc_oid(
         &mut self,
         _dev: &BlockDevice,
-        _alloc: &mut Allocator,
+        alloc: &mut Allocator,
         physical_addr: BlockAddress,
     ) -> Result<ObjectId, OmapError> {
         let oid = self.next_oid;
         self.next_oid += 1;
-        self.pending.insert(oid, physical_addr);
+        self.pending.insert(oid, (physical_addr, alloc.transaction_id()));
         self.deleted.remove(&oid);
         Ok(oid)
     }
@@ -178,13 +180,57 @@ impl ObjectMap {
     pub fn insert(
         &mut self,
         _dev: &BlockDevice,
-        _alloc: &mut Allocator,
+        alloc: &mut Allocator,
         oid: ObjectId,
         physical_addr: BlockAddress,
     ) -> Result<(), OmapError> {
-        self.pending.insert(oid, physical_addr);
+        self.pending.insert(oid, (physical_addr, alloc.transaction_id()));
         self.deleted.remove(&oid);
         Ok(())
+    }
+
+    /// The address for an OID *and* the transaction that last wrote it.
+    ///
+    /// The xid is what makes a stale node detectable. Two generations of one
+    /// node share an OID — copy-on-write moves the block but keeps the name —
+    /// so the address alone cannot say which is current, and a Fletcher-64
+    /// covering the block's own bytes cannot either. Recording the transaction
+    /// here gives the reader something to compare the node's trailer against.
+    ///
+    /// An xid of 0 means the mapping predates the trailer format: readable, and
+    /// nothing can be concluded about freshness.
+    pub fn lookup_versioned(
+        &self,
+        dev: &BlockDevice,
+        oid: ObjectId,
+    ) -> Result<(BlockAddress, u64), OmapError> {
+        if self.deleted.contains(&oid) {
+            return Err(OmapError::NotFound { oid });
+        }
+        if let Some(&(addr, xid)) = self.pending.get(&oid) {
+            if addr == BLOCK_ADDR_INVALID {
+                return Err(OmapError::InvalidMapping { oid, addr });
+            }
+            return Ok((addr, xid));
+        }
+        let key = oid.to_le_bytes().to_vec();
+        match self.tree.search(dev, &key)? {
+            Some(value) if value.len() >= 8 => {
+                let addr = u64::from_le_bytes(value[..8].try_into().unwrap());
+                // 16-byte values carry the xid; 8-byte ones predate it.
+                let xid = if value.len() >= 16 {
+                    u64::from_le_bytes(value[8..16].try_into().unwrap())
+                } else {
+                    0
+                };
+                if addr == BLOCK_ADDR_INVALID {
+                    return Err(OmapError::InvalidMapping { oid, addr });
+                }
+                Ok((addr, xid))
+            }
+            Some(_) => Err(OmapError::InvalidMapping { oid, addr: 0 }),
+            None => Err(OmapError::NotFound { oid }),
+        }
     }
 
     /// Look up the physical address for an OID.
@@ -199,7 +245,7 @@ impl ObjectMap {
             return Err(OmapError::NotFound { oid });
         }
         // Pending insert/update — return from memory (zero I/O)
-        if let Some(&addr) = self.pending.get(&oid) {
+        if let Some(&(addr, _xid)) = self.pending.get(&oid) {
             if addr == BLOCK_ADDR_INVALID {
                 return Err(OmapError::InvalidMapping { oid, addr });
             }
@@ -231,12 +277,12 @@ impl ObjectMap {
     pub fn update(
         &mut self,
         dev: &BlockDevice,
-        _alloc: &mut Allocator,
+        alloc: &mut Allocator,
         oid: ObjectId,
         new_physical_addr: BlockAddress,
     ) -> Result<BlockAddress, OmapError> {
         let old_addr = self.lookup(dev, oid)?;
-        self.pending.insert(oid, new_physical_addr);
+        self.pending.insert(oid, (new_physical_addr, alloc.transaction_id()));
         self.deleted.remove(&oid);
         self.stale_blocks.push(old_addr);
         Ok(old_addr)
@@ -288,11 +334,16 @@ impl ObjectMap {
         alloc: &mut Allocator,
     ) -> Result<(), OmapError> {
         // Apply pending inserts/updates
-        let pending: Vec<(ObjectId, BlockAddress)> =
+        let pending: Vec<(ObjectId, (BlockAddress, u64))> =
             self.pending.drain().collect();
-        for (oid, addr) in pending {
+        for (oid, (addr, xid)) in pending {
             let key = oid.to_le_bytes().to_vec();
-            let value = addr.to_le_bytes().to_vec();
+            // 16 bytes once a transaction is being stamped, 8 otherwise, so an
+            // image that predates the trailer keeps its exact on-disk shape.
+            let mut value = addr.to_le_bytes().to_vec();
+            if xid != 0 {
+                value.extend_from_slice(&xid.to_le_bytes());
+            }
             self.tree.insert(dev, alloc, key, value)?;
         }
         // Apply pending deletes
@@ -377,7 +428,7 @@ impl ObjectMap {
                 }
                 seen.insert(oid);
                 // Use pending value if it overrides the B-tree value
-                let addr = if let Some(&paddr) = self.pending.get(&oid) {
+                let addr = if let Some(&(paddr, _)) = self.pending.get(&oid) {
                     paddr
                 } else {
                     u64::from_le_bytes(value[..8].try_into().unwrap())
@@ -390,7 +441,7 @@ impl ObjectMap {
         if cont {
             let mut pending_new: Vec<(ObjectId, BlockAddress)> = self.pending.iter()
                 .filter(|(oid, _)| !seen.contains(oid))
-                .map(|(&oid, &addr)| (oid, addr))
+                .map(|(&oid, &(addr, _))| (oid, addr))
                 .collect();
             pending_new.sort_by_key(|(oid, _)| *oid);
             for (oid, addr) in pending_new {
