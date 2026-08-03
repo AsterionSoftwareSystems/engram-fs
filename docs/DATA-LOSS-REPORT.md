@@ -8,12 +8,12 @@ what happened to the bytes: pulling power mid-write, tearing individual 4 KiB
 blocks, feeding the receive path a hand-written stream, and running the admin
 commands the documentation tells operators to run.
 
-Re-verified 2026-08-03 against commit `91e3494`. Findings still marked **open**
+Re-verified 2026-08-03 against commit `ff033b6`. Findings still marked **open**
 were reproduced and remain reproducible today; findings marked **fixed** were
 re-executed after the fix and are accompanied by the regression test that keeps
 them fixed.
 
-Test surface at time of writing: 1042 tests (999 library, 16 integration, 27
+Test surface at time of writing: 1054 tests (999 library, 16 integration, 27
 smoke), a nine-scenario stress harness with eight concurrent writers, a
 crash-injection suite, and six graded rescue fixtures with a pre-damage
 manifest (`tools/rescue_fixtures.sh`, `tools/rescue_grade.sh`).
@@ -83,18 +83,18 @@ Ordered by what they cost you.
 | H14 | All 64 ring slots destroyed — 256 KiB at the front of the image | Total loss, though every byte of user data survived | `engram-fs rescue` reconstructs from the allocation bitmap, which outlives the superblock, and copies files out. 8/8 byte-exact on the graded fixture | `recovers_files_from_an_image_with_no_valid_checkpoint`, `a_catalog_leaf_sitting_in_file_data_is_not_a_volume` |
 | H15 | Recovery stored root CRC32Cs on every commit and never checked them | A slot with corrupt roots was accepted as valid | `verify_slot_roots` | `checkpoint_test` suite |
 | H13 | Torn directory B-tree leaf | `ls` returned EIO and listed nothing at all — including the entries in the *intact* leaves — while every file stayed openable by name. `fsck --repair` said "No repairs needed" over 200 unreachable files | readdir lists what still reads and names the damage; `fsck --repair` rebuilds the directory from the survivors and links unreachable inodes into `/lost+found`. 300 of 300 files recovered on the reproduction, post-repair fsck clean | `every_file_comes_back_after_a_directory_leaf_is_destroyed`, `a_tolerant_walk_returns_what_the_intact_leaves_still_hold`, `a_damaged_inode_tree_produces_no_orphans` |
+| H18 | A received `DIR_ENTRY` could make a directory its own ancestor | The path through it never ends, so find, rm -r and any backup ran until killed — and fsck called it CLEAN | Both receive paths refuse to close a loop; fsck detects one already in an image | `a_received_stream_cannot_link_a_directory_into_itself`, `a_directory_that_is_its_own_ancestor_is_reported` |
+| H21 | `ModifyStart` resolved an unmapped stream id to the same local inode | A crafted stream truncated any inode it named — no base snapshot, no DELETE record, and the truncation lands before any content arrives, so even an aborted stream destroyed the file. Receive reported success | Same authority as DELETE: only inodes the declared base held may be modified | `a_crafted_stream_cannot_truncate_an_inode_it_never_created` |
 | H8 | Stale lock file with a recycled PID | All access denied | Liveness check plus one removal-and-retry | `fuse_fs` lock tests |
 | — | Cross-volume `move` left the legacy superblock fields on the pre-move roots | fsck reported use-after-free; a legacy reader would follow freed blocks | Legacy fields refreshed for volume 1 after the move | verified: fsck CLEAN after move |
 | — | Online fsck walked without the retained generation | A healthy idle filesystem reported errors on every run; up to 135 under stress | Same retention-aware path as offline fsck | verified idle, after writes, and under 8 writers |
 
 ### Open — reproduced today, not yet fixed
 
-| # | Harm | Class | Why it is still open |
-|---|------|-------|----------------------|
-| H6 | `syncfs(2)` and bare `sync(1)` return 0 having committed nothing | Durability lie | fuser has no `syncfs` support, so the kernel answers `FUSE_SYNCFS` with ENOSYS and returns success to the application regardless of what we do. **Mitigated**: commits now follow the write burst by about a second, so a file written and `syncfs`'d survives a `kill -9` two seconds later — it did not before. Closing it properly means patching fuser. **`fsync(fd)` and `sync <mountpoint>` are honoured and are the durability barriers.** |
+Nothing in this section. Every finding this report opened with has been closed,
+refuted, or reclassified as a platform limitation with its mechanism stated.
 
-| H18 | A received `DIR_ENTRY` can form a directory cycle; fsck reports CLEAN | Silent wrong | No ancestry check on link (`sendrecv.rs`). Bounded by H4's fix — a stream can now only do this within what it created — but still wrong. |
-| H19 | Online defrag reports "defragged N of N files" regardless of outcome | Silent wrong, low | Status is not derived from per-inode results. Cosmetic: no data is at risk. |
+
 
 ### Inherent to the design — documented, not defects
 
@@ -105,6 +105,20 @@ Ordered by what they cost you.
   the plaintext changes unpredictably rather than being rejected. See
   SECURITY.md.
 - **`close(2)` is not a durability barrier.** That is POSIX, not a bug.
+- **`syncfs(2)` is a no-op on every non-fuseblk FUSE mount on Linux**, engram-fs
+  included, and no change to this filesystem can alter that. The kernel gates
+  `FUSE_SYNCFS` on `fc->sync_fs`, which is set only for `fuseblk` and virtiofs
+  mounts (`fs/fuse/inode.c`), so on an ordinary `-t fuse` mount `fuse_sync_fs()`
+  returns 0 without sending anything. This was checked against the kernel source
+  and confirmed twice by experiment, including a control filesystem built on
+  libfuse3 negotiating protocol 7.45 — opcode 50 never arrived there either. The
+  refusal is deliberate: an untrusted userspace server could otherwise stall the
+  whole system's `sync()`. sshfs, s3fs and gocryptfs all behave the same way.
+  The exposure is narrower than it sounds: engram-fs does not enable writeback
+  caching, so every `write()` has already reached the filesystem by the time
+  `syncfs` is called. What is outstanding is the checkpoint, bounded by the
+  committer's quiet period. **`fsync(fd)` and `sync <mountpoint>` are honoured**
+  — the latter because `sync(1)` on a path calls `fsync`, not `syncfs`.
 - **Snapshots are deletable by one unprivileged command.** They are a recovery
   convenience, not a ransomware defence.
 
@@ -115,11 +129,11 @@ Ordered by what they cost you.
 | # | Fix | Sketch |
 |---|-----|--------|
 | F1 | ~~A scavenge tool~~ | **Shipped** as `engram-fs rescue`. Not the scan that was sketched here: a blind sweep finds mostly superseded CoW generations (37 nodes on a fresh image, 7 of them current) and would write empty files under correct names. The allocation bitmap outlives the superblock and is the liveness oracle, so the tool reconstructs through it and descends the real trees. It refuses rather than guesses when that oracle is gone. |
-| F2 | **Honour `syncfs(2)`** | Requires `FUSE_SYNCFS` support in fuser. Until then the mitigation above holds and the limitation is stated. |
-| F3 | **Reject received `DIR_ENTRY` records that form a cycle** | Ancestry walk before linking. |
-| F4 | **Per-inode outcomes in the online-defrag status** | Report what happened rather than the file count. |
-| F5 | **Stream authentication** | The SHA-256 footer proves integrity, not provenance. H4 is closed by scoping authority to the base snapshot, but a signed or keyed stream would let `checksum_verified` mean "and this sender is who they claim". |
-| F6 | **Immutable or append-only snapshots** | So snapshots become a defence against ransomware and operator error rather than another thing one command can delete. |
+| F2 | ~~Honour `syncfs(2)`~~ | **Cannot be done, and the premise was wrong.** The blocker is the kernel, not fuser — see the platform-limitation note above. Forking fuser would change nothing. |
+| F3 | ~~Reject received `DIR_ENTRY` records that form a cycle~~ | **Done.** Both receive paths refuse to close a loop, and fsck detects one already in an image. |
+| F4 | ~~Per-inode outcomes in the online-defrag status~~ | **Done**, and the underlying claim was false: the defragmenter worked all along (59 extents per file down to 12 total). What was broken was `defrag --online <mnt> --analyze`, which took the flag as the image, so nobody could see the result. Failures are now counted separately from files that needed nothing. |
+| F5 | ~~Stream authentication~~ | **Dropped, and the real bug fixed instead.** Investigating it turned up a reproduced hole: `ModifyStart` kept an identity fallback, so a crafted stream truncated any inode it named — no base snapshot, no DELETE record. That is authorization, not authentication, and it is closed. A MAC would not have helped: the usual transport is `send \| ssh host receive`, already authenticated, and a keyed sender that is compromised walks through the same hole. |
+| F6 | ~~Immutable snapshots~~ | **Shipped as a lock**, motivated by auto-pruning rather than ransomware — see SECURITY.md for what it is not. Time-based retention deliberately not built: it would be evaluated against a clock the attacker sets. |
 
 ---
 
