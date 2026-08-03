@@ -21,7 +21,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -575,7 +575,11 @@ pub const COMMIT_INTERVAL_SECS: u64 = 5;
 /// It takes the write lock only when there is something to commit, and skips
 /// silently while another thread holds it — a periodic commit must never
 /// contend with foreground I/O.
-fn spawn_committer(state: Arc<RwLock<FsState>>, interval_secs: u64) -> CommitterHandle {
+fn spawn_committer(
+    state: Arc<RwLock<FsState>>,
+    mutations: Arc<AtomicU64>,
+    interval_secs: u64,
+) -> CommitterHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
@@ -583,12 +587,31 @@ fn spawn_committer(state: Arc<RwLock<FsState>>, interval_secs: u64) -> Committer
         .spawn(move || {
             let tick = std::time::Duration::from_millis(250);
             let period = std::time::Duration::from_secs(interval_secs);
+            // A burst of writes that stops is the common shape: an application
+            // finishes, calls syncfs(2) — which FUSE cannot deliver to us — and
+            // believes it is safe. Committing as soon as the writes go quiet
+            // shrinks that lie from the full interval to about a tick, without
+            // committing mid-burst or on an idle mount.
+            let quiet = std::time::Duration::from_secs(1);
             let mut last = std::time::Instant::now();
+            let mut seen = mutations.load(Ordering::Relaxed);
+            let mut changed_at: Option<std::time::Instant> = None;
             while !stop_thread.load(Ordering::Relaxed) {
                 std::thread::sleep(tick);
-                if last.elapsed() < period {
+                let now_count = mutations.load(Ordering::Relaxed);
+                if now_count != seen {
+                    seen = now_count;
+                    changed_at = Some(std::time::Instant::now());
                     continue;
                 }
+                // Nothing to commit since the last one: do not burn a ring
+                // generation (and the retained generation with it) on an idle
+                // mount.
+                let Some(since) = changed_at else { continue };
+                if since.elapsed() < quiet && last.elapsed() < period {
+                    continue;
+                }
+                changed_at = None;
                 last = std::time::Instant::now();
                 // try_write: if a FUSE op holds the lock, skip this tick rather
                 // than stall it. The next tick picks the work up.
@@ -648,6 +671,10 @@ pub struct EngramFs {
     fsck_status: Mutex<OnlineFsckStatus>,
     /// Set once the state lock has been observed poisoned.
     poisoned: AtomicBool,
+    /// Bumped on every exclusive-lock acquisition, i.e. every mutating op.
+    /// The background committer watches it to know whether there is anything
+    /// to commit and when the write burst went quiet.
+    mutations: Arc<AtomicU64>,
     /// Background committer; stopped when the filesystem is dropped.
     committer: Option<CommitterHandle>,
     /// Inodes with open file handles, and whether unlink already removed their
@@ -708,6 +735,7 @@ impl EngramFs {
             defrag_status: Mutex::new(DefragStatus::Idle),
             fsck_status: Mutex::new(OnlineFsckStatus::Idle),
             poisoned: AtomicBool::new(false),
+            mutations: Arc::new(AtomicU64::new(0)),
             committer: None,
             open_handles: Mutex::new(HashMap::new()),
         }
@@ -719,8 +747,10 @@ impl EngramFs {
         if self.read_only || interval_secs == 0 {
             return;
         }
-        self.committer = Some(spawn_committer(Arc::clone(&self.state), interval_secs));
-        info!("background commits every {}s", interval_secs);
+        self.committer = Some(spawn_committer(
+            Arc::clone(&self.state), Arc::clone(&self.mutations), interval_secs));
+        info!("background commits: within ~1s of writes going quiet, \
+               and at most every {}s during a sustained burst", interval_secs);
     }
 
     /// Note a poisoned state lock, loudly, but only the first time.
@@ -750,7 +780,12 @@ impl EngramFs {
     }
 
     /// Acquire the exclusive state lock, recovering from poison. See `read_state`.
+    ///
+    /// Every mutating operation comes through here, so this is also where the
+    /// background committer learns that there is something to commit — one
+    /// counter instead of a hook in each of two dozen FUSE ops.
     fn write_state(&self) -> RwLockWriteGuard<'_, FsState> {
+        self.mutations.fetch_add(1, Ordering::Relaxed);
         match self.state.write() {
             Ok(g) => g,
             Err(e) => {
