@@ -175,6 +175,38 @@ impl BlockDevice {
         })
     }
 
+    /// Open a backing file for reading only.
+    ///
+    /// For tools that must not be able to damage what they are inspecting.
+    /// `open()` takes the write bit even when the caller never writes, which
+    /// is the wrong default for salvaging an already-damaged image: the whole
+    /// value of the run is that the evidence is still there for the next
+    /// attempt. Any write through this handle fails at the OS level, not on
+    /// our good intentions.
+    pub fn open_readonly(path: &Path) -> Result<Self, BlockError> {
+        let file = OpenOptions::new().read(true).open(path)?;
+
+        let size = file.metadata()?.len();
+        if size == 0 {
+            return Err(BlockError::ZeroSize);
+        }
+        if size % BLOCK_SIZE as u64 != 0 {
+            return Err(BlockError::UnalignedSize { size });
+        }
+
+        Ok(BlockDevice {
+            file: Mutex::new(file),
+            block_count: size / BLOCK_SIZE as u64,
+            cache: RwLock::new(HashMap::new()),
+            encryption_key: RwLock::new(None),
+            encrypt_start: RwLock::new(u64::MAX),
+            trim_pending: RwLock::new(Vec::new()),
+            // Punching holes in a read-only handle is neither possible nor
+            // ever wanted here.
+            trim_supported: false,
+        })
+    }
+
     /// Create a new backing file with the given number of blocks.
     ///
     /// The file is created and zero-filled to the exact size.
