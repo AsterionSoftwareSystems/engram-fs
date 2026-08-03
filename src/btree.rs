@@ -32,6 +32,7 @@
 ///   key_data:  [u8; key_len]
 ///   child_addr: u64  (right child of this key)
 
+
 use crate::block::{Block, BlockAddress, BlockError, BLOCK_SIZE, BLOCK_ADDR_INVALID, zero_block};
 use crate::checksum::fletcher64;
 use crate::omap::ObjectMap;
@@ -280,10 +281,20 @@ impl BTreeNode {
     /// Layout: [Header + Entries | unused padding | CRC32 (4 bytes)]
     /// CRC32 covers bytes [0..BLOCK_SIZE-4).
     pub fn to_block(&self) -> Result<Block, BTreeError> {
+        self.to_block_with(self.identity)
+    }
+
+    /// Serialize, stamping `identity` rather than the node's own.
+    ///
+    /// The stamp is decided by the writer, several frames above the node, and
+    /// building a stamped copy meant cloning every key and value on every node
+    /// write — hundreds of allocations per node, on the hottest path the
+    /// filesystem has.
+    pub fn to_block_with(&self, identity: Option<NodeIdentity>) -> Result<Block, BTreeError> {
         let size = self.serialized_size();
         // A node with an identity spends 24 bytes on it, so it splits slightly
         // sooner. Nothing else changes.
-        let limit = if self.identity.is_some() { USABLE_SIZE_V2 } else { USABLE_SIZE };
+        let limit = if identity.is_some() { USABLE_SIZE_V2 } else { USABLE_SIZE };
         if size > limit {
             return Err(BTreeError::NodeOverflow);
         }
@@ -292,7 +303,7 @@ impl BTreeNode {
         let mut pos = 0;
 
         // Header
-        let magic = if self.identity.is_some() { BTREE_MAGIC_V2 } else { BTREE_MAGIC };
+        let magic = if identity.is_some() { BTREE_MAGIC_V2 } else { BTREE_MAGIC };
         buf[pos..pos + 4].copy_from_slice(&magic.to_le_bytes());
         pos += 4;
         let flags = if self.is_leaf { FLAG_LEAF } else { 0 };
@@ -335,7 +346,7 @@ impl BTreeNode {
         // Object trailer, immediately before the checksum so the checksum
         // covers it too — an identity a torn write could rewrite unnoticed
         // would be worse than none.
-        if let Some(id) = self.identity {
+        if let Some(id) = identity {
             buf[TRAILER_OFFSET..TRAILER_OFFSET + 8].copy_from_slice(&id.oid.to_le_bytes());
             buf[TRAILER_OFFSET + 8..TRAILER_OFFSET + 16].copy_from_slice(&id.xid.to_le_bytes());
             buf[TRAILER_OFFSET + 16..TRAILER_OFFSET + 20]
@@ -650,24 +661,20 @@ impl BTree {
     /// for a physical tree, its object id for an omap-routed one. Returns the
     /// node unchanged when no transaction id is set, which is what keeps a
     /// pre-trailer image writing its old format.
-    fn stamped(&self, node: &BTreeNode, alloc: &Allocator, oid: u64) -> BTreeNode {
+    fn stamp(&self, alloc: &Allocator, oid: u64) -> Option<NodeIdentity> {
         let xid = alloc.transaction_id();
         if xid == 0 || self.node_type == NodeType::Unknown {
-            return node.clone();
+            return None;
         }
-        let mut out = node.clone();
-        out.identity = Some(NodeIdentity { oid, xid, node_type: self.node_type });
-        out
+        Some(NodeIdentity { oid, xid, node_type: self.node_type })
     }
 
     /// As `stamped`, for the raw trees, which carry their own transaction id.
-    fn stamped_raw(&self, node: &BTreeNode, ctx: &RawTxn, oid: u64) -> BTreeNode {
+    fn stamp_raw(&self, ctx: &RawTxn, oid: u64) -> Option<NodeIdentity> {
         if ctx.xid == 0 || self.node_type == NodeType::Unknown {
-            return node.clone();
+            return None;
         }
-        let mut out = node.clone();
-        out.identity = Some(NodeIdentity { oid, xid: ctx.xid, node_type: self.node_type });
-        out
+        Some(NodeIdentity { oid, xid: ctx.xid, node_type: self.node_type })
     }
 
     fn write_node(
@@ -687,7 +694,7 @@ impl BTree {
             let new_addr = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
             // A physical tree identifies a node by where it lives, so the stamp
             // has to wait until the address is decided.
-            dev.write_block(new_addr, &self.stamped(node, alloc, new_addr).to_block()?)?;
+            dev.write_block(new_addr, &node.to_block_with(self.stamp(alloc, new_addr))?)?;
             if !self.always_cow {
                 // Normal CoW: unref old block (may free if rc → 0)
                 alloc.unref_block(addr).map_err(|e| BTreeError::Format(e.to_string()))?;
@@ -699,7 +706,7 @@ impl BTree {
             Ok(new_addr)
         } else {
             // Sole owner, no versioning: write in place
-            dev.write_block(addr, &self.stamped(node, alloc, addr).to_block()?)?;
+            dev.write_block(addr, &node.to_block_with(self.stamp(alloc, addr))?)?;
             Ok(addr)
         }
     }
@@ -712,7 +719,7 @@ impl BTree {
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
         let addr = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(addr, &self.stamped(node, alloc, addr).to_block()?)?;
+        dev.write_block(addr, &node.to_block_with(self.stamp(alloc, addr))?)?;
         Ok(addr)
     }
 
@@ -1099,7 +1106,7 @@ impl BTree {
         // reader tell "this is the node I asked for" from "this is a valid node
         // that happens to live here".
         let new_phys = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(new_phys, &self.stamped(node, alloc, oid).to_block()?)?;
+        dev.write_block(new_phys, &node.to_block_with(self.stamp(alloc, oid))?)?;
         // Update omap: OID now points to new physical block.
         // omap.update() automatically registers old_phys as stale;
         // it will be freed when omap.flush() is called.
@@ -1124,7 +1131,7 @@ impl BTree {
         dev.write_block(phys, &node.to_block()?)?;
         let oid = omap.alloc_oid(dev, alloc, phys)
             .map_err(|e| BTreeError::Format(format!("omap alloc_oid: {}", e)))?;
-        dev.write_block(phys, &self.stamped(node, alloc, oid).to_block()?)?;
+        dev.write_block(phys, &node.to_block_with(self.stamp(alloc, oid))?)?;
         Ok(oid)
     }
 
@@ -1605,11 +1612,11 @@ impl BTree {
     ) -> Result<BlockAddress, BTreeError> {
         // The raw trees are physical: identity is the address.
         if ctx.is_txn(addr) {
-            dev.write_block(addr, &self.stamped_raw(node, ctx, addr).to_block()?)?;
+            dev.write_block(addr, &node.to_block_with(self.stamp_raw(ctx, addr))?)?;
             Ok(addr)
         } else {
             let new_addr = ctx.alloc()?;
-            dev.write_block(new_addr, &self.stamped_raw(node, ctx, new_addr).to_block()?)?;
+            dev.write_block(new_addr, &node.to_block_with(self.stamp_raw(ctx, new_addr))?)?;
             ctx.free(addr)?;
             Ok(new_addr)
         }
@@ -1623,7 +1630,7 @@ impl BTree {
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
         let addr = ctx.alloc()?;
-        dev.write_block(addr, &self.stamped_raw(node, ctx, addr).to_block()?)?;
+        dev.write_block(addr, &node.to_block_with(self.stamp_raw(ctx, addr))?)?;
         Ok(addr)
     }
 
