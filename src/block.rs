@@ -313,6 +313,31 @@ impl BlockDevice {
 
     /// Write a block to disk (bypassing cache). Caller must hold file mutex.
     fn disk_write_locked(file: &mut File, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
+        // The one place bytes reach the file, and therefore the only place a
+        // fault needs to be injected for every write path to be covered.
+        // Compiled out of release builds entirely.
+        #[cfg(test)]
+        if let Some(fault) = crate::faultdev::take(addr) {
+            match fault {
+                crate::faultdev::Fault::Fail => {
+                    return Err(BlockError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("injected write failure at block {}", addr),
+                    )));
+                }
+                crate::faultdev::Fault::Tear => {
+                    // A sector is atomic; a 4 KiB block is eight of them. Land
+                    // the first one and leave the rest as it was, which is what
+                    // a power cut in the middle of a write actually produces —
+                    // and what defeats a checksum stored inside the block it
+                    // protects.
+                    file.seek(SeekFrom::Start(Self::offset_of(addr)))?;
+                    file.write_all(&buf[..crate::faultdev::TORN_PREFIX])?;
+                    return Ok(());
+                }
+            }
+        }
+
         file.seek(SeekFrom::Start(Self::offset_of(addr)))?;
         file.write_all(buf)?;
         Ok(())
