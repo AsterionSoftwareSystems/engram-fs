@@ -237,3 +237,125 @@ fn defrag_dry_run_no_side_effects() {
     assert_eq!(result.new_extents, 1);
     assert_eq!(alloc.free_count(), free_before);
 }
+
+// ── What the analysis could not see ─────────────────────────────────
+
+/// A file past `MAX_INLINE_EXTENTS` keeps its extent list in overflow blocks,
+/// and the inode record itself then carries none. The analysis read that
+/// record and stopped, so the worst-fragmented file on the volume reported
+/// zero extents over zero blocks and fell out of every filter downstream —
+/// certified as nothing to do, precisely because there was too much to do.
+#[test]
+fn a_file_with_more_extents_than_fit_inline_is_still_measured() {
+    use crate::inode::MAX_INLINE_EXTENTS;
+
+    let (_d, dev, mut alloc, mut vol, mut omap, _sb) = setup_volume(4096);
+
+    let count = MAX_INLINE_EXTENTS + 50;
+    let mut extents = Vec::with_capacity(count);
+    let buf = [0xABu8; BLOCK_SIZE];
+    for _ in 0..count {
+        let addr = alloc.alloc().unwrap();
+        dev.write_block(addr, &buf).unwrap();
+        extents.push(Extent { start: addr, count: 1 });
+    }
+
+    let id = create_fragmented_file(&dev, &mut alloc, &mut vol, &mut omap,
+        "shattered", extents, &[]);
+
+    let report = analyze_fragmentation(&dev, vol.inode_tree_root(), &omap, DEFAULT_THRESHOLD).unwrap();
+
+    assert_eq!(report.fragmented_files, 1, "the file must count as fragmented");
+    assert_eq!(report.unanalyzable, 0, "its overflow chain is intact and readable");
+    let info = report.top_fragmented.iter().find(|f| f.inode_id == id)
+        .expect("the most fragmented file must appear in the listing");
+    assert!(info.analyzed);
+    assert_eq!(info.extent_count, count, "every extent counts, not just the inline ones");
+    assert_eq!(info.total_blocks, count as u64);
+}
+
+/// The listing feeds `defrag_volume`, so capping it at 20 capped how many
+/// files one pass would ever repair — silently, while reporting success.
+#[test]
+fn the_listing_is_not_truncated_to_twenty_files() {
+    let (_d, dev, mut alloc, mut vol, mut omap, _sb) = setup_volume(4096);
+
+    let buf = [0x5Au8; BLOCK_SIZE];
+    for n in 0..25 {
+        let mut extents = Vec::new();
+        for _ in 0..DEFAULT_THRESHOLD.max(4) + 1 {
+            let start = alloc.alloc_run(4).unwrap()[0].0;
+            for o in 0..4 { dev.write_block(start + o, &buf).unwrap(); }
+            extents.push(Extent { start, count: 4 });
+        }
+        create_fragmented_file(&dev, &mut alloc, &mut vol, &mut omap,
+            &format!("frag-{}", n), extents, &[]);
+    }
+
+    let report = analyze_fragmentation(&dev, vol.inode_tree_root(), &omap, DEFAULT_THRESHOLD).unwrap();
+    assert_eq!(report.fragmented_files, 25);
+    assert_eq!(report.top_fragmented.len(), 25, "all 25 candidates, not the first 20");
+}
+
+/// Defragmenting a file whose blocks a snapshot also holds copies the data to
+/// a fresh run while the snapshot keeps the original where it is. Nothing
+/// moves and the volume stores the file twice, so the compaction tool spends
+/// space instead of reclaiming it.
+#[test]
+fn a_file_sharing_blocks_is_left_alone() {
+    let (_d, dev, mut alloc, mut vol, mut omap, _sb) = setup_volume(4096);
+
+    let buf = [0x11u8; BLOCK_SIZE];
+    let mut extents = Vec::new();
+    for _ in 0..5 {
+        let start = alloc.alloc_run(4).unwrap()[0].0;
+        for o in 0..4 { dev.write_block(start + o, &buf).unwrap(); }
+        extents.push(Extent { start, count: 4 });
+    }
+    let shared_addr = extents[0].start;
+    let id = create_fragmented_file(&dev, &mut alloc, &mut vol, &mut omap,
+        "cloned", extents, &[]);
+
+    // A second reference, as a snapshot or a reflink clone would take.
+    alloc.ref_block(shared_addr).unwrap();
+    let before = alloc.refcount(shared_addr).unwrap();
+
+    let r = defrag_file(&dev, &mut alloc, &mut vol, &mut omap, id, 64, false).unwrap();
+    assert!(r.skipped, "a shared file must not be rewritten");
+    assert_eq!(r.blocks_moved, 0);
+    assert_eq!(alloc.refcount(shared_addr).unwrap(), before, "the sharing is untouched");
+}
+
+/// Data checksums are keyed by block address, so relocating a block has to
+/// carry its checksum to the new address. Writing the copy raw left the
+/// recorded set pointing at where the data used to be.
+#[test]
+fn a_moved_block_takes_its_checksum_with_it() {
+    use crate::integrity::is_sampled;
+
+    let (_d, dev, mut alloc, mut vol, mut omap, _sb) = setup_volume(4096);
+
+    let buf = [0x77u8; BLOCK_SIZE];
+    let mut extents = Vec::new();
+    for _ in 0..6 {
+        let start = alloc.alloc_run(4).unwrap()[0].0;
+        for o in 0..4 { dev.write_block(start + o, &buf).unwrap(); }
+        extents.push(Extent { start, count: 4 });
+    }
+    let id = create_fragmented_file(&dev, &mut alloc, &mut vol, &mut omap,
+        "moved", extents, &[]);
+
+    let r = defrag_file(&dev, &mut alloc, &mut vol, &mut omap, id, 1, false).unwrap();
+    assert!(!r.skipped);
+
+    let inode = vol.get_inode_with_omap(&dev, &omap, id).unwrap();
+    let want = crate::checksum::crc32c(&buf);
+    let mut checked = 0;
+    for addr in inode.all_block_addrs() {
+        assert!(is_sampled(addr, 1));
+        assert_eq!(alloc.block_checksum(&dev, addr), Some(want),
+            "block {} moved without its checksum", addr);
+        checked += 1;
+    }
+    assert_eq!(checked, 24);
+}

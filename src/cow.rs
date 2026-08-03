@@ -24,7 +24,7 @@ use crate::integrity::is_sampled;
 /// Record the checksum of the bytes just written to `addr`, when sampling
 /// selects it. The checksum covers exactly what landed on disk (ciphertext for
 /// encrypted volumes), so verification needs no key.
-fn record_block_checksum(alloc: &mut Allocator, addr: BlockAddress, data: &Block, sampling_factor: u64) {
+pub(crate) fn record_block_checksum(alloc: &mut Allocator, addr: BlockAddress, data: &Block, sampling_factor: u64) {
     if is_sampled(addr, sampling_factor) {
         alloc.record_checksum(addr, crate::checksum::crc32c(data));
     } else {

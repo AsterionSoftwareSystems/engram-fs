@@ -11,7 +11,7 @@
 use crate::allocator::Allocator;
 use crate::block::{BlockAddress, BlockDevice, BLOCK_SIZE};
 use crate::btree::BTree;
-use crate::inode::{Inode, InodeId, InodeType};
+use crate::inode::{read_extent_overflow, Inode, InodeId, InodeType};
 use crate::omap::ObjectMap;
 
 // ── Analysis types ──────────────────────────────────────────────────
@@ -23,6 +23,10 @@ pub struct FragInfo {
     pub total_blocks: u64,
     pub extent_count: usize,
     pub is_compressed: bool,
+    /// False when the extent list could not be read in full, so nothing here
+    /// describes the file's real layout. A file whose overflow chain is
+    /// damaged has an unknown number of extents, never zero.
+    pub analyzed: bool,
 }
 
 /// Fragmentation report for an entire volume.
@@ -33,8 +37,16 @@ pub struct FragReport {
     pub total_extents: u64,
     pub ideal_extents: u64,
     pub compressed_skipped: u64,
+    /// Files whose layout could not be determined. Counted apart from
+    /// `fragmented_files` because "not measured" is not "fine".
+    pub unanalyzable: u64,
+    /// Every file worth defragmenting, most fragmented first — not a top-N.
+    /// `Display` shows the head of it; `defrag_volume` walks all of it.
     pub top_fragmented: Vec<FragInfo>,
 }
+
+/// How many entries the printed report lists. Only the printing is capped.
+const REPORT_ROWS: usize = 20;
 
 impl std::fmt::Display for FragReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -44,9 +56,17 @@ impl std::fmt::Display for FragReport {
         writeln!(f, "  Total extents:         {}", self.total_extents)?;
         writeln!(f, "  Ideal extents:         {}", self.ideal_extents)?;
         writeln!(f, "  Compressed (skipped):  {}", self.compressed_skipped)?;
+        if self.unanalyzable > 0 {
+            writeln!(f, "  Layout unreadable:     {} (extent list damaged — run fsck)", self.unanalyzable)?;
+        }
         if !self.top_fragmented.is_empty() {
-            writeln!(f, "  Top fragmented files:")?;
-            for info in &self.top_fragmented {
+            writeln!(f, "  Most fragmented files ({} of {}):",
+                self.top_fragmented.len().min(REPORT_ROWS), self.top_fragmented.len())?;
+            for info in self.top_fragmented.iter().take(REPORT_ROWS) {
+                if !info.analyzed {
+                    writeln!(f, "    inode {:>6}: extents unknown, layout unreadable", info.inode_id)?;
+                    continue;
+                }
                 writeln!(f, "    inode {:>6}: {} extents, {} blocks{}",
                     info.inode_id, info.extent_count, info.total_blocks,
                     if info.is_compressed { " [compressed]" } else { "" })?;
@@ -86,6 +106,7 @@ pub fn analyze_fragmentation(
     let mut total_extents: u64 = 0;
     let mut ideal_extents: u64 = 0;
     let mut compressed_skipped: u64 = 0;
+    let mut unanalyzable: u64 = 0;
     let mut all_frag: Vec<FragInfo> = Vec::new();
 
     for (key, value) in &entries {
@@ -94,7 +115,7 @@ pub fn analyze_fragmentation(
         }
         let inode_id = u64::from_le_bytes(key[..8].try_into().unwrap());
 
-        let (inode, _overflow) = match Inode::from_bytes_ext(value) {
+        let (mut inode, overflow) = match Inode::from_bytes_ext(value) {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -105,6 +126,37 @@ pub fn analyze_fragmentation(
         }
 
         total_files += 1;
+
+        // Past MAX_INLINE_EXTENTS the extent list lives in a chain of overflow
+        // blocks and `from_bytes_ext` hands back an inode with *no* extents.
+        // Reading that as the layout reported the single most fragmented file
+        // on the volume as zero extents over zero blocks: excluded from the
+        // fragmented count, excluded from the listing by the `>= 2` filter,
+        // and never picked up by `defrag_volume`. The analysis was blind
+        // exactly where it mattered most.
+        let mut analyzed = true;
+        if let Some(addr) = overflow {
+            match read_extent_overflow(dev, addr) {
+                Ok(exts) => inode.extents = exts,
+                // The chain is unreadable — bad magic, a broken checksum, a
+                // loop. The file's layout is unknown, which is not the same as
+                // optimal, so it is reported and left alone rather than
+                // silently passing as contiguous.
+                Err(_) => analyzed = false,
+            }
+        }
+
+        if !analyzed {
+            unanalyzable += 1;
+            all_frag.push(FragInfo {
+                inode_id,
+                total_blocks: 0,
+                extent_count: 0,
+                is_compressed: inode.is_compressed(),
+                analyzed: false,
+            });
+            continue;
+        }
         // Count only physical extents (exclude holes) for fragmentation analysis.
         let ext_count = inode.extents.iter().filter(|e| !e.is_hole()).count();
         let blocks = inode.total_blocks();
@@ -125,6 +177,7 @@ pub fn analyze_fragmentation(
             total_blocks: blocks,
             extent_count: ext_count,
             is_compressed: compressed,
+            analyzed: true,
         };
 
         // Count as fragmented if above threshold and large enough.
@@ -135,11 +188,12 @@ pub fn analyze_fragmentation(
         all_frag.push(info);
     }
 
-    // Sort by extent_count descending, take top 20.
-    all_frag.sort_by(|a, b| b.extent_count.cmp(&a.extent_count));
+    // Unmeasured files first, then by extent count. `defrag_volume` consumes
+    // this whole list: truncating it here to 20 quietly capped how many files
+    // one defrag pass would ever touch, however many needed it.
+    all_frag.sort_by(|a, b| a.analyzed.cmp(&b.analyzed).then(b.extent_count.cmp(&a.extent_count)));
     let top_fragmented: Vec<FragInfo> = all_frag.into_iter()
-        .filter(|f| f.extent_count >= 2 && f.total_blocks > 0)
-        .take(20)
+        .filter(|f| !f.analyzed || (f.extent_count >= 2 && f.total_blocks > 0))
         .collect();
 
     Ok(FragReport {
@@ -148,6 +202,7 @@ pub fn analyze_fragmentation(
         total_extents,
         ideal_extents,
         compressed_skipped,
+        unanalyzable,
         top_fragmented,
     })
 }
@@ -208,7 +263,7 @@ pub fn defrag_file(
     vol: &mut crate::volume::Volume,
     omap: &mut ObjectMap,
     inode_id: InodeId,
-    _sampling_factor: u64,
+    sampling_factor: u64,
     dry_run: bool,
 ) -> Result<DefragResult, String> {
     use crate::block::zero_block;
@@ -267,6 +322,22 @@ pub fn defrag_file(
         });
     }
 
+    // Skip files sharing blocks with a snapshot or a clone. Copying those to a
+    // fresh contiguous run and unreffing the originals does not move them: the
+    // other reference holds them where they are, so the volume ends up storing
+    // the data twice. A defragmenter that doubles the space a file occupies is
+    // not one, and the caller asked to compact, not to unshare.
+    if inode.all_block_addrs().any(|a| alloc.is_shared(a).unwrap_or(false)) {
+        return Ok(DefragResult {
+            inode_id,
+            old_extents: inode.extents.len(),
+            new_extents: inode.extents.len(),
+            blocks_moved: 0,
+            skipped: true,
+            reason: Some("shared with a snapshot or clone".into()),
+        });
+    }
+
     let old_extents = inode.extents.len();
     let total_blocks = inode.total_blocks();
 
@@ -318,6 +389,14 @@ pub fn defrag_file(
         let new_addr = new_addrs[i];
         dev.write_block(new_addr, &buf)
             .map_err(|e| format!("write block {}: {}", new_addr, e))?;
+
+        // Data checksums are recorded out-of-band, keyed by address, so moving
+        // a block moves which address must be covered. Writing the block raw
+        // left the sampled subset describing where the data used to be: the
+        // new address either had no entry, or — worse — still carried one from
+        // whatever previously lived at that block, which scrub would report as
+        // corruption of a file that is perfectly intact.
+        crate::cow::record_block_checksum(alloc, new_addr, &buf, sampling_factor);
     }
 
     // Build new extent list from allocated runs.
@@ -375,6 +454,13 @@ pub fn defrag_volume(
 
     // Defrag files that exceed threshold.
     for info in &report.top_fragmented {
+        // A file whose extent list would not read is not a defrag candidate;
+        // its zeroed counters mean "unknown", and rewriting a layout nobody
+        // could measure is how a repair tool loses data.
+        if !info.analyzed {
+            vol_report.files_skipped += 1;
+            continue;
+        }
         if info.is_compressed || info.extent_count < threshold || info.total_blocks < MIN_BLOCKS_FOR_DEFRAG {
             continue;
         }

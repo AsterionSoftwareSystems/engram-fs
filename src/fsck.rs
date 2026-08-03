@@ -1374,22 +1374,60 @@ fn recompute_volume_usage(
         // every healthy image, and a check that fires when nothing is wrong is
         // how the one real drift gets ignored.
         let mut blocks: HashSet<BlockAddress> = HashSet::new();
-        let inode_tree = BTree::with_root_versioned(record.inode_tree_root);
-        let mut nodes = Vec::new();
-        let walked = inode_tree.walk_all_with_omap(dev, &omap, &mut nodes, |_k, value| {
-            if let Ok(inode) = Inode::from_bytes(value) {
-                if inode.inode_type != InodeType::Directory {
-                    for e in &inode.extents {
-                        if e.is_hole() { continue }
-                        for b in 0..e.count { blocks.insert(e.start + b); }
+        let collect = |dev: &BlockDevice, root: BlockAddress, omap: &crate::omap::ObjectMap,
+                           blocks: &mut HashSet<BlockAddress>| -> bool {
+            let inode_tree = BTree::with_root_versioned(root);
+            let mut nodes = Vec::new();
+            inode_tree.walk_all_with_omap(dev, omap, &mut nodes, |_k, value| {
+                let Ok((mut inode, overflow)) = Inode::from_bytes_ext(value) else { return Ok(()) };
+                if inode.inode_type == InodeType::Directory { return Ok(()) }
+                // A file past MAX_INLINE_EXTENTS parses with an empty extent
+                // list and its blocks in an overflow chain. Counting only what
+                // the inode record carries scored the largest files on the
+                // volume as occupying nothing.
+                if let Some(addr) = overflow {
+                    match crate::inode::read_extent_overflow(dev, addr) {
+                        Ok(exts) => inode.extents = exts,
+                        Err(e) => return Err(crate::btree::BTreeError::Format(e)),
                     }
                 }
-            }
-            Ok(())
-        });
+                for e in &inode.extents {
+                    if e.is_hole() { continue }
+                    for b in 0..e.count { blocks.insert(e.start + b); }
+                }
+                Ok(())
+            }).is_ok()
+        };
+
         // A partial walk would undercount and turn a healthy volume into a
         // reported drift, so say nothing rather than something wrong.
-        if walked.is_err() { continue }
+        if !collect(dev, record.inode_tree_root, &omap, &mut blocks) { continue }
+
+        // Blocks a snapshot pins are still charged to the volume: releasing a
+        // block only decrements `used_blocks` when its refcount reaches zero,
+        // so deleting a file a snapshot holds frees no quota — which is the
+        // policy, since the space is genuinely still occupied. Counting the
+        // live tree alone reported every such volume as having drifted, and
+        // `repair_volume_usage` stood ready to write that undercount in.
+        let mut partial = false;
+        if sb.snapshot_catalog_root != 0 && sb.snapshot_catalog_root != BLOCK_ADDR_INVALID {
+            let container_omap = crate::fuse_fs::load_container_omap(sb);
+            let catalog = crate::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+            if let Ok(snaps) = catalog.list(dev, &container_omap) {
+                for snap in snaps {
+                    let owner = if snap.volume_id == 0 { 1 } else { snap.volume_id };
+                    if owner != record.volume_id { continue }
+                    let snap_omap = crate::omap::ObjectMap::with_root(snap.omap_root, snap.next_oid);
+                    if !collect(dev, snap.volume_root, &snap_omap, &mut blocks) {
+                        partial = true;
+                        break;
+                    }
+                }
+            } else {
+                partial = true;
+            }
+        }
+        if partial { continue }
 
         let actual = blocks.len() as u64;
         if actual != record.used_blocks {

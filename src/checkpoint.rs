@@ -275,6 +275,9 @@ pub fn checkpoint_commit(
     if alloc.release_all_deferred() > 0 {
         alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
             format!("flush after final release: {}", e)))?;
+        // Same reason as in `commit_inner`: this flush can move both roots.
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
         sb.bitmap_crc32c = alloc.bitmap_digest();
         dev.sync()?;
         sb.checkpoint_seq += 1;
@@ -304,6 +307,16 @@ fn commit_inner(
         alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
             format!("flush after releasing retained blocks: {}", e)))?;
     }
+
+    // The allocator owns these two trees, and flushing them rewrites their
+    // roots copy-on-write — the old root block is freed. A caller that copied
+    // the roots into the superblock before the flush therefore committed a
+    // pointer to a block that is now free, which the next trim happily zeroed;
+    // the damage only surfaced later, as a checksum failure on a block nothing
+    // appeared to own. Taking the roots here, after every flush this commit
+    // performs, removes the ordering from the ~25 places that commit.
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.checksum_tree_root = alloc.checksum_tree_root();
 
     // Record the bitmap's digest with the state it belongs to: it is the only
     // integrity signal the bitmap has, and a torn bitmap block is otherwise

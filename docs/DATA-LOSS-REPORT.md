@@ -122,6 +122,49 @@ refuted, or reclassified as a platform limitation with its mechanism stated.
 - **Snapshots are deletable by one unprivileged command.** They are a recovery
   convenience, not a ransomware defence.
 
+### H22 — On an encrypted image, the allocator's checksum B-tree is written in plaintext and read through the key
+
+*Open. Reproduced, mechanism not fully explained.* `tests/smoke.rs::smoke_m_trim_defrag_encrypted`,
+currently `#[ignore]`d, is the reproduction.
+
+An encrypted image whose data-checksum B-tree is non-empty comes back from a
+reopen with that tree unreadable. Reading the root block raw returns a valid
+node — `ERT2` magic, correct Fletcher-64 — while reading it through
+`BlockDevice::read_block` with the volume key installed returns noise. The disk
+holds plaintext; the reader decrypts it.
+
+What has been ruled out, each by measurement rather than by argument:
+
+- **Not the trim.** The block is byte-identical before and after `trim_image`.
+- **Not a lost or double allocation.** The block is marked used and holds a
+  valid node when the commit that wrote it returns.
+- **Not the fixture.** Two real defects in it were found and fixed on the way
+  here — it charged 40 blocks straight from the allocator without going through
+  the volume, and it never persisted `checksum_tree_root`. Neither was the
+  cause.
+
+Only the allocator's two physical trees are exposed. They are container
+metadata, meant to be readable without a passphrase, but their nodes are
+allocated from the general pool and therefore land above `encrypt_start`, where
+the device encrypts. Every other path keeps the key off on both sides —
+`Allocator::load` runs before the volume is unlocked and the flush is wrapped at
+the checkpoint — so the asymmetry stays invisible until something reads those
+trees after an unlock.
+
+The obvious fix is not the right one. Suspending the key around the reads
+(`take_encryption_key`, or an RAII guard over it) was tried and is wrong:
+`read_block` populates the shared block cache, so a keyless read poisons that
+entry for every subsequent keyed reader. It made `ctl::key` fail on the omap
+instead. The fix belongs at the tree's own I/O — the physical trees already
+carry a `NodeType`, so they can route through `read_block_raw` and a raw write
+and stop depending on global key state — plus a decision about images already
+written the other way.
+
+Blast radius: an encrypted image loses the ability to verify recorded data
+checksums, and fsck reports the tree as damaged. No user data is lost — the
+checksum tree is verification metadata — but fsck cannot distinguish this from
+real damage, which is its own hazard.
+
 ---
 
 ## 3. Fix list, ordered by (data at risk) / (effort)
