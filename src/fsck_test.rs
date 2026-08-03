@@ -1760,12 +1760,16 @@ fn repair_display_format() {
         orphans_freed: 5,
         refcounts_fixed: 2,
         bitmap_fixes: 0,
+        dirs_rebuilt: 1,
+        inodes_relinked: 7,
         post_repair_clean: true,
         initial_report: FsckReport::default(),
     };
     let output = format!("{}", report);
     assert!(output.contains("Orphan blocks freed:     5"));
     assert!(output.contains("Refcounts corrected:     2"));
+    assert!(output.contains("Directories rebuilt:     1"));
+    assert!(output.contains("Inodes into lost+found:  7"));
     assert!(output.contains("Post-repair fsck clean:  YES"));
 }
 

@@ -2445,6 +2445,10 @@ pub struct FsckRepairReport {
     pub refcounts_fixed: u64,
     /// Bitmap corrections for use-after-free (reachable but not allocated → marked allocated).
     pub bitmap_fixes: u64,
+    /// Directories whose B-tree was rebuilt from the entries that still read.
+    pub dirs_rebuilt: u64,
+    /// Inodes linked into /lost+found because no path reached them.
+    pub inodes_relinked: u64,
     /// Whether a post-repair fsck is clean.
     pub post_repair_clean: bool,
     /// The initial fsck report (before repairs).
@@ -2457,6 +2461,8 @@ impl std::fmt::Display for FsckRepairReport {
         writeln!(f, "Orphan blocks freed:     {}", self.orphans_freed)?;
         writeln!(f, "Refcounts corrected:     {}", self.refcounts_fixed)?;
         writeln!(f, "Bitmap fixes:            {}", self.bitmap_fixes)?;
+        writeln!(f, "Directories rebuilt:     {}", self.dirs_rebuilt)?;
+        writeln!(f, "Inodes into lost+found:  {}", self.inodes_relinked)?;
         writeln!(f, "Post-repair fsck clean:  {}", if self.post_repair_clean { "YES" } else { "NO" })?;
         Ok(())
     }
@@ -2504,9 +2510,99 @@ pub fn fsck_repair_plan(
         }
     }
 
+    // What the namespace rebuild would do. Without this the dry-run printed
+    // "No repairs needed" over a directory with a hole in it, and the operator
+    // never learned there was anything to run with --yes.
+    if let Ok(namespace) = plan_namespace(dev, sb) {
+        repair_report.dirs_rebuilt = namespace.0;
+        repair_report.inodes_relinked = namespace.1;
+    }
+
     repair_report.post_repair_clean = false; // dry-run, unknown
     repair_report.initial_report = report;
     repair_report
+}
+
+/// Count what a namespace rebuild would do, without writing anything.
+fn plan_namespace(dev: &mut BlockDevice, sb: &Superblock) -> Result<(u64, u64), String> {
+    use crate::volume::{Volume, VolumeCatalog, VolumeRecord};
+
+    let names: Vec<String> = if sb.volume_catalog_root != 0 {
+        let container_omap = crate::fuse_fs::load_container_omap(sb);
+        let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        match catalog.list(dev, &container_omap) {
+            Ok(v) => { let v: Vec<VolumeRecord> = v; v.into_iter().map(|r| r.name).collect() }
+            Err(_) => vec!["root".to_string()],
+        }
+    } else {
+        vec!["root".to_string()]
+    };
+
+    let (mut dirs, mut orphans) = (0u64, 0u64);
+    for name in names {
+        let Ok((record, omap)) = crate::fuse_fs::load_volume(dev, sb, &name, false) else { continue };
+        let vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
+        let survey = crate::relink::survey(dev, &vol, &omap, &record);
+        dirs += survey.damaged_dirs() as u64;
+        orphans += survey.orphan_roots().len() as u64;
+    }
+    Ok((dirs, orphans))
+}
+
+/// Rebuild the namespace of every volume in the image.
+///
+/// Separate from `fsck_repair` because it needs the volume and its object map
+/// in scope, which the block-level phases do not. Returns what it managed to
+/// put back; a volume that cannot be opened is noted and skipped rather than
+/// failing the whole repair, since the other volumes are still repairable.
+fn repair_namespace(
+    dev: &mut BlockDevice,
+    alloc: &mut Allocator,
+    sb: &mut Superblock,
+) -> Result<crate::relink::RelinkReport, String> {
+    use crate::relink;
+    use crate::volume::{Volume, VolumeCatalog, VolumeRecord};
+
+    let names: Vec<String> = if sb.volume_catalog_root != 0 {
+        let container_omap = crate::fuse_fs::load_container_omap(sb);
+        let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        match catalog.list(dev, &container_omap) {
+            Ok(v) => { let v: Vec<VolumeRecord> = v; v.into_iter().map(|r| r.name).collect() }
+            Err(_) => vec!["root".to_string()],
+        }
+    } else {
+        vec!["root".to_string()]
+    };
+
+    let mut total = relink::RelinkReport::default();
+    for name in names {
+        let (record, mut omap) = match crate::fuse_fs::load_volume(dev, sb, &name, false) {
+            Ok(v) => v,
+            Err(e) => {
+                total.notes.push(format!("volume '{}' not readable: {}", name, e));
+                continue;
+            }
+        };
+        let mut vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
+
+        let survey = relink::survey(dev, &vol, &omap, &record);
+        if survey.is_clean() {
+            total.notes.extend(survey.notes);
+            continue;
+        }
+
+        let report = relink::apply(dev, alloc, &mut vol, &mut omap, &survey)?;
+        total.dirs_rebuilt += report.dirs_rebuilt;
+        total.entries_recovered += report.entries_recovered;
+        total.inodes_relinked += report.inodes_relinked;
+        total.notes.extend(report.notes);
+
+        // Persist through the shared path: it updates the catalog AND the
+        // legacy superblock fields, which several commands have got wrong
+        // separately by updating only one of them.
+        crate::fuse_fs::commit_volume_state(dev, alloc, sb, &mut vol, &mut omap)?;
+    }
+    Ok(total)
 }
 
 /// Run fsck, then repair detected issues.
@@ -2542,24 +2638,15 @@ pub fn fsck_repair(
         return Ok(repair_report);
     }
 
-    // Phase 2: Repair orphan blocks (allocated but unreachable → free).
-    for addr in 0..sb.block_count {
-        let used = alloc.is_used(addr)
-            .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
-        if used && !reachable.contains(&addr) {
-            alloc.force_free(addr)
-                .map_err(|e| format!("repair: force_free orphan block {}: {}", addr, e))?;
-            repair_report.orphans_freed += 1;
-        }
-    }
-
-    // Phase 3: Repair use-after-free — a block the trees reach that the bitmap
-    // calls free. Marking it used is the safe direction: reachability comes
-    // from the committed trees, so the block IS in use, and the worst case of
-    // an over-eager fix is a leaked block a later fsck reclaims. Leaving it
-    // free is what costs data — the next allocation hands it to a second file
-    // and both are corrupted. This runs before the refcount pass so those
-    // blocks get their computed refcount rather than reserve()'s default of 1.
+    // Phase 2: Re-allocate blocks the trees reach that the bitmap calls free.
+    //
+    // This comes before anything that ALLOCATES. The namespace rebuild below
+    // asks the allocator for blocks, and the allocator hands out whatever the
+    // bitmap calls free — including, in the use-after-free case, a block a live
+    // file still holds. Marking every tree-reachable block used first means the
+    // rebuild allocates against a bitmap derived from the trees rather than one
+    // known to be wrong. Reachability comes from the committed trees, so
+    // over-marking leaks a block while under-marking costs two files.
     for addr in 0..sb.block_count {
         let used = alloc.is_used(addr)
             .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
@@ -2570,7 +2657,42 @@ pub fn fsck_repair(
         }
     }
 
-    // Phase 4: Repair refcount mismatches (update on-disk to computed value).
+    // Phase 3: Rebuild the namespace — damaged directories from the entries
+    // that still read, and every unreachable inode into /lost+found.
+    //
+    // Every write here is copy-on-write against a checkpoint that has not been
+    // committed, so a run that dies before Phase 5 leaves the image exactly as
+    // it was found.
+    let namespace = repair_namespace(dev, alloc, sb)?;
+    repair_report.dirs_rebuilt = namespace.dirs_rebuilt;
+    repair_report.inodes_relinked = namespace.inodes_relinked;
+
+    // Phase 4: Re-detect if the namespace moved. The sets from Phase 1 describe
+    // a filesystem that no longer exists: the rebuild allocated new directory
+    // trees and abandoned the damaged ones. Freeing against the stale set would
+    // reclaim the blocks the rebuild just wrote.
+    let (computed_refs, reachable) = if namespace.is_empty() {
+        (computed_refs, reachable)
+    } else {
+        let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
+        let (_r, refs, reach) = fsck_inner_with_retained(
+            dev, alloc as &Allocator, sb as &Superblock, retained.as_ref());
+        (refs, reach)
+    };
+
+    // Phase 4b: Free blocks nothing reaches — now including the abandoned
+    // directory trees the rebuild replaced.
+    for addr in 0..sb.block_count {
+        let used = alloc.is_used(addr)
+            .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
+        if used && !reachable.contains(&addr) {
+            alloc.force_free(addr)
+                .map_err(|e| format!("repair: force_free orphan block {}: {}", addr, e))?;
+            repair_report.orphans_freed += 1;
+        }
+    }
+
+    // Phase 4c: Repair refcount mismatches (update on-disk to computed value).
     for (&addr, &expected_rc) in &computed_refs {
         let actual_rc = alloc.refcount(addr)
             .map_err(|e| format!("repair: read refcount for block {}: {}", addr, e))?;

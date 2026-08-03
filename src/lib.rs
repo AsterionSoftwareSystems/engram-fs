@@ -16,6 +16,7 @@ pub mod volume;
 pub mod clone;
 pub mod fuse_fs;
 pub mod fsck;
+pub mod relink;
 pub mod rescue;
 pub mod omap;
 pub mod snapshot;

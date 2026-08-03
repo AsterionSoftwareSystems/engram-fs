@@ -1840,6 +1840,39 @@ impl Volume {
         self.save_dir_with_omap(dev, alloc, omap, &mut parent, &dir)
     }
 
+    /// Replace a directory's entries wholesale with the ones given.
+    ///
+    /// For repairing a directory whose B-tree has an unreadable node: the old
+    /// tree cannot be edited, because every insert descends through the damage,
+    /// so the only way back to a usable directory is a fresh tree holding the
+    /// entries that could still be read. The abandoned tree's blocks become
+    /// unreachable and the next fsck reclaims them.
+    ///
+    /// Nothing is lost by this that was not already lost. A lookup descends a
+    /// single path, so anything under the unreadable node was unreachable to
+    /// the mount as well; the survivors are exactly what still resolved.
+    pub fn rebuild_directory_with_omap(
+        &mut self,
+        dev: &BlockDevice,
+        alloc: &mut Allocator,
+        omap: &mut ObjectMap,
+        dir_id: InodeId,
+        entries: &[DirEntry],
+    ) -> Result<(), VolumeError> {
+        alloc.ensure_available(BTREE_WRITE_OVERHEAD * (entries.len() as u64 + 1))?;
+
+        let mut inode = self.get_inode_with_omap(dev, omap, dir_id)?;
+        if !inode.is_dir() {
+            return Err(VolumeError::TypeMismatch { id: dir_id, expected: "directory" });
+        }
+
+        let mut dir = Directory::new();
+        for e in entries {
+            dir.add_entry_with_omap(dev, alloc, omap, &e.name, e.inode_id, e.entry_type)?;
+        }
+        self.save_dir_with_omap(dev, alloc, omap, &mut inode, &dir)
+    }
+
     /// Look up a directory entry, resolving through omap.
     pub fn lookup_dir_entry_with_omap(
         &self,

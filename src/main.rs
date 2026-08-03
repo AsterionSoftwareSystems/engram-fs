@@ -1279,7 +1279,10 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
         eprintln!("Orphan blocks to free:     {}", plan.orphans_freed);
         eprintln!("Refcounts to correct:      {}", plan.refcounts_fixed);
         eprintln!("Bitmap blocks to re-allocate: {} (reachable but marked free)", plan.bitmap_fixes);
-        if plan.orphans_freed == 0 && plan.refcounts_fixed == 0 && plan.bitmap_fixes == 0 {
+        eprintln!("Directories to rebuild:     {} (from the entries that still read)", plan.dirs_rebuilt);
+        eprintln!("Inodes to link to lost+found: {}", plan.inodes_relinked);
+        if plan.orphans_freed == 0 && plan.refcounts_fixed == 0 && plan.bitmap_fixes == 0
+            && plan.dirs_rebuilt == 0 && plan.inodes_relinked == 0 {
             eprintln!("\nNo repairs needed.");
         } else {
             eprintln!("\nRe-run with --repair --yes to apply fixes.");
