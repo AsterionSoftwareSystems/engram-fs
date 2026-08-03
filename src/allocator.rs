@@ -178,6 +178,15 @@ pub struct Allocator {
     /// Blocks freed in the PREVIOUS transaction, held one generation longer so
     /// the previous checkpoint stays readable — see `end_transaction`.
     deferred_prev: Vec<BlockAddress>,
+    /// The chunk `alloc()` is currently filling.
+    ///
+    /// Without it, every single-block allocation re-picked the globally
+    /// emptiest chunk, so consecutive blocks of one sequential write landed in
+    /// different chunks and `merge_all_extents` had nothing adjacent to merge —
+    /// a 16 MiB file became ~4000 one-block extents. Staying in one chunk until
+    /// it is exhausted makes those allocations contiguous, which is what lets
+    /// them collapse into a single extent.
+    current_chunk: Option<usize>,
 }
 
 impl Allocator {
@@ -200,6 +209,7 @@ impl Allocator {
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
+            current_chunk: None,
         }
     }
 
@@ -310,6 +320,7 @@ impl Allocator {
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
+            current_chunk: None,
         })
     }
 
@@ -490,7 +501,15 @@ impl Allocator {
     /// only that chunk's bitmap block.
     pub fn alloc(&mut self) -> Result<BlockAddress, AllocatorError> {
         // Try chunk-based allocation first.
-        if let Some(chunk_idx) = self.spaceherd.best_chunk() {
+        // Keep filling the chunk we are already in, and only look for the
+        // emptiest one when it runs out. Re-picking on every call scattered
+        // sequential allocations across chunks, which is what turned large
+        // files into thousands of one-block extents.
+        let candidate = self.current_chunk
+            .filter(|&i| i < self.spaceherd.len() && self.spaceherd.chunk(i).free_count > 0)
+            .or_else(|| self.spaceherd.best_chunk());
+
+        if let Some(chunk_idx) = candidate {
             let chunk = *self.spaceherd.chunk(chunk_idx);
             if let Some(addr) = self.bitmap.alloc_in_chunk(
                 chunk.addr,
@@ -502,8 +521,12 @@ impl Allocator {
                 self.spaceherd.update_free_count(chunk_idx, -1);
                 let local_offset = (addr - chunk.addr) as u32;
                 self.spaceherd.update_alloc_hint(chunk_idx, (local_offset + 1) % chunk.block_count);
+                self.current_chunk = Some(chunk_idx);
                 return Ok(addr);
             }
+            // Free count said there was room and the bitmap disagreed; stop
+            // trusting this chunk and fall through to the global scan.
+            self.current_chunk = None;
         }
         // Fallback to global bitmap scan (should be rare).
         let addr = self.bitmap.alloc()?;

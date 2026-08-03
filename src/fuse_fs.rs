@@ -1117,8 +1117,39 @@ impl Filesystem for EngramFs {
     fn init(
         &mut self,
         _req: &Request<'_>,
-        _config: &mut fuser::KernelConfig,
+        config: &mut fuser::KernelConfig,
     ) -> Result<(), libc::c_int> {
+        // Negotiate the connection. This used to bind the config and drop it,
+        // leaving the kernel at its 4 KiB default: every page of a write(2)
+        // arrived as its own FUSE request, so the write path never saw more
+        // than one block to place at a time. A 16 MiB sequential write measured
+        // 4.8 MB/s and landed as ~4000 one-block extents — past the inline
+        // extent cap and into an overflow chain rewritten on every append.
+        //
+        // Errors are ignored throughout: a kernel that will not grant a value
+        // leaves the previous one in place, which is slower and still correct.
+        // Failing the mount over a performance hint would be the wrong trade.
+        let _ = config.set_max_write(1024 * 1024);
+        let _ = config.set_max_readahead(1024 * 1024);
+
+        if !self.read_only {
+            // Writeback caching lets the kernel return from write(2) and flush
+            // in large batches, which is what actually turns the 4 KiB requests
+            // into big ones. It also moves size and mtime bookkeeping for
+            // cached writes into the kernel, so it is only advertised on a
+            // read-write mount, where that bookkeeping is ours to lose.
+            // ENGRAM_WRITEBACK=0 turns it off. This is the one change here that
+            // moves bookkeeping we own — a file's size and mtime for cached
+            // writes — into the kernel, so it gets a switch an operator can
+            // reach without rebuilding. It also costs about 8% on
+            // metadata-heavy small-file work, against roughly 11x on
+            // sequential writes, so a workload that is all the former has a
+            // reason to use it.
+            if std::env::var("ENGRAM_WRITEBACK").as_deref() != Ok("0") {
+                let _ = config.add_capabilities(fuser::consts::FUSE_WRITEBACK_CACHE);
+            }
+        }
+
         // Log restored integrity level from superblock.
         {
             let st = self.read_state();

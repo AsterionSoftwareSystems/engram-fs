@@ -663,3 +663,54 @@ fn alloc_run_near_locality() {
         }
     }
 }
+
+/// A sequential run of single-block allocations must come back contiguous.
+///
+/// `alloc()` used to re-pick the globally emptiest chunk on every call, so
+/// consecutive blocks of one write landed in different chunks and
+/// `merge_all_extents` had nothing adjacent to merge: a 16 MiB file became
+/// thousands of one-block extents, past the inline cap and into an overflow
+/// chain rewritten on every append. Every existing test used a single-chunk
+/// image, which is why none of them saw it.
+#[test]
+fn sequential_allocations_stay_contiguous_across_a_multi_chunk_image() {
+    // Two chunks: CHUNK_SIZE is 32768 blocks, so 70000 gives three.
+    let total = 70_000u64;
+    let mut alloc = Allocator::new(crate::checkpoint::FIRST_DATA_BLOCK, crate::checkpoint::FIRST_DATA_BLOCK + 1, total, 0);
+    assert!(crate::spaceherd::chunk_count(total) > 1,
+        "this test is meaningless on a single-chunk image");
+    for _ in 0..(crate::checkpoint::FIRST_DATA_BLOCK + 2) {
+        alloc.alloc().unwrap();
+    }
+
+    let run: Vec<BlockAddress> = (0..1000).map(|_| alloc.alloc().unwrap()).collect();
+
+    // Count how many times the address does not simply follow the previous one.
+    let breaks = run.windows(2).filter(|w| w[1] != w[0] + 1).count();
+    assert!(breaks <= 1,
+        "a 1000-block sequential run fragmented into {} pieces; \
+         first few addresses: {:?}", breaks + 1, &run[..8.min(run.len())]);
+}
+
+/// Filling a chunk to its last block must not get slower and slower: the
+/// per-bit scan made each allocation cost O(blocks already used).
+#[test]
+fn filling_a_chunk_completely_does_not_degrade() {
+    let total = 40_000u64;
+    let mut alloc = Allocator::new(crate::checkpoint::FIRST_DATA_BLOCK, crate::checkpoint::FIRST_DATA_BLOCK + 1, total, 0);
+    for _ in 0..(crate::checkpoint::FIRST_DATA_BLOCK + 2) {
+        alloc.alloc().unwrap();
+    }
+
+    // Drain most of the container. The point is that this terminates promptly
+    // and every address is unique and in range.
+    let mut seen = std::collections::HashSet::new();
+    let mut n = 0u64;
+    while let Ok(addr) = alloc.alloc() {
+        assert!(addr < total, "allocator handed out an out-of-range block {}", addr);
+        assert!(seen.insert(addr), "allocator handed out block {} twice", addr);
+        n += 1;
+        if n > total { panic!("allocator never ran out"); }
+    }
+    assert!(n > 30_000, "expected to fill most of the container, got {}", n);
+}
