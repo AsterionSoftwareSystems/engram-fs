@@ -79,6 +79,7 @@ Ordered by what they cost you.
 | H10 | Two slots claiming one sequence: the lower slot index won | A stale or forged slot decided which roots got mounted | The canonical slot (`slot_for_seq`) wins the tie | `recover_prefers_canonical_slot_on_duplicate_seq` |
 | H12 | Torn refcount B-tree root | Allocator refused to load — no mount, fsck, repair or rollback | Load failure rebuilds from the bitmap; `fsck --repair` returns the image to CLEAN with data intact | verified: torn root → repair → CLEAN, file checksums match |
 | H20 | Interrupted rollback left live metadata marked free, and repair called it "NOT auto-repairable" | Latent overwrite hazard with no fix path | Same repair as H9 — reachability from the committed trees is authoritative | `repair_reallocates_reachable_blocks_the_bitmap_lost` |
+| H14 | All 64 ring slots destroyed — 256 KiB at the front of the image | Total loss, though every byte of user data survived | `engram-fs rescue` reconstructs from the allocation bitmap, which outlives the superblock, and copies files out. 8/8 byte-exact on the graded fixture | `recovers_files_from_an_image_with_no_valid_checkpoint`, `a_catalog_leaf_sitting_in_file_data_is_not_a_volume` |
 | H15 | Recovery stored root CRC32Cs on every commit and never checked them | A slot with corrupt roots was accepted as valid | `verify_slot_roots` | `checkpoint_test` suite |
 | H8 | Stale lock file with a recycled PID | All access denied | Liveness check plus one removal-and-retry | `fuse_fs` lock tests |
 | — | Cross-volume `move` left the legacy superblock fields on the pre-move roots | fsck reported use-after-free; a legacy reader would follow freed blocks | Legacy fields refreshed for volume 1 after the move | verified: fsck CLEAN after move |
@@ -89,8 +90,7 @@ Ordered by what they cost you.
 | # | Harm | Class | Why it is still open |
 |---|------|-------|----------------------|
 | H6 | `syncfs(2)` and bare `sync(1)` return 0 having committed nothing | Durability lie | fuser has no `syncfs` support, so the kernel answers `FUSE_SYNCFS` with ENOSYS and returns success to the application regardless of what we do. **Mitigated**: commits now follow the write burst by about a second, so a file written and `syncfs`'d survives a `kill -9` two seconds later — it did not before. Closing it properly means patching fuser. **`fsync(fd)` and `sync <mountpoint>` are honoured and are the durability barriers.** |
-| H14 | All 64 ring slots destroyed | Unrecoverable | 256 KiB of damage at the start of the image is terminal even though every byte of user data survives. There is no superblock-rebuild or scavenge tool. This is the largest remaining data-at-risk item: the realistic trigger is malware or a stray `dd` zeroing the first megabyte. |
-| H13 | Torn directory B-tree leaf | Data loss, high | The inodes and their data are intact but unreachable; there is no rebuild-directory-from-inodes path, and `fsck --repair` correctly reports it cannot help. |
+| H13 | Torn directory B-tree leaf | Data loss, **reduced** | The live filesystem still cannot reach the subtree and `fsck --repair` correctly reports it cannot help. `engram-fs rescue` now recovers the *contents*: with the ring gone and a directory leaf destroyed, 7 of 8 files come back byte-exact under their real paths and the eighth lands in `lost+found/` under its inode number, byte-identical. What is lost is the name, not the data. |
 | H18 | A received `DIR_ENTRY` can form a directory cycle; fsck reports CLEAN | Silent wrong | No ancestry check on link (`sendrecv.rs`). Bounded by H4's fix — a stream can now only do this within what it created — but still wrong. |
 | H19 | Online defrag reports "defragged N of N files" regardless of outcome | Silent wrong, low | Status is not derived from per-inode results. Cosmetic: no data is at risk. |
 
@@ -112,8 +112,8 @@ Ordered by what they cost you.
 
 | # | Fix | Sketch |
 |---|-----|--------|
-| F1 | **A scavenge tool** | The single largest remaining exposure (H14, and it softens H13). A read-only scavenger that scans for B-tree nodes with valid Fletcher-64, identifies inode-tree and omap roots, and extracts files to a directory converts total loss into partial recovery. Recovering the *data* matters more than resurrecting the image. |
-| F2 | **Rebuild-directory-from-inodes** | H13 loses a whole subtree to one torn leaf while every inode and data block survives. The inode tree already has the entries; the directory tree is the redundant copy. |
+| F1 | ~~A scavenge tool~~ | **Shipped** as `engram-fs rescue`. Not the scan that was sketched here: a blind sweep finds mostly superseded CoW generations (37 nodes on a fresh image, 7 of them current) and would write empty files under correct names. The allocation bitmap outlives the superblock and is the liveness oracle, so the tool reconstructs through it and descends the real trees. It refuses rather than guesses when that oracle is gone. |
+| F2 | **Rebuild-directory-from-inodes** | Still worth doing for the live filesystem: `rescue` recovers a torn subtree's contents into `lost+found/`, but the mounted image still cannot see them. The inode tree already has the entries; the directory tree is the redundant copy. |
 | F3 | **Honour `syncfs(2)`** | Requires `FUSE_SYNCFS` support in fuser. Until then the mitigation above holds and the limitation is stated. |
 | F4 | **Reject received `DIR_ENTRY` records that form a cycle** | Ancestry walk before linking. |
 | F5 | **Per-inode outcomes in the online-defrag status** | Report what happened rather than the file count. |
@@ -158,6 +158,25 @@ anything, so bit rot and tampering are invisible and propagate into backups.
   delete authority is scoped to the stream's base snapshot, but the stream can
   still create and overwrite. Check `deletes_refused` in the output: a non-zero
   count means the stream asked for something it was not entitled to.
+
+### When no checkpoint will open
+
+If `fsck` reports "no valid checkpoint found in ring buffer", stop writing to
+the image and run:
+
+    engram-fs rescue <image> <outdir> --report-only
+
+It never writes to the image, so it is safe to run first. If it reports files,
+re-run without `--report-only` to copy them into `<outdir>/recovered/`, and read
+`<outdir>/MANIFEST.tsv` before trusting anything: `OK` means the header verified
+and, on a `--checksum-all` image, that every block matched its recorded
+checksum. `CORRUPT` means a block failed one. `PARTIAL` means part of the file
+had no storage behind it and reads as zeros.
+
+A refusal is a real answer, not a failure to try. "The allocation bitmap is
+destroyed" means nothing in the image can be told apart from a superseded copy
+of itself, and any extraction would produce files with the right names and the
+wrong contents.
 
 ### After a crash
 
