@@ -194,6 +194,7 @@ fn fsck_clean_with_snapshots() {
         next_inode_id: 2,
         used_blocks: 2,
         volume_id: 1,
+        locked: 0,
     };
     let mut container_omap = ObjectMap::new(OID_FIRST);
     catalog.insert(&mut dev, &mut alloc, &mut container_omap, &rec).unwrap();

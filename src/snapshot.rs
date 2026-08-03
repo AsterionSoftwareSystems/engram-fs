@@ -165,8 +165,18 @@ pub struct SnapshotRecord {
     pub next_inode_id: u64,
     /// Volume used blocks at snapshot time.
     pub used_blocks: u64,
-    /// ID of the volume this snapshot belongs to (0 or missing → defaults to 1).
+    /// ID of the volume this volume belongs to (0 or missing → defaults to 1).
     pub volume_id: u64,
+    /// Non-zero when this snapshot is pinned against deletion.
+    ///
+    /// A guard rail, not a control: the permission needed to authorise a
+    /// deletion is the same permission needed to clear this field, and anyone
+    /// who can write to the image file can clear it with `dd`. What it does
+    /// buy is protection from the deletions that happen without anyone
+    /// deciding — the mount prunes its own auto-snapshots, oldest first, with
+    /// no confirmation — and from the wrong name typed after `--yes`.
+    /// See docs/SECURITY.md.
+    pub locked: u64,
 }
 
 impl SnapshotRecord {
@@ -174,10 +184,13 @@ impl SnapshotRecord {
     ///
     /// Layout: name_len(u16) + name(bytes) + created(u64) + omap_root(u64)
     ///       + volume_root(u64) + next_oid(u64) + next_inode_id(u64)
-    ///       + used_blocks(u64) + volume_id(u64)
+    ///       + used_blocks(u64) + volume_id(u64) + locked(u64)
+    ///
+    /// `locked` is appended, so a record written before it existed simply ends
+    /// early and reads back unlocked.
     pub fn to_bytes(&self) -> Vec<u8> {
         let name_bytes = self.name.as_bytes();
-        let total = 2 + name_bytes.len() + 7 * 8; // 7 u64 fields
+        let total = 2 + name_bytes.len() + 8 * 8; // 8 u64 fields
         let mut buf = vec![0u8; total];
         let mut pos = 0;
 
@@ -198,6 +211,8 @@ impl SnapshotRecord {
         buf[pos..pos + 8].copy_from_slice(&self.used_blocks.to_le_bytes());
         pos += 8;
         buf[pos..pos + 8].copy_from_slice(&self.volume_id.to_le_bytes());
+        pos += 8;
+        buf[pos..pos + 8].copy_from_slice(&self.locked.to_le_bytes());
         buf
     }
 
@@ -229,14 +244,20 @@ impl SnapshotRecord {
 
         // New field (v7+): volume_id. Default to 1 for old records.
         let volume_id = if pos + 8 <= data.len() {
-            read_u64(data, pos)
+            let v = read_u64(data, pos);
+            pos += 8;
+            v
         } else {
             1 // legacy: single-volume mode, default to volume 1
         };
+        // Appended after the format shipped: a record written before it
+        // existed ends here and reads back unlocked, which is the right
+        // default for every snapshot that predates the field.
+        let locked = if pos + 8 <= data.len() { read_u64(data, pos) } else { 0 };
 
         Ok(SnapshotRecord {
             name, created, omap_root, volume_root, next_oid, next_inode_id,
-            used_blocks, volume_id,
+            used_blocks, volume_id, locked,
         })
     }
 }
@@ -328,6 +349,7 @@ pub fn snapshot_create(
         next_inode_id: sb.next_inode_id,
         used_blocks: sb.used_blocks,
         volume_id,
+        locked: 0,
     };
     catalog.insert(dev, alloc, container_omap, &record)?;
     Ok(record)
@@ -480,6 +502,29 @@ pub struct SnapshotDeleteReport {
     pub total_blocks_freed: u64,
 }
 
+/// Pin a snapshot against deletion, or release the pin.
+///
+/// The lock lives in the snapshot record, so it survives unmount and travels
+/// with the image. It stops the deletions that happen without anyone deciding —
+/// the mount prunes its own auto-snapshots oldest-first with no confirmation —
+/// and the wrong name typed after `--yes`. It is not a security boundary:
+/// clearing the field needs exactly the write access that deleting the snapshot
+/// needs. See docs/SECURITY.md.
+pub fn snapshot_set_lock(
+    dev: &BlockDevice,
+    alloc: &mut Allocator,
+    catalog: &mut SnapshotCatalog,
+    container_omap: &mut ObjectMap,
+    name: &str,
+    locked: bool,
+) -> Result<(), SnapshotError> {
+    let mut record = catalog.lookup(dev, container_omap, name)?;
+    record.locked = if locked { 1 } else { 0 };
+    catalog.delete(dev, alloc, container_omap, name)?;
+    catalog.insert(dev, alloc, container_omap, &record)?;
+    Ok(())
+}
+
 /// Delete a snapshot and reclaim exclusive space.
 ///
 /// Inverse of snapshot_create: unref_block() on every block that was
@@ -492,6 +537,17 @@ pub fn snapshot_delete(
     container_omap: &mut ObjectMap,
     name: &str,
 ) -> Result<SnapshotDeleteReport, SnapshotError> {
+    // The one chokepoint. Every delete path — the CLI, engramctl, and the
+    // mount's own auto-pruning — comes through here, so the check belongs here
+    // rather than in each caller, where the next caller would forget it.
+    if let Ok(existing) = catalog.lookup(dev, container_omap, name) {
+        if existing.locked != 0 {
+            return Err(SnapshotError::Format(format!(
+                "snapshot '{}' is locked against deletion; unlock it first with \
+                 `engram-fs snapshot unlock {}`", name, name)));
+        }
+    }
+
     // Remove record from catalog first
     let record = catalog.delete(dev, alloc, container_omap, name)?;
 

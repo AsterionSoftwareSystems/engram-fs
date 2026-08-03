@@ -17,7 +17,9 @@ fn usage() {
     eprintln!("  engram-fs snapshot create     <image> <name> [--volume <vol>] Create a snapshot");
     eprintln!("  engram-fs snapshot list       <image> [--volume <vol>]        List snapshots");
     eprintln!("  engram-fs snapshot delete     <image> <name> --dry-run|--yes  Delete a snapshot (destructive)");
-    eprintln!("  engram-fs snapshot space      <image> <name>                  Show exclusive space");
+    eprintln!("  engram-fs snapshot space      <image> <name>                  Show exclusive space
+  engram-fs snapshot lock       <image> <name>                  Pin a snapshot against deletion
+  engram-fs snapshot unlock     <image> <name>                  Release the pin");
     eprintln!("  engram-fs mount-snap          <image> <mp> <name>             Mount snapshot read-only");
     eprintln!("  engram-fs clone               <image> <src> <dest>            Clone file or directory");
     eprintln!("  engram-fs diff                 <image> --from <snap_a> --to <snap_b|live> [--passphrase P]");
@@ -82,7 +84,8 @@ fn mutating_target(args: &[String]) -> Option<&str> {
         "snapshot" | "volume" | "checkpoint" => {
             let sub = args.get(2)?.as_str();
             let mutating = matches!(sub,
-                "create" | "delete" | "rollback" | "rename" | "set-quota" | "set-reserve");
+                "create" | "delete" | "rollback" | "rename" | "set-quota" | "set-reserve"
+                | "lock" | "unlock");
             if mutating { image_at(3) } else { None }
         }
         _ => None,
@@ -478,6 +481,21 @@ fn main() {
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!("snapshot delete failed: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                }
+                "lock" | "unlock" => {
+                    if args.len() != 5 {
+                        eprintln!("Error: snapshot {} requires <image> <name>", args[2]);
+                        usage();
+                        process::exit(1);
+                    }
+                    let want = args[2] == "lock";
+                    match run_snapshot_lock(&args[3], &args[4], want) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("snapshot {} failed: {}", args[2], e);
                             process::exit(1);
                         }
                     }
@@ -1709,6 +1727,41 @@ fn run_snapshot_list(image: &str, volume_filter: Option<&str>) -> Result<(), Str
 /// Delete a snapshot, or with `dry_run` report what it holds without touching
 /// the image. The dry-run path only reads: it resolves the record and asks for
 /// the snapshot's exclusive space, which is exactly what deletion would free.
+/// Pin a snapshot against deletion, or release the pin.
+fn run_snapshot_lock(image: &str, name: &str, locked: bool) -> Result<(), String> {
+    use engram_fs::snapshot::{SnapshotCatalog, snapshot_set_lock};
+    use engram_fs::checkpoint::checkpoint_commit;
+
+    let (mut dev, mut alloc, mut sb) = open_image(image)?;
+    if sb.snapshot_catalog_root == 0 {
+        return Err("this image has no snapshots".into());
+    }
+    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+
+    snapshot_set_lock(&dev, &mut alloc, &mut catalog, &mut container_omap, name, locked)
+        .map_err(|e| format!("{}", e))?;
+
+    container_omap.flush(&dev, &mut alloc)
+        .map_err(|e| format!("flush container omap: {}", e))?;
+    sb.container_omap_root = container_omap.root();
+    sb.container_omap_next_oid = container_omap.next_oid();
+    sb.snapshot_catalog_root = catalog.root();
+    alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
+    sb.refcount_tree_root = alloc.refcount_tree_root();
+    sb.checksum_tree_root = alloc.checksum_tree_root();
+    checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
+
+    if locked {
+        eprintln!("Snapshot '{}' is locked against deletion.", name);
+        eprintln!("This stops accidental and automatic deletion. It is not a security \
+                   boundary: clearing it needs the same write access that deleting it needs.");
+    } else {
+        eprintln!("Snapshot '{}' is unlocked.", name);
+    }
+    Ok(())
+}
+
 fn run_snapshot_delete(image: &str, name: &str, dry_run: bool) -> Result<(), String> {
     use engram_fs::snapshot::{SnapshotCatalog, snapshot_delete, snapshot_exclusive_space};
     use engram_fs::checkpoint::checkpoint_commit;
@@ -1810,6 +1863,7 @@ fn run_diff(
             next_inode_id: record.next_inode_id,
             used_blocks: record.used_blocks,
             volume_id: record.volume_id,
+            locked: 0,
         }
     } else {
         catalog.lookup(&dev, &container_omap, to_name)

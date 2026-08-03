@@ -400,3 +400,19 @@ rollback is fully solved.
   (`cow::*_encrypted`), since XTS ciphertext is bound to its block address.
 - Data checksums were moved out of band, fixing an earlier bug where the CRC32C
   footer overwrote user bytes `[4092..4096]`.
+
+## Snapshot locks are a guard rail, not a control
+
+`engram-fs snapshot lock <image> <name>` sets a flag in the snapshot record
+that every deletion path checks. It closes a real gap: a mounted filesystem
+prunes its own auto-snapshots oldest-first, with no confirmation and no way to
+keep one, and `--yes` with the wrong name deletes immediately.
+
+It is not a defence against an attacker. Clearing the flag requires exactly the
+write access that deleting the snapshot requires, and anyone who can write to
+the image file can clear it with `dd` — the same as every other structure in
+the image, which this document already states carries no MAC. `checkpoint
+rollback` also discards snapshots wholesale without consulting the flag.
+
+If the goal is resistance to ransomware rather than to accident, no in-image
+flag can supply it. Replicate to a destination the attacker does not control.

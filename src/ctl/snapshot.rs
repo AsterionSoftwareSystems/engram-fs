@@ -881,6 +881,7 @@ fn live_record(image: &Image, record: &VolumeRecord) -> SnapshotRecord {
         next_inode_id: record.next_inode_id,
         used_blocks: record.used_blocks,
         volume_id: record.volume_id,
+        locked: 0,
     }
 }
 

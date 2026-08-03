@@ -224,6 +224,7 @@ fn crash_partial_snapshot_detected_by_fsck() {
         next_inode_id: 0,
         used_blocks: 0,
         volume_id: 999,             // non-existent volume
+        locked: 0,
     };
     let mut container_omap = ObjectMap::new(OID_FIRST);
     catalog.insert(&mut dev, &mut alloc, &mut container_omap, &bogus_snap).unwrap();

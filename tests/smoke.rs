@@ -2007,6 +2007,7 @@ fn smoke_q_snapshot_diff() {
         next_inode_id: vol.record.next_inode_id,
         used_blocks: vol.used_blocks(),
         volume_id: 1,
+        locked: 0,
     };
     let live_entries = snapshot_diff(&dev, &rec_snap1, &live_record).unwrap();
     assert_eq!(live_entries.len(), 3,

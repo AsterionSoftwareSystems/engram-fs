@@ -31,7 +31,7 @@ pub const SUPERBLOCK_VERSION: u32 = 8;
 /// Sub-version this build writes: 0 = "8", 1 = "8a" ... 9 = "8i".
 /// Bumped whenever the on-disk layout gains a field; readers use it to tell a
 /// newer image apart from a corrupt one.
-pub const CURRENT_SUB_VERSION: u8 = 9;
+pub const CURRENT_SUB_VERSION: u8 = 10;
 const SUPERBLOCK_ADDR: BlockAddress = 0;
 
 // ── Errors ──────────────────────────────────────────────────────────

@@ -30,7 +30,7 @@ fn make_record(name: &str) -> SnapshotRecord {
         next_inode_id: 64,
         used_blocks: 10,
         volume_id: 1,
-    }
+        locked: 0,}
 }
 
 // ── SnapshotRecord serialization ──────────────────────────────────
@@ -63,9 +63,12 @@ fn snapshot_record_long_name() {
 fn snapshot_record_truncated_fails() {
     let rec = make_record("snap1");
     let bytes = rec.to_bytes();
-    // Truncate: cut off 16 bytes (volume_id + used_blocks) — truly truncated.
-    // Removing only 8 bytes (volume_id) is OK due to backward compat.
-    let short = &bytes[..bytes.len() - 16];
+    // The tail fields are appended and optional: dropping `locked`, or
+    // `locked` and `volume_id`, is how an older writer left the record and must
+    // still parse. Cutting into `used_blocks` is real truncation.
+    assert!(SnapshotRecord::from_bytes(&bytes[..bytes.len() - 8]).is_ok());
+    assert!(SnapshotRecord::from_bytes(&bytes[..bytes.len() - 16]).is_ok());
+    let short = &bytes[..bytes.len() - 24];
     assert!(SnapshotRecord::from_bytes(short).is_err());
     // Very short
     assert!(SnapshotRecord::from_bytes(&[0u8; 1]).is_err());
@@ -585,6 +588,7 @@ fn snapshot_record_roundtrip_with_volume_id() {
         next_inode_id: 64,
         used_blocks: 10,
         volume_id: 7,
+        locked: 0,
     };
     let bytes = rec.to_bytes();
     let restored = SnapshotRecord::from_bytes(&bytes).unwrap();
@@ -606,6 +610,7 @@ fn snapshot_record_backward_compat_volume_id() {
         next_inode_id: 64,
         used_blocks: 10,
         volume_id: 1,
+        locked: 0,
     };
     let full_bytes = rec.to_bytes();
     // Strip the last 8 bytes (volume_id) to simulate old format.
@@ -649,6 +654,7 @@ fn snapshot_open_uses_volume_id() {
         next_inode_id: 64,
         used_blocks: 10,
         volume_id: 5,
+        locked: 0,
     };
     let (_omap, vol) = snapshot_open(&rec, 0);
     assert_eq!(vol.volume_id(), 5, "snapshot_open must use record.volume_id");
@@ -808,4 +814,72 @@ fn snapshot_diff_added_and_deleted() {
     for w in diff.windows(2) {
         assert!(w[0].inode_id < w[1].inode_id, "output must be sorted by inode_id");
     }
+}
+
+/// A pinned snapshot must survive every deletion path, including the one that
+/// runs without anyone deciding: a mounted filesystem prunes its own
+/// auto-snapshots oldest-first, with no confirmation, and there was no way to
+/// keep one.
+#[test]
+fn a_locked_snapshot_cannot_be_deleted_until_it_is_unlocked() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("locked.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
+    crate::fuse_fs::populate_test_data(img).unwrap();
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let mut sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = crate::allocator::Allocator::load(
+        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    let mut container_omap = crate::fuse_fs::load_container_omap(&sb);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let vol = crate::volume::Volume::open_versioned(record, sb.sampling_factor);
+    sb.volume_root = vol.inode_tree_root();
+
+    let mut catalog = if sb.snapshot_catalog_root != 0 {
+        SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+    } else {
+        SnapshotCatalog::new()
+    };
+    snapshot_create(&dev, &mut alloc, &mut omap, &sb, &mut catalog,
+                    &mut container_omap, "keepme", 1).unwrap();
+    sb.snapshot_catalog_root = catalog.root();
+
+    // Unlocked: deletable, so the test is not passing for the wrong reason.
+    assert!(catalog.lookup(&dev, &container_omap, "keepme").unwrap().locked == 0);
+
+    snapshot_set_lock(&dev, &mut alloc, &mut catalog, &mut container_omap, "keepme", true).unwrap();
+    assert_eq!(catalog.lookup(&dev, &container_omap, "keepme").unwrap().locked, 1);
+
+    let err = snapshot_delete(&dev, &mut alloc, &mut catalog, &mut container_omap, "keepme")
+        .expect_err("a locked snapshot was deleted");
+    assert!(format!("{}", err).contains("locked"), "unexpected error: {}", err);
+    assert!(catalog.lookup(&dev, &container_omap, "keepme").is_ok(),
+        "the failed delete removed it anyway");
+
+    snapshot_set_lock(&dev, &mut alloc, &mut catalog, &mut container_omap, "keepme", false).unwrap();
+    snapshot_delete(&dev, &mut alloc, &mut catalog, &mut container_omap, "keepme").unwrap();
+    assert!(catalog.lookup(&dev, &container_omap, "keepme").is_err());
+}
+
+/// The field was appended, so a record written before it existed reads back
+/// unlocked rather than failing to parse.
+#[test]
+fn a_record_written_without_the_lock_field_reads_back_unlocked() {
+    let full = SnapshotRecord {
+        name: "s".to_string(), created: 7, omap_root: 8, volume_root: 9,
+        next_oid: 10, next_inode_id: 11, used_blocks: 12, volume_id: 1, locked: 1,
+    };
+    let bytes = full.to_bytes();
+    let round = SnapshotRecord::from_bytes(&bytes).unwrap();
+    assert_eq!(round.locked, 1);
+
+    // Truncate the appended field, the way an older writer left it.
+    let legacy = &bytes[..bytes.len() - 8];
+    let old = SnapshotRecord::from_bytes(legacy).unwrap();
+    assert_eq!(old.locked, 0, "a pre-lock record must read back unlocked");
+    assert_eq!(old.volume_id, 1);
+    assert_eq!(old.used_blocks, 12);
 }
