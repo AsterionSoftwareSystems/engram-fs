@@ -204,7 +204,7 @@ fn holes_read_back_as_zeros_not_as_block_zero() {
     inode.size = 2 * BLOCK_SIZE as u64;
     inode.extents = vec![crate::inode::Extent { start: 0, count: 2 }];
 
-    let (bytes, note) = read_file(&dev, &inode, None);
+    let (bytes, note) = read_file(&dev, &inode, None, &RecordedChecksums { by_block: Default::default() }, &mut Verification::default());
     assert_eq!(bytes.len(), 2 * BLOCK_SIZE);
     assert!(bytes.iter().all(|&b| b == 0), "a hole produced non-zero bytes");
     assert!(note.is_none(), "a fully covered sparse file is not partial: {:?}", note);
@@ -222,7 +222,7 @@ fn an_absurd_hole_is_clamped_to_the_files_own_size() {
     inode.size = 100;
     inode.extents = vec![crate::inode::Extent { start: 0, count: u64::MAX / BLOCK_SIZE as u64 }];
 
-    let (bytes, _) = read_file(&dev, &inode, None);
+    let (bytes, _) = read_file(&dev, &inode, None, &RecordedChecksums { by_block: Default::default() }, &mut Verification::default());
     assert_eq!(bytes.len(), 100);
 }
 
@@ -239,8 +239,61 @@ fn an_out_of_range_extent_is_reported_not_silently_zeroed() {
     inode.size = 4 * BLOCK_SIZE as u64;
     inode.extents = vec![crate::inode::Extent { start: 190, count: 50 }];
 
-    let (bytes, note) = read_file(&dev, &inode, None);
+    let (bytes, note) = read_file(&dev, &inode, None, &RecordedChecksums { by_block: Default::default() }, &mut Verification::default());
     assert_eq!(bytes.len(), 4 * BLOCK_SIZE);
     let note = note.expect("a damaged extent must be reported");
     assert!(note.starts_with("TRUNCATED"), "unexpected note: {}", note);
+}
+
+/// The checksum B-tree and the refcount B-tree are indistinguishable by shape,
+/// so the checksum tree is identified by asking a leaf to prove itself: its
+/// values are the CRC32Cs of the blocks it names. That recovers, from a
+/// superblock-less image, the only bit-level evidence about file *content* —
+/// and with it the ability to say which recovered files are trustworthy.
+#[test]
+fn recorded_checksums_are_recovered_and_catch_tampering() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("summed.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs_checksummed(img, 4000).unwrap();
+    crate::fuse_fs::populate_test_data(img).unwrap();
+
+    // Flip a byte inside multiblock.bin's data, then destroy the ring.
+    let dev = BlockDevice::open(&path).unwrap();
+    let mut victim = None;
+    for addr in 0..dev.block_count() {
+        let mut buf = zero_block();
+        if dev.read_block(addr, &mut buf).is_err() { continue }
+        // multiblock.bin is a 0,1,2,… ramp: its first data block starts at 0.
+        if buf[0] == 0 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3 && buf[300] == 44 {
+            victim = Some((addr, buf));
+            break;
+        }
+    }
+    let (victim_addr, mut buf) = victim.expect("multiblock.bin data block not found");
+    buf[100] ^= 0xFF;
+    dev.write_block(victim_addr, &buf).unwrap();
+    let zero = zero_block();
+    for slot in 0..crate::checkpoint::CHECKPOINT_AREA_BLOCKS {
+        dev.write_block(slot, &zero).unwrap();
+    }
+    dev.sync().unwrap();
+    drop(dev);
+
+    let out = dir.path().join("out");
+    let report = rescue(&path, &out, &RescueOptions::default()).unwrap();
+
+    assert!(report.recorded_checksums > 0,
+        "the checksum tree was not recovered, so nothing could be verified");
+
+    let manifest = std::fs::read_to_string(out.join("MANIFEST.tsv")).unwrap();
+    let multi = manifest.lines().find(|l| l.contains("multiblock.bin")).unwrap();
+    assert!(multi.starts_with("CORRUPT"),
+        "a block that fails its own recorded checksum was reported as sound: {}", multi);
+
+    // An untouched file in the same image must still come back clean, or the
+    // check is just noise.
+    let hello = manifest.lines().find(|l| l.contains("hello.txt")).unwrap();
+    assert!(hello.starts_with("OK") && hello.contains("matched their recorded checksum"),
+        "an intact file was not verified: {}", hello);
 }

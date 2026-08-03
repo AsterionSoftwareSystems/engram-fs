@@ -96,6 +96,10 @@ pub struct RescueReport {
     pub skipped: Vec<Skipped>,
     /// Set when the run declined to extract at all, with the reason.
     pub refused: Option<String>,
+    /// Data blocks for which the image itself recorded a CRC32C. Zero unless
+    /// the image was formatted with `--checksum-all`, since the default
+    /// sampling factor covers roughly one block in 64.
+    pub recorded_checksums: u64,
     /// Per-file provenance, one line each, for the manifest.
     pub manifest: Vec<String>,
 }
@@ -116,6 +120,10 @@ impl std::fmt::Display for RescueReport {
         writeln!(f, "Directories:         {}", self.dirs_created)?;
         writeln!(f, "Files recovered:     {}", self.files_written)?;
         writeln!(f, "Bytes recovered:     {}", self.bytes_written)?;
+        writeln!(f, "Recorded checksums:  {}{}", self.recorded_checksums,
+            if self.recorded_checksums == 0 {
+                "  (none — content could not be verified, only parsed)"
+            } else { "" })?;
         if self.orphans > 0 {
             writeln!(f, "In lost+found:       {}", self.orphans)?;
         }
@@ -299,6 +307,78 @@ fn as_dir_entry(key: &[u8], value: &[u8]) -> Option<DirEntry> {
     }
     InodeType::from_u8(value[8])?;
     DirEntry::from_kv(key, value).ok()
+}
+
+// ── Recorded data checksums ─────────────────────────────────────────
+
+/// CRC32Cs the filesystem recorded for individual data blocks, recovered by
+/// self-validation.
+///
+/// The checksum B-tree and the refcount B-tree are indistinguishable by shape:
+/// both key an 8-byte block address to a 4-byte value, and neither node carries
+/// any tag saying which tree it belongs to. What tells them apart is that a
+/// checksum entry's value *is* the CRC32C of the block it names, so a leaf can
+/// be asked to prove itself. A refcount leaf passes that test only by
+/// coincidence, at 2^-32 per entry.
+///
+/// This is the only bit-level evidence in the image about file *content*, and
+/// on an image formatted with `--checksum-all` it covers every data block. It
+/// is what lets a recovered file be reported as verified rather than merely
+/// intact.
+struct RecordedChecksums {
+    by_block: HashMap<BlockAddress, u32>,
+}
+
+impl RecordedChecksums {
+    fn harvest(dev: &BlockDevice, live: &LiveMap) -> Self {
+        let mut by_block = HashMap::new();
+        for addr in 0..live.total_blocks {
+            if !live.is_live(addr) {
+                continue;
+            }
+            let Some(node) = live_node(dev, live, addr) else { continue };
+            if !node.is_leaf || node.keys.is_empty() {
+                continue;
+            }
+            let mut candidates = Vec::new();
+            let mut matched = 0usize;
+            for (k, v) in node.keys.iter().zip(node.values.iter()) {
+                if k.len() != 8 || v.len() != 4 {
+                    candidates.clear();
+                    break;
+                }
+                let target = u64::from_le_bytes(k.as_slice().try_into().unwrap());
+                let value = u32::from_le_bytes(v.as_slice().try_into().unwrap());
+                let mut buf = zero_block();
+                if target < live.total_blocks && dev.read_block_raw(target, &mut buf).is_ok()
+                    && crate::checksum::crc32c(&buf) == value
+                {
+                    matched += 1;
+                }
+                candidates.push((target, value));
+            }
+            // A leaf earns the label by proving most of itself. The entries
+            // that did NOT match are the interesting ones — they name blocks
+            // whose contents have changed since the checksum was written.
+            if !candidates.is_empty() && matched * 4 >= candidates.len() * 3 {
+                for (target, value) in candidates {
+                    by_block.insert(target, value);
+                }
+            }
+        }
+        RecordedChecksums { by_block }
+    }
+
+    /// Compare a block's bytes against its recorded checksum.
+    /// `None` means no checksum was ever recorded for this address — the
+    /// default sampling factor records roughly one block in 64.
+    fn check(&self, addr: BlockAddress, data: &[u8]) -> Option<bool> {
+        self.by_block.get(&addr).map(|&want| crate::checksum::crc32c(data) == want)
+    }
+
+    fn len(&self) -> usize {
+        self.by_block.len()
+    }
 }
 
 // ── Volume discovery ────────────────────────────────────────────────
@@ -529,10 +609,35 @@ fn unextractable(inode: &Inode) -> Option<&'static str> {
 /// translation — which is what makes extraction possible at all once the trees
 /// have been rebuilt. A `start` of 0 is a hole, not block 0: the live read path
 /// emits zeros without touching the disk, and block 0 is a checkpoint slot.
+/// How a recovered file's bytes stood up to the checksums the filesystem had
+/// recorded for them. `checked` of zero is the common case: sampling records
+/// roughly one block in 64 unless the image was formatted `--checksum-all`.
+#[derive(Default, Clone, Copy)]
+struct Verification {
+    checked: u32,
+    failed: u32,
+    blocks: u32,
+}
+
+impl Verification {
+    fn describe(&self) -> String {
+        if self.checked == 0 {
+            "no checksum was recorded for any block of this file".to_string()
+        } else if self.failed == 0 {
+            format!("{} of {} blocks matched their recorded checksum", self.checked, self.blocks)
+        } else {
+            format!("{} of {} checked blocks FAILED their recorded checksum",
+                    self.failed, self.checked)
+        }
+    }
+}
+
 fn read_file(
     dev: &BlockDevice,
     inode: &Inode,
     overflow: Option<BlockAddress>,
+    sums: &RecordedChecksums,
+    verify: &mut Verification,
 ) -> (Vec<u8>, Option<String>) {
     let mut extents = inode.extents.clone();
     let mut note = None;
@@ -573,6 +678,13 @@ fn read_file(
             if dev.read_block_raw(ext.start + b, &mut buf).is_err() {
                 note = Some(format!("TRUNCATED: block {} unreadable", ext.start + b));
                 break;
+            }
+            verify.blocks += 1;
+            if let Some(ok) = sums.check(ext.start + b, &buf) {
+                verify.checked += 1;
+                if !ok {
+                    verify.failed += 1;
+                }
             }
             let want = ((inode.size - out.len() as u64) as usize).min(BLOCK_SIZE);
             out.extend_from_slice(&buf[..want]);
@@ -668,10 +780,13 @@ pub fn rescue(
         return Ok(report);
     }
 
+    let sums = RecordedChecksums::harvest(&dev, &live);
+    report.recorded_checksums = sums.len() as u64;
+
     prepare_outdir(outdir, opts)?;
     for v in &volumes {
         let tree = load_volume(&dev, &live, &v.record);
-        extract_volume(&dev, &tree, outdir, volumes.len() > 1, &mut report)?;
+        extract_volume(&dev, &tree, &sums, outdir, volumes.len() > 1, &mut report)?;
     }
     write_manifest(outdir, &report)?;
 
@@ -699,6 +814,7 @@ fn prepare_outdir(outdir: &Path, opts: &RescueOptions) -> Result<(), String> {
 fn extract_volume(
     dev: &BlockDevice,
     tree: &VolumeTree,
+    sums: &RecordedChecksums,
     outdir: &Path,
     prefix_volume: bool,
     report: &mut RescueReport,
@@ -751,7 +867,8 @@ fn extract_volume(
 
         // Read once, write under each of the inode's names: a hard-linked file
         // has more than one and dropping the extras loses real structure.
-        let (bytes, note) = read_file(dev, inode, *overflow);
+        let mut verify = Verification::default();
+        let (bytes, note) = read_file(dev, inode, *overflow, sums, &mut verify);
         let generations = if tree.ambiguous.contains(id) {
             " (SEVERAL GENERATIONS on disk; newest by mtime chosen)"
         } else {
@@ -799,10 +916,21 @@ fn extract_volume(
                     report.manifest.push(format!(
                         "AMBIGUOUS\t{}\t{}\t{}\theader CRC verified;{}", rel, id, inode.size, generations));
                 }
+                None if verify.failed > 0 => {
+                    // The image itself recorded what these bytes should hash
+                    // to, and they do not. The file is written anyway — it is
+                    // the only copy — but saying OK here would be a lie.
+                    report.skipped.push(Skipped {
+                        what: rel.clone(),
+                        why: verify.describe(),
+                    });
+                    report.manifest.push(format!(
+                        "CORRUPT\t{}\t{}\t{}\t{}", rel, id, inode.size, verify.describe()));
+                }
                 None => {
                     report.manifest.push(format!(
-                        "OK\t{}\t{}\t{}\theader CRC verified; extents intact per node checksum",
-                        rel, id, inode.size));
+                        "OK\t{}\t{}\t{}\theader CRC verified; {}",
+                        rel, id, inode.size, verify.describe()));
                 }
             }
         }
