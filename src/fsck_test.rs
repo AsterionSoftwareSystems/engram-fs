@@ -2461,3 +2461,51 @@ fn missing_blocks_marks_a_released_generation_unrecoverable() {
     assert!(!checkpoint_missing_blocks(&dev, &oldest, &alloc).is_empty(),
         "a released generation must be reported as unrecoverable");
 }
+
+/// A directory that is its own ancestor makes a path that never ends —
+/// root/a/b/a/b/… — so find, rm -r and any backup run until they are killed.
+/// Nothing detected it, and the filesystem carrying one was reported CLEAN.
+/// The receive path refuses to create one now; this is the image that already
+/// has one, from an older binary or from direct damage.
+#[test]
+fn a_directory_that_is_its_own_ancestor_is_reported() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cycle.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
+
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+
+        let a = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap,
+            InodeType::Directory).unwrap();
+        let b = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap,
+            InodeType::Directory).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "a", a.id, InodeType::Directory).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, a.id,
+            "b", b.id, InodeType::Directory).unwrap();
+        // Close the loop the way a crafted stream used to be able to.
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, b.id,
+            "loop", a.id, InodeType::Directory).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    }
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(
+        &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+
+    let report = fsck(&mut dev, &mut alloc, &sb);
+    assert!(!report.is_clean(), "a directory cycle was reported as a clean filesystem");
+    let text = format!("{}", report);
+    assert!(text.contains("own ancestor"),
+        "the finding must say what is wrong: {}", text);
+}

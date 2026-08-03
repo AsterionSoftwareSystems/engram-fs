@@ -398,6 +398,41 @@ fn encode_set_attrs(inode_id: u64, modified: u64, accessed: u64, changed: u64) -
     buf
 }
 
+/// How deep a directory tree may be before the walk decides it is looping.
+/// A real tree does not approach this; a cycle reaches it immediately.
+const MAX_DIR_DEPTH: u32 = 256;
+
+/// Would linking `child` under `parent` close a loop?
+///
+/// A stream that links a directory into its own descendant makes a path that
+/// never ends — root/a/b/a/b/… — and nothing on the receive side was checking.
+/// The result passed fsck, so `find`, `rm -r` and any backup ran until they were
+/// killed. Ancestry is walked through the parents this stream has established,
+/// which is what a stream can actually influence.
+fn would_close_a_loop(
+    parents: &HashMap<InodeId, InodeId>,
+    parent: InodeId,
+    child: InodeId,
+) -> bool {
+    if parent == child {
+        return true;
+    }
+    let mut cur = parent;
+    let mut hops = 0u32;
+    while let Some(&up) = parents.get(&cur) {
+        if up == child {
+            return true;
+        }
+        cur = up;
+        hops += 1;
+        if hops > MAX_DIR_DEPTH {
+            // Already looping, whoever put it there.
+            return true;
+        }
+    }
+    false
+}
+
 /// Encode DELETE: parent_id(u64) + name_len(u16) + name + inode_type(u8).
 fn encode_delete(parent_id: u64, name: &str, inode_type: InodeType) -> Vec<u8> {
     let name_bytes = name.as_bytes();
@@ -825,6 +860,9 @@ pub fn receive_full<R: Read>(
 
     // Map the stream's root inode → local root inode.
     id_map.insert(ROOT_INODE, ROOT_INODE);
+    // Directory parents as this stream establishes them — what an ancestry
+    // check can be made against.
+    let mut dir_parents: HashMap<InodeId, InodeId> = HashMap::new();
 
     let per_file_encrypted = vol.record.encryption_mode == 2 && vol.per_file_vek.is_some();
 
@@ -912,7 +950,18 @@ pub fn receive_full<R: Read>(
                     .copied()
                     .ok_or_else(|| SendRecvError::Format(
                         format!("dir_entry for unmapped child {}", stream_child)))?;
+                if entry_type == InodeType::Directory
+                    && would_close_a_loop(&dir_parents, local_parent, local_child)
+                {
+                    return Err(SendRecvError::Format(format!(
+                        "stream links directory {} under its own descendant {} as '{}': \
+                         that is a cycle, and the path through it never ends",
+                        local_child, local_parent, name)));
+                }
                 vol.add_dir_entry_with_omap(dev, alloc, omap, local_parent, &name, local_child, entry_type)?;
+                if entry_type == InodeType::Directory {
+                    dir_parents.insert(local_child, local_parent);
+                }
             }
             RecordType::SetAttrs => {
                 let (stream_id, modified, accessed, changed) = decode_set_attrs(&payload)?;
@@ -1071,6 +1120,9 @@ pub fn receive_incremental<R: Read>(
     // the stream_id as-is since they were mapped during full receive.
     let mut id_map: HashMap<u64, InodeId> = HashMap::new();
     id_map.insert(ROOT_INODE, ROOT_INODE);
+    // Directory parents as this stream establishes them — what an ancestry
+    // check can be made against.
+    let mut dir_parents: HashMap<InodeId, InodeId> = HashMap::new();
 
     // Build map of existing inodes from the live tree.  Walk directory
     // entries to build name → id mapping for delete resolution.
@@ -1242,7 +1294,18 @@ pub fn receive_incremental<R: Read>(
                 let local_child = id_map.get(&stream_child)
                     .copied()
                     .unwrap_or(stream_child);
+                if entry_type == InodeType::Directory
+                    && would_close_a_loop(&dir_parents, local_parent, local_child)
+                {
+                    return Err(SendRecvError::Format(format!(
+                        "stream links directory {} under its own descendant {} as '{}': \
+                         that is a cycle, and the path through it never ends",
+                        local_child, local_parent, name)));
+                }
                 vol.add_dir_entry_with_omap(dev, alloc, omap, local_parent, &name, local_child, entry_type)?;
+                if entry_type == InodeType::Directory {
+                    dir_parents.insert(local_child, local_parent);
+                }
             }
             RecordType::SetAttrs => {
                 let (stream_id, modified, accessed, changed) = decode_set_attrs(&payload)?;
@@ -1697,6 +1760,89 @@ mod tests {
         let new_entry = entries.iter().find(|e| e.name == "new.txt").unwrap();
         let new_data = dst_vol.read_at_with_omap(&dev, &dst_omap, new_entry.inode_id, 0, 8).unwrap();
         assert_eq!(&new_data, b"new data");
+    }
+
+    /// A stream that links a directory into its own descendant makes a cycle:
+    /// the path A/B/A/B/… never ends. Nothing on the receive side checked
+    /// ancestry, and fsck reported the result CLEAN, so a walk of the tree —
+    /// `find`, `rm -r`, any backup — runs until it is killed.
+    #[test]
+    fn a_received_stream_cannot_link_a_directory_into_itself() {
+        let (_tmp, dev, mut alloc, _src_vol, _src_omap, mut dst_vol, mut dst_omap) =
+            setup_two_volumes();
+
+        let mut stream = Vec::new();
+        let header = StreamHeader {
+            stream_type: StreamType::Full,
+            volume_id: dst_vol.record.volume_id,
+            snap_name: "cycle".to_string(),
+            parent_name: String::new(),
+            timestamp: 0,
+        };
+        let mut cw = ChecksumWriter::new(&mut stream);
+        cw.write_all(&header.to_bytes()).unwrap();
+
+        // Two directories, then a link that closes the loop: root/a/b/a/b/…
+        write_record(&mut cw, RecordType::Mkdir, &encode_mkdir(1001, 0o755, 0, 0, "a")).unwrap();
+        write_record(&mut cw, RecordType::Mkdir, &encode_mkdir(1002, 0o755, 0, 0, "b")).unwrap();
+        write_record(&mut cw, RecordType::DirEntry,
+            &encode_dir_entry(ROOT_INODE, 1001, InodeType::Directory, "a")).unwrap();
+        write_record(&mut cw, RecordType::DirEntry,
+            &encode_dir_entry(1001, 1002, InodeType::Directory, "b")).unwrap();
+        write_record(&mut cw, RecordType::DirEntry,
+            &encode_dir_entry(1002, 1001, InodeType::Directory, "loop")).unwrap();
+        let (hash, mut inner, _) = cw.finalize();
+        write_record(&mut inner, RecordType::Footer, &hash.to_vec()).unwrap();
+
+        let err = receive_full(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
+            std::io::Cursor::new(&stream))
+            .expect_err("a stream that closes a directory loop must be refused");
+        let msg = format!("{}", err);
+        assert!(msg.contains("cycle") || msg.contains("ancestor"),
+            "the refusal must say what was wrong: {}", msg);
+
+        // The loop-closing link must not be on disk.
+        let entries = dst_vol
+            .list_dir_entries_with_omap(&dev, &dst_omap, ROOT_INODE).unwrap();
+        if let Some(a) = entries.iter().find(|e| e.name == "a") {
+            let inside = dst_vol
+                .list_dir_entries_with_omap(&dev, &dst_omap, a.inode_id).unwrap();
+            if let Some(b) = inside.iter().find(|e| e.name == "b") {
+                let deeper = dst_vol
+                    .list_dir_entries_with_omap(&dev, &dst_omap, b.inode_id).unwrap();
+                assert!(deeper.iter().all(|e| e.inode_id != a.inode_id),
+                    "the cycle was written to disk");
+            }
+        }
+    }
+
+    /// A directory cannot be its own parent either.
+    #[test]
+    fn a_received_stream_cannot_link_a_directory_to_itself() {
+        let (_tmp, dev, mut alloc, _src_vol, _src_omap, mut dst_vol, mut dst_omap) =
+            setup_two_volumes();
+
+        let mut stream = Vec::new();
+        let header = StreamHeader {
+            stream_type: StreamType::Full,
+            volume_id: dst_vol.record.volume_id,
+            snap_name: "self".to_string(),
+            parent_name: String::new(),
+            timestamp: 0,
+        };
+        let mut cw = ChecksumWriter::new(&mut stream);
+        cw.write_all(&header.to_bytes()).unwrap();
+        write_record(&mut cw, RecordType::Mkdir, &encode_mkdir(1001, 0o755, 0, 0, "d")).unwrap();
+        write_record(&mut cw, RecordType::DirEntry,
+            &encode_dir_entry(ROOT_INODE, 1001, InodeType::Directory, "d")).unwrap();
+        write_record(&mut cw, RecordType::DirEntry,
+            &encode_dir_entry(1001, 1001, InodeType::Directory, "me")).unwrap();
+        let (hash, mut inner, _) = cw.finalize();
+        write_record(&mut inner, RecordType::Footer, &hash.to_vec()).unwrap();
+
+        assert!(receive_full(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
+            std::io::Cursor::new(&stream)).is_err(),
+            "a directory linked into itself must be refused");
     }
 
     /// The receive path used to treat stream contents as authorisation: a

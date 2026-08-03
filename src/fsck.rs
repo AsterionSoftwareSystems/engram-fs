@@ -805,6 +805,8 @@ pub(crate) fn fsck_inner_with_retained(
 
                 // Merge phase 5/5b/6 results.
                 report.merge(phase56_report.into_inner().unwrap());
+
+                verify_no_directory_cycles(dev, sb, &mut report);
             }
             Err(e) => {
                 report.add(Severity::Error, "volume_catalog",
@@ -1328,6 +1330,66 @@ fn verify_compressed_file(
         report.add(Severity::Info, "compress",
             format!("inode {} compressed: {} → {} bytes ({:.1}x ratio)",
                 inode.id, inode.size, total_compressed_bytes, ratio));
+    }
+}
+
+/// Report directories that are their own ancestors.
+///
+/// A cycle makes a path that never ends — root/a/b/a/b/… — so `find`, `rm -r`
+/// and any backup run until they are killed. Nothing detected it, so the
+/// filesystem carrying one was reported CLEAN. The receive path refuses to
+/// create one now; this is for an image that already has one, whether from an
+/// older binary or from direct damage to a directory tree.
+fn verify_no_directory_cycles(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut FsckReport,
+) {
+    use crate::volume::{Volume, VolumeCatalog, VolumeRecord};
+
+    let names: Vec<String> = if sb.volume_catalog_root != 0 {
+        let container_omap = crate::fuse_fs::load_container_omap(sb);
+        let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        match catalog.list(dev, &container_omap) {
+            Ok(v) => { let v: Vec<VolumeRecord> = v; v.into_iter().map(|r| r.name).collect() }
+            Err(_) => return,
+        }
+    } else {
+        vec!["root".to_string()]
+    };
+
+    for name in names {
+        let Ok((record, omap)) = crate::fuse_fs::load_volume(dev, sb, &name, false) else { continue };
+        let vol = Volume::open_versioned(record, sb.sampling_factor);
+
+        // Walk down from the root, remembering the directories on the current
+        // path. Meeting one of them again is the definition of a cycle.
+        let mut stack: Vec<(crate::inode::InodeId, Vec<crate::inode::InodeId>)> =
+            vec![(crate::inode::ROOT_INODE, Vec::new())];
+        let mut visited: HashSet<crate::inode::InodeId> = HashSet::new();
+
+        while let Some((dir, path)) = stack.pop() {
+            if !visited.insert(dir) {
+                continue;
+            }
+            let Ok((entries, _)) = vol.list_dir_entries_tolerant_with_omap(dev, &omap, dir)
+                else { continue };
+            for e in entries {
+                if e.entry_type != InodeType::Directory {
+                    continue;
+                }
+                if e.inode_id == dir || path.contains(&e.inode_id) {
+                    report.add(Severity::Error, "directory", format!(
+                        "directory inode {} is its own ancestor (entry '{}' in inode {}): \
+                         the path through it never ends",
+                        e.inode_id, e.name, dir));
+                    continue;
+                }
+                let mut next = path.clone();
+                next.push(dir);
+                stack.push((e.inode_id, next));
+            }
+        }
     }
 }
 

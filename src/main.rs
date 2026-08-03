@@ -967,13 +967,28 @@ fn main() {
             let mut threshold = engram_fs::defrag::DEFAULT_THRESHOLD;
             let mut volume_name = "root".to_string();
             let mut passphrase: Option<String> = None;
-            // Check for --online first (it changes the meaning of the positional arg).
-            let image = &args[2];
-            let mut i = 3;
-            // Pre-scan for --online.
-            for a in &args[3..] {
+            // The positional argument is the first thing that is not a flag,
+            // wherever it sits. The usage line puts --online before the
+            // mountpoint, and taking args[2] as the target meant the
+            // documented invocation parsed "--online" as the image and then
+            // rejected the real mountpoint as an unknown flag.
+            for a in &args[2..] {
                 if a == "--online" { online = true; }
             }
+            let image = args[2..]
+                .iter()
+                .zip(args[1..].iter())
+                .find(|(a, prev)| {
+                    !a.starts_with("--")
+                        && !matches!(prev.as_str(), "--threshold" | "--volume" | "--passphrase")
+                })
+                .map(|(a, _)| a.clone())
+                .unwrap_or_else(|| {
+                    eprintln!("Error: defrag requires <image> or --online <mountpoint>");
+                    process::exit(1);
+                });
+            let image = &image;
+            let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
                     "--analyze" => { analyze_only = true; i += 1; }
@@ -1006,11 +1021,13 @@ fn main() {
                         passphrase = Some(args[i + 1].clone());
                         i += 2;
                     }
-                    other => {
+                    other if other.starts_with("--") => {
                         eprintln!("Unknown flag: {}", other);
                         usage();
                         process::exit(1);
                     }
+                    // The positional target, already resolved above.
+                    _ => { i += 1; }
                 }
             }
             if online {

@@ -884,6 +884,7 @@ impl EngramFs {
         // Phase 2: Defrag files one at a time under write lock.
         let total = file_list.len() as u64;
         let mut defragged = 0u64;
+        let mut failed = 0u64;
         for (i, (inode_id, _)) in file_list.iter().enumerate() {
             {
                 let mut ds = lock_status(&self.defrag_status);
@@ -905,6 +906,11 @@ impl EngramFs {
                     }
                 }
                 Err(e) => {
+                    // A file that could not be defragmented and one that
+                    // needed nothing are not the same outcome, and reporting
+                    // them the same way hides real failures inside a number
+                    // that looks like a partial success.
+                    failed += 1;
                     warn!("online defrag: inode {} failed: {}", inode_id, e);
                 }
             }
@@ -917,7 +923,13 @@ impl EngramFs {
         }
 
         let mut ds = lock_status(&self.defrag_status);
-        *ds = DefragStatus::Complete(format!("defragged {} of {} files", defragged, total));
+        *ds = DefragStatus::Complete(if failed > 0 {
+            format!("defragged {} of {} files, {} FAILED (see the log)",
+                    defragged, total, failed)
+        } else {
+            format!("defragged {} of {} files ({} already contiguous)",
+                    defragged, total, total - defragged)
+        });
     }
 
     /// Run online fsck. Called from the setxattr handler.
