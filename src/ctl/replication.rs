@@ -315,6 +315,30 @@ fn receive(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         );
     }
 
+    // An incremental stream may only delete what its own base snapshot held.
+    // Resolve that base here; a stream naming a base this image does not have
+    // gets no delete authority at all (ENG-W-0706).
+    let base_view = if header.stream_type == StreamType::Incremental {
+        let found = image
+            .snapshot_catalog()
+            .and_then(|cat| cat.lookup(&image.dev, &image.container_omap, &header.parent_name).ok())
+            .map(|rec| snapshot_open(&rec));
+        if found.is_none() {
+            ctx.warn(
+                "ENG-W-0706",
+                format!(
+                    "base snapshot '{}' is not in this image — delete records \
+                     in the stream will be refused",
+                    header.parent_name
+                ),
+                None,
+            );
+        }
+        found
+    } else {
+        None
+    };
+
     let report = {
         let Image {
             ref dev,
@@ -324,9 +348,10 @@ fn receive(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         let cursor = std::io::Cursor::new(&buf);
         let result = match header.stream_type {
             StreamType::Full => receive_full(dev, alloc, &mut volume, &mut volume_omap, cursor),
-            StreamType::Incremental => {
-                receive_incremental(dev, alloc, &mut volume, &mut volume_omap, cursor)
-            }
+            StreamType::Incremental => receive_incremental(
+                dev, alloc, &mut volume, &mut volume_omap, cursor,
+                base_view.as_ref().map(|(o, v)| (v, o)),
+            ),
         };
         // No commit happens on this path, so the image stays at its previous
         // checkpoint when the stream turns out to be bad (§7.3).
@@ -360,6 +385,11 @@ fn receive(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         "inodes_modified",
         JsonValue::u(report.inodes_modified),
     );
+    push(
+        &mut pairs,
+        "deletes_refused",
+        JsonValue::u(report.deletes_refused),
+    );
     JsonValue::push_bytes(&mut pairs, "written", report.bytes_written);
 
     let mut table = Table::kv(Some(&format!("Stream received: {}", header.snap_name)));
@@ -370,6 +400,7 @@ fn receive(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     table.pair("inodes_created", format!("{}", report.inodes_created));
     table.pair("inodes_deleted", format!("{}", report.inodes_deleted));
     table.pair("inodes_modified", format!("{}", report.inodes_modified));
+    table.pair("deletes_refused", format!("{}", report.deletes_refused));
     table.pair_bytes("written", report.bytes_written);
 
     Ok(CmdOutput::new(JsonValue::Object(pairs), table))
@@ -728,6 +759,7 @@ pub fn schema(action: &str) -> Option<JsonValue> {
             push(&mut pairs, "inodes_created", JsonValue::s("u64"));
             push(&mut pairs, "inodes_deleted", JsonValue::s("u64"));
             push(&mut pairs, "inodes_modified", JsonValue::s("u64"));
+            push(&mut pairs, "deletes_refused", JsonValue::s("u64"));
             push(&mut pairs, "written_bytes", JsonValue::s("u64"));
             push(&mut pairs, "written_human", JsonValue::s("string"));
         }

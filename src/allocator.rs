@@ -623,7 +623,6 @@ impl Allocator {
         if new_rc == 0 {
             self.checksum_dirty.insert(addr, None); // stale checksum must not outlive the block
             if self.txn_blocks.remove(&addr) {
-                eprintln!("TRACE unref-immediate {}", addr);
                 self.bitmap.set_free(addr)?;
                 let chunk_idx = self.spaceherd.chunk_of(addr);
                 self.spaceherd.update_free_count(chunk_idx, 1);

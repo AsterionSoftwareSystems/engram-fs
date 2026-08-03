@@ -2458,7 +2458,25 @@ fn run_receive(
                 .map_err(|e| format!("{}", e))?
         }
         sendrecv::StreamType::Incremental => {
-            sendrecv::receive_incremental(&dev, &mut alloc, &mut vol, &mut omap, cursor)
+            // An incremental stream may only delete what its own base snapshot
+            // held; without that base it gets no delete authority at all.
+            let base = if sb.snapshot_catalog_root != 0 {
+                let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+                let catalog = engram_fs::snapshot::SnapshotCatalog::with_root(
+                    sb.snapshot_catalog_root);
+                catalog.lookup(&dev, &container_omap, &header.parent_name)
+                    .ok()
+                    .map(|rec| engram_fs::snapshot::snapshot_open(&rec))
+            } else {
+                None
+            };
+            if base.is_none() {
+                eprintln!("warning: base snapshot '{}' is not in this image — \
+                           delete records in the stream will be refused",
+                          header.parent_name);
+            }
+            sendrecv::receive_incremental(&dev, &mut alloc, &mut vol, &mut omap, cursor,
+                base.as_ref().map(|(o, v)| (v, o)))
                 .map_err(|e| format!("{}", e))?
         }
     };
@@ -2490,6 +2508,11 @@ fn run_receive(
 
     eprintln!("Receive complete: {} inodes created, {} deleted, {} modified, {} bytes written",
         report.inodes_created, report.inodes_deleted, report.inodes_modified, report.bytes_written);
+    if report.deletes_refused > 0 {
+        eprintln!("warning: refused {} delete record(s) — the stream asked to \
+                   remove entries its own base snapshot never contained",
+                  report.deletes_refused);
+    }
 
     Ok(())
 }

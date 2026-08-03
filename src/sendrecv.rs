@@ -587,6 +587,10 @@ pub struct ReceiveReport {
     pub inodes_deleted: u64,
     pub inodes_modified: u64,
     pub bytes_written: u64,
+    /// DELETE records the stream was not entitled to issue — see
+    /// `receive_incremental`. Non-zero means the stream tried to remove
+    /// something its own base snapshot never contained.
+    pub deletes_refused: u64,
 }
 
 // ── send_full ──────────────────────────────────────────────────────
@@ -1033,12 +1037,20 @@ pub fn send_incremental<W: Write>(
 
 /// Receive an incremental stream, applying deltas to an existing volume
 /// that already has the parent snapshot state.
+/// `base` is the snapshot named by the stream header's `parent_name`, opened
+/// by the caller. It is what makes a DELETE record legitimate: the stream may
+/// only remove entries its own base contained. Without it, a DELETE was
+/// resolved by bare name against the whole live tree, so a hand-written stream
+/// naming "Documents" removed the operator's Documents — the receive path
+/// treated stream contents as authorisation. Pass `None` only when no base can
+/// be found; every DELETE is then refused and counted.
 pub fn receive_incremental<R: Read>(
     dev: &BlockDevice,
     alloc: &mut Allocator,
     vol: &mut Volume,
     omap: &mut ObjectMap,
     reader: R,
+    base: Option<(&Volume, &ObjectMap)>,
 ) -> Result<ReceiveReport, SendRecvError> {
     let mut cr = ChecksumReader::new(reader);
     let header = StreamHeader::from_reader(&mut cr)?;
@@ -1065,6 +1077,20 @@ pub fn receive_incremental<R: Read>(
     let mut name_to_id: HashMap<String, (InodeId, InodeId)> = HashMap::new(); // name → (inode_id, parent_id)
     build_name_map_recursive(dev, vol, omap, ROOT_INODE, &mut name_to_id, 0)?;
 
+    // What this stream is entitled to delete: the names its own base snapshot
+    // held. Anything else in the live tree is none of the stream's business.
+    let mut deletable: HashMap<String, (InodeId, InodeId)> = HashMap::new();
+    if let Some((base_vol, base_omap)) = base {
+        // A base that will not walk grants no delete authority — the receive
+        // continues and every DELETE is refused and counted. Failing the whole
+        // stream would turn a damaged snapshot into a failed restore.
+        if build_name_map_recursive(dev, base_vol, base_omap, ROOT_INODE, &mut deletable, 0)
+            .is_err()
+        {
+            deletable.clear();
+        }
+    }
+
     let per_file_encrypted = vol.record.encryption_mode == 2 && vol.per_file_vek.is_some();
 
     loop {
@@ -1081,6 +1107,12 @@ pub fn receive_incremental<R: Read>(
             }
             RecordType::Delete => {
                 let (_stream_parent, name, _stream_type) = decode_delete(&payload)?;
+                if !deletable.contains_key(&name) {
+                    // The base snapshot never held this name, so the stream is
+                    // asking to remove something it does not own.
+                    report.deletes_refused += 1;
+                    continue;
+                }
                 // Look up by name in the live tree.
                 if let Some(&(inode_id, parent_id)) = name_to_id.get(&name) {
                     let inode = vol.get_inode_with_omap(dev, omap, inode_id)?;
@@ -1591,6 +1623,18 @@ mod tests {
         assert_eq!(&top_data, b"top level file");
     }
 
+    /// A frozen view of a volume at its current roots — what a base snapshot
+    /// is, without needing a catalog. CoW keeps those roots readable while the
+    /// live volume moves on.
+    fn frozen_view(vol: &Volume, omap: &ObjectMap) -> (Volume, ObjectMap) {
+        let mut record = vol.record.clone();
+        record.inode_tree_root = vol.inode_tree_root();
+        record.omap_root = omap.root();
+        record.next_oid = omap.next_oid();
+        (Volume::open_versioned(record),
+         ObjectMap::with_root(omap.root(), omap.next_oid()))
+    }
+
     #[test]
     fn send_receive_incremental_add_delete() {
         let (_tmp, dev, mut alloc, mut src_vol, mut src_omap, mut dst_vol, mut dst_omap) =
@@ -1637,8 +1681,10 @@ mod tests {
         send_incremental(&dev, &src_vol, &src_omap, "snap_base", "snap_new", 1, &diff, &mut stream2).unwrap();
 
         // Receive incremental.
+        dst_omap.flush(&dev, &mut alloc).unwrap();
+        let (base_vol, base_omap) = frozen_view(&dst_vol, &dst_omap);
         let report = receive_incremental(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
-            std::io::Cursor::new(&stream2)).unwrap();
+            std::io::Cursor::new(&stream2), Some((&base_vol, &base_omap))).unwrap();
         assert_eq!(report.inodes_deleted, 1);
         assert_eq!(report.inodes_created, 1);
 
@@ -1651,6 +1697,99 @@ mod tests {
         let new_entry = entries.iter().find(|e| e.name == "new.txt").unwrap();
         let new_data = dst_vol.read_at_with_omap(&dev, &dst_omap, new_entry.inode_id, 0, 8).unwrap();
         assert_eq!(&new_data, b"new data");
+    }
+
+    /// The receive path used to treat stream contents as authorisation: a
+    /// DELETE was resolved by bare name against the whole live tree, so a
+    /// hand-written 100-byte stream naming "Documents" removed the operator's
+    /// Documents. A stream may now only delete what its own base held.
+    #[test]
+    fn crafted_delete_cannot_touch_entries_the_base_never_had() {
+        let (_tmp, dev, mut alloc, _src_vol, _src_omap, mut dst_vol, mut dst_omap) =
+            setup_two_volumes();
+
+        // The operator's live data — nothing to do with any stream.
+        let secret = dst_vol.create_inode_with_omap(&dev, &mut alloc, &mut dst_omap,
+            InodeType::Directory).unwrap();
+        dst_vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut dst_omap, ROOT_INODE,
+            "Documents", secret.id, InodeType::Directory).unwrap();
+        let child = dst_vol.create_inode_with_omap(&dev, &mut alloc, &mut dst_omap,
+            InodeType::File).unwrap();
+        dst_vol.write_at_with_omap(&dev, &mut alloc, &mut dst_omap, child.id, 0, b"payroll").unwrap();
+        dst_vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut dst_omap, secret.id,
+            "payroll.csv", child.id, InodeType::File).unwrap();
+
+        // An empty base: the stream's own history contains nothing.
+        dst_omap.flush(&dev, &mut alloc).unwrap();
+        let mut empty_omap = ObjectMap::new(9_000_000);
+        let empty_base = Volume::format_with_omap(
+            &dev, &mut alloc, &mut empty_omap, 9, "base", 0, 0).unwrap();
+        empty_omap.flush(&dev, &mut alloc).unwrap();
+
+        // The whole attack: a header and one DELETE record.
+        let mut stream = Vec::new();
+        let header = StreamHeader {
+            stream_type: StreamType::Incremental,
+            volume_id: dst_vol.record.volume_id,
+            snap_name: "evil".to_string(),
+            parent_name: "base".to_string(),
+            timestamp: 0,
+        };
+        let mut cw = ChecksumWriter::new(&mut stream);
+        cw.write_all(&header.to_bytes()).unwrap();
+        let payload = encode_delete(ROOT_INODE, "Documents", InodeType::Directory);
+        write_record(&mut cw, RecordType::Delete, &payload).unwrap();
+        let (hash, mut inner, _) = cw.finalize();
+        write_record(&mut inner, RecordType::Footer, &hash.to_vec()).unwrap();
+
+        let report = receive_incremental(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
+            std::io::Cursor::new(&stream), Some((&empty_base, &empty_omap))).unwrap();
+
+        assert_eq!(report.inodes_deleted, 0, "the stream deleted live data");
+        assert_eq!(report.deletes_refused, 1, "the refusal must be reported, not silent");
+
+        let names: Vec<String> = dst_vol
+            .list_dir_entries_with_omap(&dev, &dst_omap, ROOT_INODE).unwrap()
+            .into_iter().map(|e| e.name).collect();
+        assert!(names.iter().any(|n| n == "Documents"), "Documents must survive");
+        let back = dst_vol.read_at_with_omap(&dev, &dst_omap, child.id, 0, 7).unwrap();
+        assert_eq!(&back, b"payroll");
+    }
+
+    /// With no base at all — a stream naming a snapshot this image does not
+    /// have — the receive gets no delete authority whatsoever.
+    #[test]
+    fn delete_is_refused_when_no_base_snapshot_resolves() {
+        let (_tmp, dev, mut alloc, _src_vol, _src_omap, mut dst_vol, mut dst_omap) =
+            setup_two_volumes();
+        let victim = dst_vol.create_inode_with_omap(&dev, &mut alloc, &mut dst_omap,
+            InodeType::File).unwrap();
+        dst_vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut dst_omap, ROOT_INODE,
+            "keep.txt", victim.id, InodeType::File).unwrap();
+
+        let mut stream = Vec::new();
+        let header = StreamHeader {
+            stream_type: StreamType::Incremental,
+            volume_id: dst_vol.record.volume_id,
+            snap_name: "evil".to_string(),
+            parent_name: "no-such-snapshot".to_string(),
+            timestamp: 0,
+        };
+        let mut cw = ChecksumWriter::new(&mut stream);
+        cw.write_all(&header.to_bytes()).unwrap();
+        write_record(&mut cw, RecordType::Delete,
+            &encode_delete(ROOT_INODE, "keep.txt", InodeType::File)).unwrap();
+        let (hash, mut inner, _) = cw.finalize();
+        write_record(&mut inner, RecordType::Footer, &hash.to_vec()).unwrap();
+
+        let report = receive_incremental(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
+            std::io::Cursor::new(&stream), None).unwrap();
+        assert_eq!(report.inodes_deleted, 0);
+        assert_eq!(report.deletes_refused, 1);
+        let names: Vec<String> = dst_vol
+            .list_dir_entries_with_omap(&dev, &dst_omap, ROOT_INODE).unwrap()
+            .into_iter().map(|e| e.name).collect();
+        assert!(names.iter().any(|n| n == "keep.txt"));
     }
 
     #[test]
@@ -1690,8 +1829,10 @@ mod tests {
         send_incremental(&dev, &src_vol, &src_omap, "snap_old", "snap_new", 1, &diff, &mut stream2).unwrap();
 
         // Receive incremental.
+        dst_omap.flush(&dev, &mut alloc).unwrap();
+        let (base_vol, base_omap) = frozen_view(&dst_vol, &dst_omap);
         let report = receive_incremental(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
-            std::io::Cursor::new(&stream2)).unwrap();
+            std::io::Cursor::new(&stream2), Some((&base_vol, &base_omap))).unwrap();
         assert_eq!(report.inodes_modified, 1);
 
         // Verify: doc.txt has new content.
