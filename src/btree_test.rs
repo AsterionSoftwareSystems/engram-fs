@@ -432,3 +432,98 @@ fn delete_with_omap_releases_collapsed_root() {
     omap.flush(&dev, &mut alloc).unwrap();
     assert!(alloc.is_free(phys).unwrap(), "collapsed root block must be freed");
 }
+
+/// The ordinary walks propagate the first node error, which throws away every
+/// sibling ordered after it. One torn leaf out of several made a directory
+/// listing return nothing at all, while the entries in the intact leaves were
+/// still perfectly readable — and the files still openable by name, since a
+/// lookup descends a single path and never touches the torn node.
+#[test]
+fn a_tolerant_walk_returns_what_the_intact_leaves_still_hold() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tolerant.img");
+    let dev = BlockDevice::create(&path, 2000).unwrap();
+    let mut alloc = Allocator::new(
+        crate::checkpoint::FIRST_DATA_BLOCK, crate::checkpoint::FIRST_DATA_BLOCK + 1, 2000, 0);
+    for _ in 0..(crate::checkpoint::FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(crate::omap::OID_FIRST);
+
+    // Wide enough to need several leaves.
+    let mut tree = BTree::new_versioned();
+    const N: u32 = 400;
+    for i in 0..N {
+        let key = format!("entry-{:04}", i).into_bytes();
+        tree.insert_with_omap(&dev, &mut alloc, &mut omap, key, vec![i as u8]).unwrap();
+    }
+    omap.flush(&dev, &mut alloc).unwrap();
+
+    let mut all = 0;
+    tree.for_each_with_omap(&dev, &omap, |_, _| { all += 1; true }).unwrap();
+    assert_eq!(all, N as usize);
+
+    // Tear one leaf: find a node the walk visits, and zero it.
+    let mut nodes: Vec<BlockAddress> = Vec::new();
+    tree.walk_all_with_omap(&dev, &omap, &mut nodes, |_, _| Ok(())).unwrap();
+    let leaf = *nodes.iter().find(|&&a| {
+        let mut buf = zero_block();
+        dev.read_block(a, &mut buf).unwrap();
+        BTreeNode::from_block(&buf, a).map(|n| n.is_leaf && n.keys.len() > 1).unwrap_or(false)
+    }).expect("no leaf found");
+    let lost = {
+        let mut buf = zero_block();
+        dev.read_block(leaf, &mut buf).unwrap();
+        BTreeNode::from_block(&buf, leaf).unwrap().keys.len()
+    };
+    dev.write_block(leaf, &zero_block()).unwrap();
+    dev.sync().unwrap();
+
+    // The ordinary walk now yields nothing usable.
+    let mut strict = 0;
+    let strict_result = tree.for_each_with_omap(&dev, &omap, |_, _| { strict += 1; true });
+    assert!(strict_result.is_err(), "the strict walk must still report the damage");
+
+    // The tolerant walk returns every entry the intact leaves hold.
+    let mut got = 0;
+    let damage = tree.for_each_tolerant_with_omap(&dev, &omap, |_, _| { got += 1; });
+    assert_eq!(got, N as usize - lost,
+        "expected {} survivors, got {}", N as usize - lost, got);
+    assert_eq!(damage.unreadable_nodes, 1);
+    assert!(damage.first_error.is_some(), "damage must name what failed");
+    assert!(!damage.is_clean());
+}
+
+/// A child pointer looping back to an ancestor would cost an exponential number
+/// of visits under a depth cap alone. A tool that hangs on the operator's
+/// damaged image is no better than one that fails.
+#[test]
+fn a_cyclic_child_pointer_terminates() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cycle.img");
+    let dev = BlockDevice::create(&path, 4000).unwrap();
+    let mut alloc = Allocator::new(
+        crate::checkpoint::FIRST_DATA_BLOCK, crate::checkpoint::FIRST_DATA_BLOCK + 1, 4000, 0);
+    for _ in 0..(crate::checkpoint::FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let mut omap = ObjectMap::new(crate::omap::OID_FIRST);
+
+    let mut tree = BTree::new_versioned();
+    for i in 0..600u32 {
+        tree.insert_with_omap(&dev, &mut alloc, &mut omap,
+            format!("key-that-is-long-enough-{:06}", i).into_bytes(), vec![1]).unwrap();
+    }
+    omap.flush(&dev, &mut alloc).unwrap();
+
+    // Point the root's first child back at the root.
+    let root_phys = omap.lookup(&dev, tree.root()).unwrap();
+    let mut buf = zero_block();
+    dev.read_block(root_phys, &mut buf).unwrap();
+    let mut node = BTreeNode::from_block(&buf, root_phys).unwrap();
+    assert!(!node.is_leaf, "test needs a tree with an internal root");
+    node.children[0] = tree.root();
+    dev.write_block(root_phys, &node.to_block().unwrap()).unwrap();
+    dev.sync().unwrap();
+
+    // The point of the test is that this returns at all.
+    let mut seen = 0;
+    let _ = tree.for_each_tolerant_with_omap(&dev, &omap, |_, _| { seen += 1; });
+    assert!(seen > 0, "a cycle must not cost every entry");
+}

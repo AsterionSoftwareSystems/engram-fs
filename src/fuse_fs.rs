@@ -1221,8 +1221,23 @@ impl Filesystem for EngramFs {
         // Full parent tracking requires parent_id in inode — use self for now.
         entries.push((ino, FileType::Directory, "..".to_string()));
 
-        match vol.list_dir_entries_with_omap(dev, omap, ino) {
-            Ok(dir_entries) => {
+        // Tolerant listing: one unreadable node in a directory's B-tree used to
+        // fail the whole readdir with EIO, so a directory with four intact
+        // leaves and one torn one listed nothing at all — while every one of
+        // those files was still openable by name, because a lookup descends a
+        // single path and never touches the torn node. Nothing could enumerate
+        // them: not ls, not cp -r, not a backup. Showing the survivors and
+        // saying the rest is missing is strictly better than showing none.
+        match vol.list_dir_entries_tolerant_with_omap(dev, omap, ino) {
+            Ok((dir_entries, damage)) => {
+                if !damage.is_clean() {
+                    warn!("readdir: ino={} is damaged — listing the {} entries that \
+                           still read, {} subtree(s) unreadable{}. Run \
+                           `engram-fs fsck --repair` to relink what is missing.",
+                          ino, dir_entries.len(), damage.unreadable_nodes,
+                          damage.first_error.as_deref()
+                              .map(|e| format!(" (first: {})", e)).unwrap_or_default());
+                }
                 for entry in dir_entries {
                     let ft = match entry.entry_type {
                         InodeType::File => FileType::RegularFile,

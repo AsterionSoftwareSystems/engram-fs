@@ -1875,6 +1875,29 @@ impl Volume {
         Ok(dir.list_entries_with_omap(dev, omap)?)
     }
 
+    /// List a directory, surviving damage to its B-tree.
+    ///
+    /// Returns whatever entries can still be read plus a description of what
+    /// could not, instead of failing the whole listing on the first unreadable
+    /// node. Callers that must not paper over corruption — fsck — look at the
+    /// damage; callers that exist to show the user their files — readdir —
+    /// show what there is and say the rest is missing.
+    pub fn list_dir_entries_tolerant_with_omap(
+        &self,
+        dev: &BlockDevice,
+        omap: &ObjectMap,
+        parent_id: InodeId,
+    ) -> Result<(Vec<DirEntry>, crate::btree::WalkDamage), VolumeError> {
+        let parent = self.get_inode_with_omap(dev, omap, parent_id)?;
+        if !parent.is_dir() {
+            return Err(VolumeError::TypeMismatch {
+                id: parent_id, expected: "directory",
+            });
+        }
+        let dir = self.load_dir(&parent);
+        Ok(dir.list_entries_tolerant_with_omap(dev, omap))
+    }
+
     /// Resolve a path to an inode ID, routing through omap.
     ///
     /// Walks the directory tree from ROOT_INODE, splitting on `/`.

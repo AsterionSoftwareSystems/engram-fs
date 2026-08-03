@@ -1124,6 +1124,103 @@ impl BTree {
         }
     }
 
+}
+
+/// What a damage-tolerant walk could not read.
+///
+/// A count rather than a bare flag because "half of one directory" and "one
+/// entry" are different situations for the operator, and because it is the
+/// only number that says how much of a listing is missing.
+#[derive(Debug, Default, Clone)]
+pub struct WalkDamage {
+    /// Subtrees abandoned because a node would not read: bad checksum, bad
+    /// magic, an unresolvable OID, or an address outside the device.
+    pub unreadable_nodes: u64,
+    /// Nodes whose keys were out of order. Their entries are still harvested —
+    /// that node is exactly where the mount's binary-search lookup misses
+    /// entries a linear walk still finds — but the tree is not sound.
+    pub misordered_nodes: u64,
+    /// First failure, for the operator to see rather than a bare count.
+    pub first_error: Option<String>,
+}
+
+impl WalkDamage {
+    pub fn is_clean(&self) -> bool {
+        self.unreadable_nodes == 0 && self.misordered_nodes == 0
+    }
+
+    fn note(&mut self, msg: String) {
+        self.unreadable_nodes += 1;
+        if self.first_error.is_none() {
+            self.first_error = Some(msg);
+        }
+    }
+}
+
+impl BTree {
+    /// Visit every entry this tree can still produce, skipping what it cannot.
+    ///
+    /// The ordinary walks propagate the first node error, which on a damaged
+    /// tree throws away every sibling ordered after it: one torn leaf out of
+    /// five made `readdir` return EIO and list nothing, while the entries in
+    /// the four intact leaves were still perfectly readable — and still
+    /// reachable by name, since a lookup descends one path and never touches
+    /// the torn node. That is the worst shape the failure can take, because
+    /// the files are all there and nothing can enumerate them.
+    ///
+    /// Iterative with an explicit stack and a visited set. The depth cap bounds
+    /// height, not work: a child pointing back at an ancestor would otherwise
+    /// cost an exponential number of visits, and a recovery tool that hangs on
+    /// the operator's damaged image is no better than one that fails.
+    pub fn for_each_tolerant_with_omap<F>(
+        &self,
+        dev: &BlockDevice,
+        omap: &ObjectMap,
+        mut func: F,
+    ) -> WalkDamage
+    where
+        F: FnMut(&[u8], &[u8]),
+    {
+        let mut damage = WalkDamage::default();
+        if self.is_empty() {
+            return damage;
+        }
+
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut stack: Vec<(u64, u32)> = vec![(self.root, 0)];
+
+        while let Some((oid, depth)) = stack.pop() {
+            if depth > MAX_BTREE_DEPTH {
+                damage.note(format!("depth exceeds {} at OID {}", MAX_BTREE_DEPTH, oid));
+                continue;
+            }
+            if oid == 0 || oid == BLOCK_ADDR_INVALID || !seen.insert(oid) {
+                continue;
+            }
+            let phys = match omap.lookup(dev, oid) {
+                Ok(p) => p,
+                Err(e) => { damage.note(format!("omap resolve OID {}: {}", oid, e)); continue }
+            };
+            let node = match self.read_node(dev, phys) {
+                Ok(n) => n,
+                Err(e) => { damage.note(format!("node at block {}: {}", phys, e)); continue }
+            };
+            if node.validate_ordering(phys).is_err() {
+                damage.misordered_nodes += 1;
+            }
+            if node.is_leaf {
+                for i in 0..node.keys.len() {
+                    func(&node.keys[i], &node.values[i]);
+                }
+            } else {
+                for child in &node.children {
+                    stack.push((*child, depth + 1));
+                }
+            }
+        }
+        damage
+    }
+
     /// Iterate all key-value pairs, resolving addresses through the omap.
     pub fn for_each_with_omap<F>(
         &self,

@@ -320,6 +320,27 @@ impl Directory {
         Ok(entries)
     }
 
+    /// List what this directory can still produce, plus what it could not.
+    ///
+    /// One torn leaf out of five made the ordinary listing return EIO and show
+    /// nothing, while the entries in the intact leaves were still readable and
+    /// the files still openable by name. Returning the survivors is strictly
+    /// better than returning nothing: it is what `ls`, `cp -r` and every backup
+    /// tool need in order to find anything at all.
+    pub fn list_entries_tolerant_with_omap(
+        &self,
+        dev: &BlockDevice,
+        omap: &ObjectMap,
+    ) -> (Vec<DirEntry>, crate::btree::WalkDamage) {
+        let mut entries = Vec::new();
+        let damage = self.tree.for_each_tolerant_with_omap(dev, omap, |k, v| {
+            if let Ok(entry) = DirEntry::from_kv(k, v) {
+                entries.push(entry);
+            }
+        });
+        (entries, damage)
+    }
+
     /// Rename an entry, resolving through omap.
     pub fn rename_entry_with_omap(
         &mut self,
