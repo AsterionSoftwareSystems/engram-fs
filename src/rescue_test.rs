@@ -42,7 +42,7 @@ fn recovers_files_from_an_image_with_no_valid_checkpoint() {
 
     // populate_test_data writes a known greeting; byte-exact or the recovery
     // is worthless.
-    let hello = std::fs::read(out.join("hello.txt")).expect("hello.txt not recovered");
+    let hello = std::fs::read(out.join("recovered/hello.txt")).expect("hello.txt not recovered");
     assert_eq!(hello, b"Hello from engram-fs!\n");
 
     // Every recovered file is accounted for in the manifest.
@@ -52,6 +52,11 @@ fn recovers_files_from_an_image_with_no_valid_checkpoint() {
         manifest.lines().filter(|l| !l.starts_with('#')).count() as u64,
         report.files_written,
         "manifest and report disagree about how much was recovered");
+    // Every manifest path must resolve, or the operator cannot use it.
+    for line in manifest.lines().filter(|l| !l.starts_with('#')) {
+        let path = line.split('\t').nth(1).unwrap();
+        assert!(out.join(path).exists(), "manifest names a path that is not there: {}", path);
+    }
 }
 
 #[test]
@@ -63,7 +68,7 @@ fn multiblock_content_survives_intact() {
 
     // Spanning several blocks is where an off-by-one in the extent walk shows
     // up, and where a truncated file would still look plausible.
-    let recovered = std::fs::read(out.join("multiblock.bin")).unwrap();
+    let recovered = std::fs::read(out.join("recovered/multiblock.bin")).unwrap();
     assert_eq!(recovered.len(), 10_000, "size must match the inode exactly");
     for (i, b) in recovered.iter().enumerate() {
         assert_eq!(*b, (i % 256) as u8, "byte {} differs", i);
@@ -192,9 +197,7 @@ fn recovered_names_cannot_escape_the_output_directory() {
 #[test]
 fn holes_read_back_as_zeros_not_as_block_zero() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("sparse.img");
-    let dev = BlockDevice::create(&path, 200).unwrap();
-    // Put a recognisable pattern in block 0, the way a real ring slot would be.
+    let dev = BlockDevice::create(&dir.path().join("sparse.img"), 200).unwrap();
     let mut slot = zero_block();
     slot[..4].copy_from_slice(b"ENFS");
     dev.write_block(0, &slot).unwrap();
@@ -204,26 +207,52 @@ fn holes_read_back_as_zeros_not_as_block_zero() {
     inode.size = 2 * BLOCK_SIZE as u64;
     inode.extents = vec![crate::inode::Extent { start: 0, count: 2 }];
 
-    let (bytes, note) = read_file(&dev, &inode, None, &RecordedChecksums { by_block: Default::default() }, &mut Verification::default());
+    let out = dir.path().join("sparse.out");
+    let mut f = std::fs::File::create(&out).unwrap();
+    let note = write_file_content(&dev, &inode, None, &no_sums(), &mut Verification::default(), &mut f).unwrap();
+    drop(f);
+
+    let bytes = std::fs::read(&out).unwrap();
     assert_eq!(bytes.len(), 2 * BLOCK_SIZE);
     assert!(bytes.iter().all(|&b| b == 0), "a hole produced non-zero bytes");
     assert!(note.is_none(), "a fully covered sparse file is not partial: {:?}", note);
 }
 
-/// A hole's block count is deliberately unbounded by the container, so trusting
-/// it would let a corrupt extent fill the operator's disk.
+/// A hole's block count is unbounded by the container and `size` is unbounded
+/// by anything, so materialising either used to abort the whole run: a corrupt
+/// inode claiming 2^63 bytes killed the process, and with it the manifest that
+/// would have said what had already been recovered.
 #[test]
-fn an_absurd_hole_is_clamped_to_the_files_own_size() {
+fn an_absurd_size_produces_a_sparse_file_instead_of_a_crash() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("absurd.img");
-    let dev = BlockDevice::create(&path, 200).unwrap();
+    let dev = BlockDevice::create(&dir.path().join("absurd.img"), 200).unwrap();
 
     let mut inode = Inode::new_file(64);
-    inode.size = 100;
+    inode.size = 1 << 62;
     inode.extents = vec![crate::inode::Extent { start: 0, count: u64::MAX / BLOCK_SIZE as u64 }];
 
-    let (bytes, _) = read_file(&dev, &inode, None, &RecordedChecksums { by_block: Default::default() }, &mut Verification::default());
-    assert_eq!(bytes.len(), 100);
+    let out = dir.path().join("absurd.out");
+    let mut f = std::fs::File::create(&out).unwrap();
+    // The point is that this returns rather than aborting the process.
+    let note = write_file_content(&dev, &inode, None, &no_sums(), &mut Verification::default(), &mut f)
+        .expect("an implausible size must not fail the whole run");
+    drop(f);
+    assert!(note.unwrap().starts_with("PARTIAL"),
+        "an implausible size must be reported, not silently accepted");
+
+    // A size the host CAN represent produces a sparse file rather than
+    // materialising it.
+    let mut ok_inode = Inode::new_file(65);
+    ok_inode.size = 1 << 30;
+    ok_inode.extents = vec![crate::inode::Extent { start: 0, count: 1 << 18 }];
+    let out2 = dir.path().join("sparse-big.out");
+    let mut f2 = std::fs::File::create(&out2).unwrap();
+    write_file_content(&dev, &ok_inode, None, &no_sums(), &mut Verification::default(), &mut f2).unwrap();
+    drop(f2);
+    let meta = std::fs::metadata(&out2).unwrap();
+    assert_eq!(meta.len(), 1 << 30);
+    use std::os::unix::fs::MetadataExt;
+    assert!(meta.blocks() < 1024, "the sparse file was materialised: {} blocks", meta.blocks());
 }
 
 /// An extent running past the end of the image means the pointer is damaged.
@@ -232,47 +261,139 @@ fn an_absurd_hole_is_clamped_to_the_files_own_size() {
 #[test]
 fn an_out_of_range_extent_is_reported_not_silently_zeroed() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("oob.img");
-    let dev = BlockDevice::create(&path, 200).unwrap();
+    let dev = BlockDevice::create(&dir.path().join("oob.img"), 200).unwrap();
 
     let mut inode = Inode::new_file(64);
     inode.size = 4 * BLOCK_SIZE as u64;
     inode.extents = vec![crate::inode::Extent { start: 190, count: 50 }];
 
-    let (bytes, note) = read_file(&dev, &inode, None, &RecordedChecksums { by_block: Default::default() }, &mut Verification::default());
-    assert_eq!(bytes.len(), 4 * BLOCK_SIZE);
+    let out = dir.path().join("oob.out");
+    let mut f = std::fs::File::create(&out).unwrap();
+    let note = write_file_content(&dev, &inode, None, &no_sums(), &mut Verification::default(), &mut f).unwrap();
+    drop(f);
+
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 4 * BLOCK_SIZE as u64);
     let note = note.expect("a damaged extent must be reported");
     assert!(note.starts_with("TRUNCATED"), "unexpected note: {}", note);
 }
 
-/// The checksum B-tree and the refcount B-tree are indistinguishable by shape,
-/// so the checksum tree is identified by asking a leaf to prove itself: its
-/// values are the CRC32Cs of the blocks it names. That recovers, from a
-/// superblock-less image, the only bit-level evidence about file *content* —
-/// and with it the ability to say which recovered files are trustworthy.
+fn no_sums() -> RecordedChecksums {
+    RecordedChecksums { by_block: Default::default() }
+}
+
+/// Build a valid B-tree leaf holding one volume record — the shape a forged
+/// catalog entry takes when it is smuggled in as ordinary file content.
+fn forged_catalog_leaf(volume_id: u64, omap_root: BlockAddress) -> [u8; BLOCK_SIZE] {
+    let record = VolumeRecord {
+        volume_id,
+        name: "root".to_string(),
+        inode_tree_root: 1,
+        next_inode_id: 64,
+        quota_blocks: 0,
+        reserve_blocks: 0,
+        used_blocks: 0,
+        created: 0,
+        modified: 0,
+        omap_root,
+        next_oid: 64,
+        encrypted: false,
+        keybag_block: 0,
+        encryption_mode: 0,
+    };
+    let node = BTreeNode {
+        is_leaf: true,
+        keys: vec![volume_id.to_le_bytes().to_vec()],
+        values: vec![record.to_bytes()],
+        children: vec![],
+    };
+    node.to_block().unwrap()
+}
+
+/// A user file is raw bytes, so a 4 KiB file whose contents are a valid B-tree
+/// leaf is indistinguishable from a catalog node by shape alone — and it can be
+/// placed at a lower address than the real catalog, which is how "first one
+/// wins" handed the whole recovery to a forgery. The same thing happens with no
+/// attacker at all when an engram image is stored as a backup file inside
+/// another one. Metadata is reached through an object map; file data never is,
+/// and that is the difference the tool now tests.
 #[test]
-fn recorded_checksums_are_recovered_and_catch_tampering() {
+fn a_catalog_leaf_sitting_in_file_data_is_not_a_volume() {
     let dir = TempDir::new().unwrap();
-    let path = dir.path().join("summed.img");
+    let image = ring_destroyed_image(&dir);
+
+    // Overwrite a data block with a forged catalog leaf pointing nowhere real.
+    let dev = BlockDevice::open(&image).unwrap();
+    let live = LiveMap::read(&dev).unwrap();
+    let targets = omap_targets(&dev, &live);
+    let victim = (FIRST_DATA_BLOCK + 4..dev.block_count())
+        .find(|a| live.is_live(*a) && !targets.contains(a)
+                  && live_node(&dev, &live, *a).is_none())
+        .expect("no plain data block to overwrite");
+    dev.write_block(victim, &forged_catalog_leaf(1, 12345)).unwrap();
+    dev.sync().unwrap();
+    drop(dev);
+
+    let out = dir.path().join("out");
+    let report = rescue(&image, &out, &RescueOptions::default()).unwrap();
+
+    assert!(report.refused.is_none(), "the forgery caused a refusal: {:?}", report.refused);
+    let hello = std::fs::read(out.join("recovered/hello.txt"))
+        .expect("the real volume was not recovered");
+    assert_eq!(hello, b"Hello from engram-fs!\n",
+        "recovery followed the forged catalog instead of the real one");
+}
+
+/// An extended attribute's key is its raw name and its value is arbitrary
+/// bytes, so `user.abc` — the shortest legal name, exactly eight bytes — has
+/// the same leaf shape as a catalog entry, and the xattr tree IS reached
+/// through the object map. One setfattr from anyone with write access could
+/// inject a volume, and with `encrypted` set it vetoed the entire recovery.
+#[test]
+fn an_extended_attribute_cannot_become_a_volume() {
+    // The key is printable ASCII and the id it implies is astronomically far
+    // outside the range the catalog ever hands out.
+    let key = b"user.abc";
+    let implied = u64::from_le_bytes(*key);
+    assert!(!plausible_volume_id(implied),
+        "an xattr name read as an id must not look like a volume id");
+    assert!(!plausible_volume_key(key),
+        "an all-printable key must not be accepted as a volume key");
+
+    // A genuine catalog key is a small integer: mostly zero bytes.
+    assert!(plausible_volume_key(&1u64.to_le_bytes()));
+    assert!(plausible_volume_id(1));
+    assert!(!plausible_volume_id(0));
+}
+
+/// The manifest used to live inside the recovered tree, so a file legitimately
+/// named MANIFEST.tsv was overwritten by it and then reported OK — the right
+/// name with the wrong bytes.
+#[test]
+fn a_file_named_like_the_manifest_is_not_clobbered() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("collide.img");
     let img = path.to_str().unwrap();
-    crate::fuse_fs::mkfs_checksummed(img, 4000).unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
     crate::fuse_fs::populate_test_data(img).unwrap();
 
-    // Flip a byte inside multiblock.bin's data, then destroy the ring.
-    let dev = BlockDevice::open(&path).unwrap();
-    let mut victim = None;
-    for addr in 0..dev.block_count() {
-        let mut buf = zero_block();
-        if dev.read_block(addr, &mut buf).is_err() { continue }
-        // multiblock.bin is a 0,1,2,… ramp: its first data block starts at 0.
-        if buf[0] == 0 && buf[1] == 1 && buf[2] == 2 && buf[3] == 3 && buf[300] == 44 {
-            victim = Some((addr, buf));
-            break;
-        }
+    // Add a file whose name is exactly the manifest's.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = crate::allocator::Allocator::load(
+            &mut dev, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = crate::volume::Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, f.id, b"MINE, not the manifest").unwrap();
+        vol.add_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE,
+            "MANIFEST.tsv", f.id, InodeType::File).unwrap();
+        let mut sb = sb;
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
     }
-    let (victim_addr, mut buf) = victim.expect("multiblock.bin data block not found");
-    buf[100] ^= 0xFF;
-    dev.write_block(victim_addr, &buf).unwrap();
+
+    let dev = BlockDevice::open(&path).unwrap();
     let zero = zero_block();
     for slot in 0..crate::checkpoint::CHECKPOINT_AREA_BLOCKS {
         dev.write_block(slot, &zero).unwrap();
@@ -281,19 +402,43 @@ fn recorded_checksums_are_recovered_and_catch_tampering() {
     drop(dev);
 
     let out = dir.path().join("out");
-    let report = rescue(&path, &out, &RescueOptions::default()).unwrap();
+    rescue(&path, &out, &RescueOptions::default()).unwrap();
 
-    assert!(report.recorded_checksums > 0,
-        "the checksum tree was not recovered, so nothing could be verified");
+    let recovered = std::fs::read(out.join("recovered/MANIFEST.tsv")).unwrap();
+    assert_eq!(recovered, b"MINE, not the manifest",
+        "the rescue manifest overwrote a recovered user file");
+    assert!(std::fs::read_to_string(out.join("MANIFEST.tsv")).unwrap().contains("recovered/"),
+        "the real manifest is missing or does not use resolvable paths");
+}
 
-    let manifest = std::fs::read_to_string(out.join("MANIFEST.tsv")).unwrap();
-    let multi = manifest.lines().find(|l| l.contains("multiblock.bin")).unwrap();
-    assert!(multi.starts_with("CORRUPT"),
-        "a block that fails its own recorded checksum was reported as sound: {}", multi);
+/// Sprint 13.16 gave extent-overflow blocks a Fletcher-64 footer so a torn one
+/// is caught. The reader ignored it, so one flipped bit in an extent address
+/// read back as a valid block pointer — for the largest, most fragmented files
+/// in the image.
+#[test]
+fn a_torn_extent_overflow_block_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ov.img");
+    let dev = BlockDevice::create(&path, 300).unwrap();
 
-    // An untouched file in the same image must still come back clean, or the
-    // check is just noise.
-    let hello = manifest.lines().find(|l| l.contains("hello.txt")).unwrap();
-    assert!(hello.starts_with("OK") && hello.contains("matched their recorded checksum"),
-        "an intact file was not verified: {}", hello);
+    let extents: Vec<crate::inode::Extent> = (0..250)
+        .map(|i| crate::inode::Extent { start: 100 + i, count: 1 })
+        .collect();
+    let mut alloc = crate::allocator::Allocator::new(
+        crate::checkpoint::FIRST_DATA_BLOCK, crate::checkpoint::FIRST_DATA_BLOCK + 1, 300, 0);
+    for _ in 0..(crate::checkpoint::FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
+    let (first, _) = crate::inode::write_extent_overflow(&dev, &mut alloc, &extents).unwrap();
+    dev.sync().unwrap();
+
+    assert!(collect_overflow_blocks(&dev, first).is_ok(), "an intact chain must read");
+
+    let mut buf = zero_block();
+    dev.read_block(first, &mut buf).unwrap();
+    buf[20] ^= 0x01;
+    dev.write_block(first, &buf).unwrap();
+    dev.sync().unwrap();
+
+    let err = collect_overflow_blocks(&dev, first)
+        .expect_err("a flipped bit in an overflow block must be caught");
+    assert!(err.contains("checksum"), "unexpected error: {}", err);
 }

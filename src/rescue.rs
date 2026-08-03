@@ -40,7 +40,7 @@ use std::path::Path;
 
 use crate::block::{BlockAddress, BlockDevice, BLOCK_SIZE, zero_block, BLOCK_ADDR_INVALID};
 use crate::bitmap::bitmap_blocks_needed;
-use crate::btree::BTreeNode;
+use crate::btree::{BTreeNode, BTREE_MAGIC};
 use crate::checkpoint::FIRST_DATA_BLOCK;
 use crate::directory::DirEntry;
 use crate::inode::{
@@ -54,6 +54,12 @@ use crate::volume::VolumeRecord;
 /// pointer that loops back to an ancestor would recurse until the stack dies.
 /// A SIGSEGV is the worst possible outcome for a recovery run.
 const MAX_DEPTH: u32 = 64;
+
+/// Recovered content goes under this subdirectory, and the manifest sits beside
+/// it rather than inside it. A file legitimately named MANIFEST.tsv used to be
+/// silently overwritten by the manifest and then reported OK — the right name
+/// with the wrong bytes, which is the one thing this tool must never produce.
+const RECOVERED_DIR: &str = "recovered";
 
 // ── Options and report ──────────────────────────────────────────────
 
@@ -86,6 +92,13 @@ pub struct RescueReport {
     pub live_blocks: u64,
     /// Live blocks that parse as a B-tree node.
     pub live_nodes: u64,
+    /// Live blocks that carry the B-tree magic but fail their own checksum.
+    /// Each one is metadata the filesystem placed and cannot be read back, so
+    /// whatever it described is missing from this recovery.
+    pub damaged_nodes: u64,
+    /// Snapshot records seen. Their frozen copies are still on the disk; this
+    /// version does not walk them.
+    pub snapshots: u64,
     /// Volumes found in the catalog, by name.
     pub volumes: Vec<String>,
     pub dirs_created: u64,
@@ -127,8 +140,20 @@ impl std::fmt::Display for RescueReport {
         if self.orphans > 0 {
             writeln!(f, "In lost+found:       {}", self.orphans)?;
         }
+        if self.damaged_nodes > 0 {
+            writeln!(f, "Damaged metadata:    {} block(s) carry the B-tree marker but \
+                         fail their own checksum; whatever they described is missing",
+                     self.damaged_nodes)?;
+        }
+        if self.snapshots > 0 {
+            writeln!(f, "Snapshots on disk:   {} (frozen copies NOT extracted by this tool)",
+                     self.snapshots)?;
+        }
         if !self.skipped.is_empty() {
-            writeln!(f, "\nNot recovered ({}):", self.skipped.len())?;
+            // These are not all absences: a PARTIAL or CORRUPT file IS in the
+            // output directory. Saying "not recovered" over that list sent
+            // operators looking for files that were sitting right there.
+            writeln!(f, "\nRecovered with reservations, or not at all ({}):", self.skipped.len())?;
             for s in self.skipped.iter().take(20) {
                 writeln!(f, "  {} — {}", s.what, s.why)?;
             }
@@ -286,7 +311,14 @@ fn walk_virtual_inner(
 /// That self-reference is what separates an inode leaf from a volume-catalog
 /// leaf, which also has an 8-byte key.
 fn as_inode_entry(key: &[u8], value: &[u8]) -> Option<(InodeId, Vec<u8>)> {
-    if key.len() != 8 || value.len() < 80 {
+    // A volume-catalog entry is keyed the same way AND begins with the same
+    // eight bytes, because a VolumeRecord starts with its volume id. What
+    // separates them is the v4 checksum marker at offset 10: in a record that
+    // byte is the first byte of the volume's name, and 0xCC cannot begin a
+    // UTF-8 string. Without this test a volume whose name is one to three
+    // characters long was read as an inode and dropped, taking the entire
+    // image's entry point with it.
+    if key.len() != 8 || value.len() < 84 || value[10] != crate::inode::INODE_CHECKSUM_MARKER {
         return None;
     }
     let id = u64::from_le_bytes(key.try_into().ok()?);
@@ -387,50 +419,187 @@ struct FoundVolume {
     record: VolumeRecord,
 }
 
-/// Sweep the image for volume records.
+/// Every physical address that some live object map maps an OID to.
 ///
-/// The volume catalog is itself an omap-addressed tree whose root lived in the
-/// superblock, so it cannot be descended. Its leaves, though, are ordinary live
-/// blocks, and each carries a complete `VolumeRecord` — including the physical
-/// address of that volume's omap, which is the entry point everything else
-/// hangs off. Harvesting the leaves directly sidesteps the missing root.
-fn find_volumes(dev: &BlockDevice, live: &LiveMap, report: &mut RescueReport) -> Vec<FoundVolume> {
-    let mut by_id: HashMap<u64, VolumeRecord> = HashMap::new();
-    let mut nodes = 0u64;
-
+/// This is the difference between a structure the filesystem placed and a
+/// sequence of bytes that merely looks like one. Metadata nodes are reached
+/// through an object map, so their addresses appear here; a file's data blocks
+/// never do, because file extents are physical and bypass the map entirely.
+///
+/// It is what stops a 4 KiB user file whose contents happen to be a valid
+/// B-tree leaf — or, with no attacker at all, an ordinary engram image stored
+/// as a backup file inside this one — from being read as the volume catalog and
+/// redirecting the whole recovery.
+fn omap_targets(dev: &BlockDevice, live: &LiveMap) -> HashSet<BlockAddress> {
+    let mut targets = HashSet::new();
     for addr in 0..live.total_blocks {
         if !live.is_live(addr) {
             continue;
         }
         let Some(node) = live_node(dev, live, addr) else { continue };
-        nodes += 1;
-        if !node.is_leaf {
+        if !node.is_leaf || node.keys.is_empty() {
             continue;
         }
-        for (k, v) in node.keys.iter().zip(node.values.iter()) {
-            if k.len() != 8 || as_inode_entry(k, v).is_some() {
-                continue;
+        // Every entry must have the omap shape, or this is some other tree
+        // that happens to contain a few 8/8 pairs.
+        if node.keys.iter().zip(node.values.iter()).all(|(k, v)| k.len() == 8 && v.len() == 8) {
+            for v in &node.values {
+                targets.insert(u64::from_le_bytes(v.as_slice().try_into().unwrap()));
             }
-            let Ok(record) = VolumeRecord::from_bytes(v) else { continue };
-            // The catalog keys by volume id; a record whose key disagrees with
-            // its own id is a coincidence, not a catalog entry.
-            if u64::from_le_bytes(k.as_slice().try_into().unwrap()) != record.volume_id {
-                continue;
+        }
+    }
+    targets
+}
+
+/// Volume ids are handed out as "one more than the largest in the catalog",
+/// starting at 1, so a real container's ids are small and dense. This bound is
+/// what keeps an extended attribute from becoming a volume: an xattr's key is
+/// its raw name, and the shortest legal one — `user.abc` — is exactly eight
+/// bytes, which read as a little-endian integer is about 7·10^18. One
+/// `setfattr` from anyone with write access to any file was otherwise enough to
+/// inject a second volume and, with `encrypted` set, veto an entire recovery.
+fn plausible_volume_id(id: u64) -> bool {
+    id >= 1 && id <= 65_535
+}
+
+/// The same guard stated in terms of the key, because that is the shape the
+/// attack actually takes: an attribute name is printable ASCII, and a volume id
+/// in the plausible range never is.
+fn plausible_volume_key(key: &[u8]) -> bool {
+    !key.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
+}
+
+/// Find the volume records, and refuse rather than guess when they disagree.
+///
+/// The volume catalog is an omap-addressed tree whose root lived in the
+/// superblock, so it cannot be descended; its leaves have to be recognised
+/// among the live blocks. Two things make that safe. A candidate leaf's address
+/// must be one an object map actually points at, which rules out anything
+/// living inside a file's data. And every entry in the leaf must be a volume
+/// record keyed by its own id, which rules out an extended-attribute leaf
+/// carrying one crafted attribute — an xattr is enough to inject a second
+/// "root" volume otherwise, and one `setfattr` from any user with write access
+/// was enough to redirect or veto an entire recovery.
+///
+/// If two different records still claim one volume id, the bitmap cannot say
+/// which is current, and that is exactly the condition this module refuses on
+/// rather than picking by block address.
+fn find_volumes(
+    dev: &BlockDevice,
+    live: &LiveMap,
+    report: &mut RescueReport,
+) -> Result<Vec<FoundVolume>, String> {
+    let targets = omap_targets(dev, live);
+    let mut by_id: HashMap<u64, Vec<(BlockAddress, VolumeRecord)>> = HashMap::new();
+    let mut nodes = 0u64;
+    let mut unreadable = 0u64;
+    let mut snapshots = 0u64;
+
+    for addr in 0..live.total_blocks {
+        if !live.is_live(addr) {
+            continue;
+        }
+        let mut buf = zero_block();
+        if dev.read_block_raw(addr, &mut buf).is_err() {
+            continue;
+        }
+        // Distinguish "not a node" from "a node whose checksum failed": the
+        // second means a live metadata block was damaged, and silently
+        // dropping it is how five of eight files disappear from a run that
+        // still prints a clean summary.
+        let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let node = match BTreeNode::from_block(&buf, addr) {
+            Ok(n) => { nodes += 1; n }
+            Err(_) if magic == BTREE_MAGIC => { unreadable += 1; continue }
+            Err(_) => continue,
+        };
+        if !node.is_leaf || node.keys.is_empty() {
+            continue;
+        }
+        if !targets.contains(&addr) {
+            continue;
+        }
+
+        // Snapshots are worth naming even though this version does not walk
+        // them: an operator told "1 file recovered" needs to know that frozen
+        // copies of the rest are still on the disk.
+        if node.keys.iter().zip(node.values.iter())
+            .all(|(k, v)| crate::snapshot::SnapshotRecord::from_bytes(v)
+                 .map_or(false, |r| r.name.as_bytes() == k.as_slice()))
+        {
+            snapshots += node.keys.len() as u64;
+            continue;
+        }
+
+        let mut records = Vec::new();
+        let consistent = node.keys.iter().zip(node.values.iter()).all(|(k, v)| {
+            if k.len() != 8 || !plausible_volume_key(k) {
+                return false;
             }
-            by_id.entry(record.volume_id).or_insert(record);
+            match VolumeRecord::from_bytes(v) {
+                Ok(r) if u64::from_le_bytes(k.as_slice().try_into().unwrap()) == r.volume_id
+                      && plausible_volume_id(r.volume_id) => {
+                    records.push(r);
+                    true
+                }
+                _ => false,
+            }
+        });
+        if !consistent {
+            continue;
+        }
+        for r in records {
+            by_id.entry(r.volume_id).or_default().push((addr, r));
         }
     }
 
     report.live_nodes = nodes;
-    let mut out: Vec<FoundVolume> = by_id.into_values().map(|record| FoundVolume { record }).collect();
+    report.damaged_nodes = unreadable;
+    report.snapshots = snapshots;
+
+    // Only the fields that steer the reconstruction decide whether two records
+    // conflict. Successive catalog writes in one session differ in `modified`
+    // by a millisecond while naming the same trees, and refusing on that would
+    // reject every healthy image. Two records that disagree about which object
+    // map or which inode tree to read are a different matter: they describe
+    // different filesystems, and nothing left in the image says which one is
+    // current.
+    fn steering(r: &VolumeRecord) -> (u64, u64, u64, u64) {
+        (r.omap_root, r.inode_tree_root, r.next_oid, r.next_inode_id)
+    }
+
+    let mut out: Vec<FoundVolume> = Vec::new();
+    let mut ambiguous = Vec::new();
+    for (id, mut candidates) in by_id {
+        let head = steering(&candidates[0].1);
+        if candidates.iter().any(|(_, r)| steering(r) != head) {
+            ambiguous.push(format!(
+                "volume {} has {} records naming different trees (blocks {})",
+                id, candidates.len(),
+                candidates.iter().map(|(a, _)| a.to_string()).collect::<Vec<_>>().join(", ")));
+            continue;
+        }
+        // Identical destinations: any of them reconstructs the same thing.
+        candidates.sort_by_key(|(_, r)| r.modified);
+        out.push(FoundVolume { record: candidates.pop().unwrap().1 });
+    }
+
+    if !ambiguous.is_empty() {
+        return Err(format!(
+            "two or more volume records claim the same volume, and nothing in the \n\
+             image can say which is current: {}.\n\
+             Picking one by block address is how a recovery silently rebuilds a \n\
+             superseded generation under the live names.",
+            ambiguous.join("; ")));
+    }
+
     out.sort_by_key(|v| v.record.volume_id);
-    out
+    Ok(out)
 }
 
 // ── Namespace reconstruction, per volume ────────────────────────────
 
 struct VolumeTree {
-    name: String,
     /// Inode plus the first block of its extent-overflow chain, when its
     /// extents did not fit inline. The chain address is only available at parse
     /// time, so it is kept here rather than re-derived later.
@@ -517,7 +686,7 @@ fn load_volume(dev: &BlockDevice, live: &LiveMap, rec: &VolumeRecord) -> VolumeT
         }
     }
 
-    VolumeTree { name: rec.name.clone(), inodes, ambiguous, bad_crc, children }
+    VolumeTree { inodes, ambiguous, bad_crc, children }
 }
 
 // ── Paths ───────────────────────────────────────────────────────────
@@ -603,12 +772,6 @@ fn unextractable(inode: &Inode) -> Option<&'static str> {
     None
 }
 
-/// Read a file's bytes from its extents.
-///
-/// File and symlink extents hold physical block addresses — no omap
-/// translation — which is what makes extraction possible at all once the trees
-/// have been rebuilt. A `start` of 0 is a hole, not block 0: the live read path
-/// emits zeros without touching the disk, and block 0 is a checkpoint slot.
 /// How a recovered file's bytes stood up to the checksums the filesystem had
 /// recorded for them. `checked` of zero is the common case: sampling records
 /// roughly one block in 64 unless the image was formatted `--checksum-all`.
@@ -632,36 +795,74 @@ impl Verification {
     }
 }
 
-fn read_file(
+/// The path a manifest line names, relative to the output directory rather than
+/// to a volume. A manifest whose paths do not resolve is a manifest an operator
+/// cannot use, and in multi-volume mode identical rows described different
+/// files.
+fn manifest_path(dir_name: &str, rel: &str, prefix_volume: bool) -> String {
+    if prefix_volume {
+        format!("{}/{}/{}", RECOVERED_DIR, dir_name, rel)
+    } else {
+        format!("{}/{}", RECOVERED_DIR, rel)
+    }
+}
+
+/// Copy a file's bytes out of the image, streaming block by block.
+///
+/// File and symlink extents hold physical block addresses — no object-map
+/// translation — which is what makes extraction possible once the trees have
+/// been rebuilt. Three things are deliberate here. A `start` of 0 is a hole,
+/// not block 0: the live read path emits zeros without touching the disk, and
+/// block 0 is a checkpoint slot, so reading it would splice ring metadata into
+/// the middle of a user's file. Holes and any uncovered tail are made with
+/// `set_len` rather than materialised, because a hole's block count is not
+/// bounded by the container and `size` is not bounded by anything — a corrupt
+/// inode claiming 2^63 bytes used to abort the whole run trying to allocate it.
+/// And nothing is ever read into memory beyond one block at a time.
+fn write_file_content(
     dev: &BlockDevice,
     inode: &Inode,
     overflow: Option<BlockAddress>,
     sums: &RecordedChecksums,
     verify: &mut Verification,
-) -> (Vec<u8>, Option<String>) {
-    let mut extents = inode.extents.clone();
-    let mut note = None;
+    out: &mut std::fs::File,
+) -> Result<Option<String>, String> {
+    use std::io::{Seek, SeekFrom, Write};
 
+    let mut note: Option<String> = None;
+    let mut extents = inode.extents.clone();
     if let Some(first) = overflow {
         match collect_overflow_blocks(dev, first) {
             Ok((_, ext)) => extents = ext,
-            Err(e) => return (Vec::new(), Some(format!("extent overflow chain unreadable: {}", e))),
+            Err(e) => {
+                out.set_len(0).map_err(|e| e.to_string())?;
+                return Ok(Some(format!("extent overflow chain unreadable: {}", e)));
+            }
         }
     }
 
-    let mut out: Vec<u8> = Vec::with_capacity(inode.size.min(1 << 24) as usize);
-    let total = dev.block_count();
+    // The declared size is the file's length; the extents say which parts of it
+    // have physical storage, and everything else is a hole. The size field is
+    // CRC-protected but the extents are not, so a size the host filesystem
+    // cannot even represent means the header is damaged — the bytes the extents
+    // DO cover are still worth recovering, so note it and carry on rather than
+    // losing the file to its own length field.
+    let declared = out.set_len(inode.size).is_ok();
+    if !declared {
+        note = Some(format!(
+            "PARTIAL: declared size {} is not representable; only the bytes the \
+             extents cover were written", inode.size));
+    }
 
-    for ext in &extents {
-        if out.len() as u64 >= inode.size {
+    let total = dev.block_count();
+    let mut pos: u64 = 0;
+
+    'extents: for ext in &extents {
+        if pos >= inode.size {
             break;
         }
         if ext.is_hole() {
-            // A hole's count is not bounded by the container, so clamp the
-            // zero-fill to the file's own size rather than trusting it.
-            let want = (ext.count.saturating_mul(BLOCK_SIZE as u64))
-                .min(inode.size - out.len() as u64);
-            out.resize(out.len() + want as usize, 0);
+            pos = pos.saturating_add(ext.count.saturating_mul(BLOCK_SIZE as u64));
             continue;
         }
         if ext.start.checked_add(ext.count).map_or(true, |end| end > total) {
@@ -671,13 +872,13 @@ fn read_file(
             break;
         }
         for b in 0..ext.count {
-            if out.len() as u64 >= inode.size {
-                break;
+            if pos >= inode.size {
+                break 'extents;
             }
             let mut buf = zero_block();
             if dev.read_block_raw(ext.start + b, &mut buf).is_err() {
                 note = Some(format!("TRUNCATED: block {} unreadable", ext.start + b));
-                break;
+                break 'extents;
             }
             verify.blocks += 1;
             if let Some(ok) = sums.check(ext.start + b, &buf) {
@@ -686,23 +887,47 @@ fn read_file(
                     verify.failed += 1;
                 }
             }
-            let want = ((inode.size - out.len() as u64) as usize).min(BLOCK_SIZE);
-            out.extend_from_slice(&buf[..want]);
+            let want = ((inode.size - pos) as usize).min(BLOCK_SIZE);
+            out.seek(SeekFrom::Start(pos)).map_err(|e| format!("seek: {}", e))?;
+            out.write_all(&buf[..want]).map_err(|e| format!("write: {}", e))?;
+            pos += want as u64;
         }
     }
 
-    // The live read path zero-fills a tail the extents do not cover. Do the
-    // same, but say so — a zero tail the operator does not know about is
+    // A tail the extents never covered reads back as zeros, the same as the
+    // live path. Say so: a zero tail the operator does not know about is
     // indistinguishable from real data.
-    if (out.len() as u64) < inode.size {
-        if note.is_none() {
-            note = Some(format!(
-                "TRUNCATED: extents cover {} of {} bytes; tail zero-filled",
-                out.len(), inode.size));
-        }
-        out.resize(inode.size as usize, 0);
+    if declared && note.is_none() && pos < inode.size {
+        note = Some(format!(
+            "PARTIAL: extents cover {} of {} bytes; the rest reads as zeros",
+            pos, inode.size));
     }
-    (out, note)
+    Ok(note)
+}
+
+/// Read a symlink's target. Bounded: a target is a path, and a multi-megabyte
+/// one is a damaged inode rather than a link worth recreating.
+fn read_link_target(dev: &BlockDevice, inode: &Inode) -> Vec<u8> {
+    const MAX: u64 = 4 * BLOCK_SIZE as u64;
+    let mut out = Vec::new();
+    let limit = inode.size.min(MAX);
+    for ext in &inode.extents {
+        if out.len() as u64 >= limit || ext.is_hole() {
+            continue;
+        }
+        for b in 0..ext.count {
+            if out.len() as u64 >= limit || ext.start + b >= dev.block_count() {
+                break;
+            }
+            let mut buf = zero_block();
+            if dev.read_block_raw(ext.start + b, &mut buf).is_err() {
+                return out;
+            }
+            let want = ((limit - out.len() as u64) as usize).min(BLOCK_SIZE);
+            out.extend_from_slice(&buf[..want]);
+        }
+    }
+    out
 }
 
 // ── Entry point ─────────────────────────────────────────────────────
@@ -738,7 +963,13 @@ pub fn rescue(
         return Ok(report);
     }
 
-    let volumes = find_volumes(&dev, &live, &mut report);
+    let volumes = match find_volumes(&dev, &live, &mut report) {
+        Ok(v) => v,
+        Err(why) => {
+            report.refused = Some(why);
+            return Ok(report);
+        }
+    };
     if volumes.is_empty() {
         report.refused = Some(
             "no volume record survived. Without one there is no entry point to any \
@@ -748,32 +979,57 @@ pub fn rescue(
         return Ok(report);
     }
 
+    // Name what was found before deciding whether it can be used, so a refusal
+    // does not print "(none found)" one line above naming the volume it
+    // refused on.
     for v in &volumes {
-        if v.record.encrypted {
-            report.refused = Some(format!(
-                "volume '{}' is encrypted. AES-XTS is unauthenticated, so decrypting \
-                 with the wrong key yields plausible bytes rather than an error — \
-                 attempting it would fill the output with convincing garbage.",
-                v.record.name));
-            return Ok(report);
-        }
         report.volumes.push(v.record.name.clone());
     }
 
+    // Volume-wide encryption puts the volume's whole tree beyond reach. Per-file
+    // encryption (mode 2) does not: the metadata is plaintext, so the namespace
+    // and every unencrypted file in it are recoverable, and only the encrypted
+    // files are skipped one by one.
+    if let Some(v) = volumes.iter().find(|v| v.record.encrypted && v.record.encryption_mode != 2) {
+        report.refused = Some(format!(
+            "volume '{}' is encrypted. AES-XTS is unauthenticated, so decrypting \
+             with the wrong key yields plausible bytes rather than an error — \
+             attempting it would fill the output with convincing garbage.",
+            v.record.name));
+        return Ok(report);
+    }
+
     if opts.report_only {
+        // A preview is only useful if it previews the real run: count names
+        // rather than inodes (a hard-linked file is written once per name),
+        // leave out what the tool already knows it cannot extract, and say why.
         for v in &volumes {
             let tree = load_volume(&dev, &live, &v.record);
             let paths = resolve_paths(&tree);
-            report.files_written += tree.inodes.values()
-                .filter(|(i, _)| i.inode_type != InodeType::Directory).count() as u64;
-            report.dirs_created += tree.inodes.values()
-                .filter(|(i, _)| i.inode_type == InodeType::Directory).count() as u64;
-            report.orphans += tree.inodes.keys()
-                .filter(|id| paths.get(id).map_or(true, |p| p.is_empty())).count() as u64;
+            for (id, (inode, _)) in &tree.inodes {
+                if inode.inode_type == InodeType::Directory {
+                    report.dirs_created += 1;
+                    continue;
+                }
+                let names = paths.get(id).map_or(1, |p| p.len().max(1)) as u64;
+                let orphan = paths.get(id).map_or(true, |p| p.is_empty());
+                if let Some(why) = unextractable(inode) {
+                    report.skipped.push(Skipped {
+                        what: format!("inode {}", id),
+                        why: why.to_string(),
+                    });
+                    continue;
+                }
+                report.files_written += names;
+                report.bytes_written += inode.size * names;
+                if orphan {
+                    report.orphans += names;
+                }
+            }
             for id in &tree.bad_crc {
                 report.skipped.push(Skipped {
-                    what: format!("{}:inode {}", tree.name, id),
-                    why: "header checksum mismatch".into(),
+                    what: format!("inode {}", id),
+                    why: "header checksum mismatch: size and type cannot be trusted".into(),
                 });
             }
         }
@@ -784,11 +1040,39 @@ pub fn rescue(
     report.recorded_checksums = sums.len() as u64;
 
     prepare_outdir(outdir, opts)?;
+
+    // Two volumes whose names differ only in a character `safe_name` rewrites
+    // — a '/' becomes '_' — would land on one subtree and overwrite each
+    // other. Disambiguate by id, which is unique by construction.
+    let mut used: HashSet<String> = HashSet::new();
+    let prefix = volumes.len() > 1;
+    let mut dirs: Vec<String> = Vec::new();
     for v in &volumes {
-        let tree = load_volume(&dev, &live, &v.record);
-        extract_volume(&dev, &tree, &sums, outdir, volumes.len() > 1, &mut report)?;
+        let mut name = safe_name(&v.record.name);
+        if !used.insert(name.clone()) {
+            name = format!("{}-vol{}", name, v.record.volume_id);
+            used.insert(name.clone());
+        }
+        dirs.push(name);
     }
+
+    let mut failure: Option<String> = None;
+    for (v, dir) in volumes.iter().zip(dirs.iter()) {
+        let tree = load_volume(&dev, &live, &v.record);
+        if let Err(e) = extract_volume(&dev, &tree, &sums, outdir, dir, prefix, &mut report) {
+            // Keep whatever was recovered and still write the record of it.
+            // Discarding the manifest on the way out left files on disk with
+            // no way to tell a zero-filled partial from a good one.
+            failure = Some(e);
+            break;
+        }
+    }
+
     write_manifest(outdir, &report)?;
+    if let Some(e) = failure {
+        return Err(format!(
+            "{}\nPartial results and MANIFEST.tsv were kept in {}.", e, outdir.display()));
+    }
 
     Ok(report)
 }
@@ -811,11 +1095,13 @@ fn prepare_outdir(outdir: &Path, opts: &RescueOptions) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_volume(
     dev: &BlockDevice,
     tree: &VolumeTree,
     sums: &RecordedChecksums,
     outdir: &Path,
+    dir_name: &str,
     prefix_volume: bool,
     report: &mut RescueReport,
 ) -> Result<(), String> {
@@ -823,16 +1109,17 @@ fn extract_volume(
     // Several volumes reuse the same inode ids for unrelated files, so their
     // trees only stay distinct if each gets its own subdirectory.
     let base = if prefix_volume {
-        outdir.join(safe_name(&tree.name))
+        outdir.join(RECOVERED_DIR).join(dir_name)
     } else {
-        outdir.to_path_buf()
+        outdir.join(RECOVERED_DIR)
     };
 
     for id in &tree.bad_crc {
-        report.skipped.push(Skipped {
-            what: format!("inode {}", id),
-            why: "header checksum mismatch: size and type cannot be trusted".into(),
-        });
+        let why = "header checksum mismatch: size and type cannot be trusted";
+        report.skipped.push(Skipped { what: format!("inode {}", id), why: why.into() });
+        // The report tells the operator to consult the manifest, so anything
+        // it declines has to be in there.
+        report.manifest.push(format!("FAILED\t(no path: inode {})\t{}\t?\t{}", id, id, why));
     }
 
     // Directories first, so files have somewhere to land.
@@ -865,72 +1152,89 @@ fn extract_volume(
             continue;
         }
 
-        // Read once, write under each of the inode's names: a hard-linked file
-        // has more than one and dropping the extras loses real structure.
+        // Read once into the first name, then hard-link the rest: a
+        // hard-linked file has more than one name and dropping the extras
+        // loses real structure, while re-reading would double the I/O and can
+        // disagree with itself on a failing device.
         let mut verify = Verification::default();
-        let (bytes, note) = read_file(dev, inode, *overflow, sums, &mut verify);
         let generations = if tree.ambiguous.contains(id) {
             " (SEVERAL GENERATIONS on disk; newest by mtime chosen)"
         } else {
             ""
         };
 
+        let mut first_written: Option<std::path::PathBuf> = None;
         for rel in &names {
             let target = base.join(rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {:?}: {}", parent, e))?;
-            }
-
-            if inode.inode_type == InodeType::Symlink {
-                let link_target = String::from_utf8_lossy(&bytes).to_string();
-                // A dangling or absolute target is normal; recreate it as-is
-                // and let the operator judge.
-                let _ = std::fs::remove_file(&target);
-                std::os::unix::fs::symlink(&link_target, &target)
-                    .map_err(|e| format!("symlink {:?}: {}", target, e))?;
-                report.manifest.push(format!(
-                    "SYMLINK\t{}\t{}\t{}\t-> {}{}", rel, id, inode.size, link_target, generations));
-                report.files_written += 1;
-                if orphan { report.orphans += 1; }
-                continue;
-            }
-
-            std::fs::write(&target, &bytes)
-                .map_err(|e| format!("write {:?}: {}", target, e))?;
-
-            report.files_written += 1;
-            report.bytes_written += bytes.len() as u64;
-            if orphan { report.orphans += 1; }
-            match note {
-                Some(ref n) => {
-                    report.skipped.push(Skipped { what: rel.clone(), why: n.clone() });
-                    report.manifest.push(format!(
-                        "PARTIAL\t{}\t{}\t{}\t{}{}", rel, id, inode.size, n, generations));
+            // One unwritable name — a component longer than NAME_MAX, a
+            // permission problem — must cost that name and nothing else. This
+            // used to abort the run, losing every file after it AND the
+            // manifest that would have said what happened.
+            let outcome: Result<Option<String>, String> = (|| {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create {}: {}", parent.display(), e))?;
                 }
-                None if !generations.is_empty() => {
-                    report.skipped.push(Skipped {
-                        what: rel.clone(),
-                        why: "several on-disk generations; newest by mtime chosen".into(),
-                    });
-                    report.manifest.push(format!(
-                        "AMBIGUOUS\t{}\t{}\t{}\theader CRC verified;{}", rel, id, inode.size, generations));
+
+                if inode.inode_type == InodeType::Symlink {
+                    let raw = read_link_target(dev, inode);
+                    // Recreate the target byte for byte. Decoding it as UTF-8
+                    // and replacing what does not fit silently rewrites the
+                    // link to point somewhere else.
+                    let link_target: &std::ffi::OsStr =
+                        std::os::unix::ffi::OsStrExt::from_bytes(&raw[..]);
+                    let _ = std::fs::remove_file(&target);
+                    std::os::unix::fs::symlink(link_target, &target)
+                        .map_err(|e| format!("symlink {}: {}", target.display(), e))?;
+                    return Ok(None);
                 }
-                None if verify.failed > 0 => {
-                    // The image itself recorded what these bytes should hash
-                    // to, and they do not. The file is written anyway — it is
-                    // the only copy — but saying OK here would be a lie.
-                    report.skipped.push(Skipped {
-                        what: rel.clone(),
-                        why: verify.describe(),
-                    });
-                    report.manifest.push(format!(
-                        "CORRUPT\t{}\t{}\t{}\t{}", rel, id, inode.size, verify.describe()));
+
+                if let Some(ref src) = first_written {
+                    let _ = std::fs::remove_file(&target);
+                    return match std::fs::hard_link(src, &target) {
+                        Ok(()) => Ok(None),
+                        // Not every destination supports links; a copy keeps
+                        // the data, which is the point.
+                        Err(_) => std::fs::copy(src, &target)
+                            .map(|_| None)
+                            .map_err(|e| format!("copy {}: {}", target.display(), e)),
+                    };
                 }
-                None => {
+
+                let mut file = std::fs::File::create(&target)
+                    .map_err(|e| format!("create {}: {}", target.display(), e))?;
+                let note = write_file_content(dev, inode, *overflow, sums, &mut verify, &mut file)?;
+                first_written = Some(target.clone());
+                Ok(note)
+            })();
+
+            let full = manifest_path(dir_name, rel, prefix_volume);
+            match outcome {
+                Err(why) => {
+                    report.skipped.push(Skipped { what: full.clone(), why: why.clone() });
                     report.manifest.push(format!(
-                        "OK\t{}\t{}\t{}\theader CRC verified; {}",
-                        rel, id, inode.size, verify.describe()));
+                        "FAILED\t{}\t{}\t{}\t{}", full, id, inode.size, why));
+                }
+                Ok(note) => {
+                    report.files_written += 1;
+                    report.bytes_written += inode.size;
+                    if orphan { report.orphans += 1; }
+                    let status = match (&note, verify.failed > 0, generations.is_empty()) {
+                        (Some(_), _, _) => "PARTIAL",
+                        (None, true, _) => "CORRUPT",
+                        (None, false, false) => "AMBIGUOUS",
+                        (None, false, true) => "OK",
+                    };
+                    let detail = match &note {
+                        Some(n) => format!("{}{}", n, generations),
+                        None => format!("header CRC verified; {}{}",
+                                        verify.describe(), generations),
+                    };
+                    if status != "OK" {
+                        report.skipped.push(Skipped { what: full.clone(), why: detail.clone() });
+                    }
+                    report.manifest.push(format!(
+                        "{}\t{}\t{}\t{}\t{}", status, full, id, inode.size, detail));
                 }
             }
         }

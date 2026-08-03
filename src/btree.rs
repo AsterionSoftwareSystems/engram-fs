@@ -36,7 +36,9 @@ use crate::block::{Block, BlockAddress, BlockError, BLOCK_SIZE, BLOCK_ADDR_INVAL
 use crate::checksum::fletcher64;
 use crate::omap::ObjectMap;
 
-const BTREE_MAGIC: u32 = 0x42545245; // "BTRE"
+/// Node magic. Written little-endian, so on disk the bytes read "ERTB" — a
+/// byte-grep for "BTRE" finds nothing.
+pub const BTREE_MAGIC: u32 = 0x42545245;
 const HEADER_SIZE: usize = 16;
 
 /// Ceiling on tree height. A B-tree over a 2^64-block container never comes

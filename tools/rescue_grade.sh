@@ -17,6 +17,16 @@ OUT="${1:?usage: rescue_grade.sh <outdir> [manifest]}"
 MANIFEST="${2:-/tmp/rescue-fixtures/manifest.txt}"
 
 [ -d "$OUT" ] || { echo "no such output directory: $OUT" >&2; exit 2; }
+# Recovered content lives under recovered/ so nothing can collide with the
+# manifest; a multi-volume run adds one level per volume beneath it.
+if [ -d "$OUT/recovered" ]; then
+    if [ "$(find "$OUT/recovered" -mindepth 1 -maxdepth 1 -type d | wc -l)" = 1 ] \
+       && [ "$(find "$OUT/recovered" -mindepth 1 -maxdepth 1 ! -type d | wc -l)" = 0 ]; then
+        OUT="$(find "$OUT/recovered" -mindepth 1 -maxdepth 1 -type d)"
+    else
+        OUT="$OUT/recovered"
+    fi
+fi
 [ -f "$MANIFEST" ] || { echo "no such manifest: $MANIFEST" >&2; exit 2; }
 
 exact=0; wrong=0; missing=0

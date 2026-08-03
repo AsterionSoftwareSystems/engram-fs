@@ -275,9 +275,17 @@ fn main() {
                     if report.refused.is_some() {
                         process::exit(3);
                     }
-                    if !opts.report_only {
-                        eprintln!("\nRecovered into {} — see MANIFEST.tsv for per-file provenance.",
-                                  outdir);
+                    if opts.report_only {
+                        // nothing written; the report above is the whole output
+                    } else if report.files_written == 0 {
+                        // Printing "Recovered into <dir>" over an empty
+                        // directory reads as success. It is not.
+                        eprintln!("\nNothing was recovered into {}.", outdir);
+                        process::exit(3);
+                    } else {
+                        eprintln!("\nRecovered into {}/{} — see {}/MANIFEST.tsv for \
+                                   per-file provenance.",
+                                  outdir, "recovered", outdir);
                     }
                 }
                 Err(e) => {

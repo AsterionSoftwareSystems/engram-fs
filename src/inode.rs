@@ -139,7 +139,7 @@ const OVERFLOW_FLAG: u32 = 0x8000_0000;
 
 /// Marker byte at offset 10 in inode serialization indicating v4 format
 /// with per-inode CRC32C checksum (Sprint 13.16).
-const INODE_CHECKSUM_MARKER: u8 = 0xCC;
+pub const INODE_CHECKSUM_MARKER: u8 = 0xCC;
 
 /// Size of the Fletcher-64 footer in extent overflow blocks.
 const OVERFLOW_CHECKSUM_SIZE: usize = 8;
@@ -214,7 +214,6 @@ pub fn read_extent_overflow(
         if magic != EXTENT_OVERFLOW_MAGIC {
             return Err(format!("bad overflow magic at block {}: 0x{:08X}", addr, magic));
         }
-
         // Verify Fletcher-64 footer
         let checksum_offset = BLOCK_SIZE - OVERFLOW_CHECKSUM_SIZE;
         let stored = u64::from_le_bytes(buf[checksum_offset..checksum_offset+8].try_into().unwrap());
@@ -272,6 +271,20 @@ pub fn collect_overflow_blocks(
         let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         if magic != EXTENT_OVERFLOW_MAGIC {
             return Err(format!("bad overflow magic at block {}: 0x{:08X}", addr, magic));
+        }
+        // Sprint 13.16 gave these blocks a Fletcher-64 footer so a torn one is
+        // caught, and `read_extent_overflow` checks it — this walker did not.
+        // Every caller that reads extents through here (salvage, and the free
+        // path) accepted a flipped bit in an extent address as a valid block
+        // pointer, for the largest and most fragmented files in the image.
+        let checksum_offset = BLOCK_SIZE - OVERFLOW_CHECKSUM_SIZE;
+        let stored = u64::from_le_bytes(
+            buf[checksum_offset..checksum_offset + 8].try_into().unwrap());
+        let computed = fletcher64(&buf[0..checksum_offset]);
+        if stored != computed {
+            return Err(format!(
+                "overflow block {} checksum mismatch: stored=0x{:016X} computed=0x{:016X}",
+                addr, stored, computed));
         }
         let next = u64::from_le_bytes(buf[4..12].try_into().unwrap());
         let count = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
