@@ -1056,8 +1056,6 @@ fn smoke_k_encryption() {
         // Flush encrypted volume data to disk before clearing VEK.
         dev.sync().unwrap();
 
-        // Take VEK before container metadata writes (catalog, allocator, checkpoint).
-        let saved_vek = dev.take_encryption_key();
 
         let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
         let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
@@ -1072,9 +1070,6 @@ fn smoke_k_encryption() {
         engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         // Restore VEK (not needed since we drop dev, but for correctness).
-        if let Some((vek, start)) = saved_vek {
-            dev.restore_encryption_key(vek, start);
-        }
     }
 
     // ── Step 3: Reopen with correct passphrase → verify data intact ──
@@ -1461,7 +1456,6 @@ fn smoke_m_trim_defrag_encrypted() {
         vol.record.next_oid = omap.next_oid();
 
         dev.sync().unwrap();
-        let saved_vek = dev.take_encryption_key();
 
         let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
         let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
@@ -1476,9 +1470,6 @@ fn smoke_m_trim_defrag_encrypted() {
         sb.checksum_tree_root = alloc.checksum_tree_root();
         engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
-        if let Some((vek, start)) = saved_vek {
-            dev.restore_encryption_key(vek, start);
-        }
     }
 
     // ── Step 3: Reopen, analyze fragmentation ──
@@ -1533,7 +1524,6 @@ fn smoke_m_trim_defrag_encrypted() {
         vol.record.next_oid = omap.next_oid();
 
         dev.sync().unwrap();
-        let saved_vek = dev.take_encryption_key();
 
         let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
         let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
@@ -1548,9 +1538,6 @@ fn smoke_m_trim_defrag_encrypted() {
         sb.checksum_tree_root = alloc.checksum_tree_root();
         engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
-        if let Some((vek, start)) = saved_vek {
-            dev.restore_encryption_key(vek, start);
-        }
     }
 
     // ── Step 5: Offline trim on encrypted image ──
@@ -2794,9 +2781,8 @@ fn polarity_census_reports_plaintext_on_an_unencrypted_image() {
 // reads as a defect of one tree. A snapshot bumps every reachable block to
 // rc >= 2, which is the only thing that materialises the refcount tree. This
 // builds that fixture on an ENCRYPTED image, and both trees behave the same:
-// their roots land above `encrypt_start`, reach disk in plaintext because
-// `alloc.flush` runs inside the `take_encryption_key` window, and decrypt to
-// noise for anything that unlocks before reading them.
+// their roots land above `encrypt_start` and are stored in the clear, because
+// the mount loads the allocator before it has a passphrase to unlock with.
 #[test]
 fn smoke_ab_encrypted_refcount_tree_polarity() {
     use engram_fs::block::{BLOCK_ADDR_INVALID, zero_block};
@@ -2862,11 +2848,8 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
             &mut container_omap, "snap_enc", volume_id).unwrap();
         sb.snapshot_catalog_root = snap_catalog.root();
 
-        // The container-metadata window, exactly as fuse_fs::checkpoint_inner
-        // and every other caller writes it.
+        // Commit exactly as fuse_fs::checkpoint_inner does.
         dev.sync().unwrap();
-        let saved_vek = dev.take_encryption_key();
-        assert!(!dev.is_encrypted(), "key must be off inside the window");
 
         let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
@@ -2880,9 +2863,6 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
         sb.checksum_tree_root = alloc.checksum_tree_root();
         engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
-        if let Some((vek, start)) = saved_vek {
-            dev.restore_encryption_key(vek, start);
-        }
     }
 
     // ── Step 2: cold reopen — where did the refcount root land, and what
@@ -3054,17 +3034,16 @@ fn smoke_ac_encrypted_cold_container_read() {
 
 // ── Smoke AD: no volume-class block may reach the platter in the clear ──
 //
-// The standing confidentiality invariant. Volume data and volume metadata are
-// kept out of plaintext by exactly one `dev.sync()` placed before the key is
-// suspended — a barrier, holding a security property, that nothing enforces.
-// This fixture omits that one call, which is all it takes.
+// This used to be kept true by a `dev.sync()` placed in front of the window
+// where the key came off: a write barrier holding a confidentiality property,
+// which nothing enforced and one edit could remove. Omitting that single call
+// put a file written as 0xBB on the disk as 0xBB.
 //
-// Either the commit refuses, or the bytes are ciphertext. Never the fill byte
-// on the platter.
+// The window is gone, so the hazard now takes a different shape and it is the
+// one that survives: a tool that opens an encrypted image and never unlocks
+// it, then writes. The flush refuses, the entry stays dirty, and the commit
+// fails — rather than succeeding and leaking.
 #[test]
-#[ignore = "open: H22's confidentiality half. Volume data is kept encrypted by \
-one dev.sync() before the keyless window, enforced by nothing; omit it and user \
-bytes reach the disk in the clear. See docs/DATA-LOSS-REPORT.md H22."]
 fn smoke_ad_volume_data_never_lands_plaintext() {
     use engram_fs::block::zero_block;
 
@@ -3074,7 +3053,83 @@ fn smoke_ad_volume_data_never_lands_plaintext() {
     const FILL: u8 = 0xBB;
     engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
-    let (data_addrs, volume_omap_root, refused) = {
+    // Everything the image knows about itself is readable with no passphrase,
+    // which is the whole reason the container structures are stored in the
+    // clear — and the reason a tool can get this far without unlocking.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+    assert!(record.encrypted && record.encryption_mode != 2);
+
+    // The tool notices the image is encrypted. It does not unlock it. Under
+    // the old code this was the whole gap: writes proceeded, and every one of
+    // them landed in the clear.
+    dev.declare_encrypted(record.keybag_block + 1);
+    let mut alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+        sb.block_count, sb.cib_start,
+    ).unwrap();
+    let mut vol = Volume::open_versioned(record, 0);
+
+    // Three chances to stop it, and it must be stopped at one of them. In
+    // practice the first is enough: the volume's own omap is ciphertext, so
+    // without the key there is nothing readable to attach an inode to. The
+    // flush refusal is the backstop for whatever path gets further.
+    let created = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File);
+    let wrote = match &created {
+        Ok(f) => vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![FILL; 12000]).map(|_| ()),
+        Err(_) => Ok(()),
+    };
+    let addrs: Vec<u64> = match (&created, &wrote) {
+        (Ok(f), Ok(_)) => vol.get_inode_with_omap(&dev, &omap, f.id)
+            .map(|i| i.all_block_addrs().collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let synced = dev.sync();
+    assert!(created.is_err() || wrote.is_err() || synced.is_err(),
+        "an encrypted image accepted volume data with no key installed and \
+         reported success");
+
+    // And nothing got out. The refusal must leave the entry dirty, not write
+    // it and then complain.
+    for addr in &addrs {
+        let mut raw = zero_block();
+        dev.read_block_raw(*addr, &mut raw).unwrap();
+        assert!(!raw.iter().all(|&b| b == FILL),
+            "the write was refused but block {} is on the platter in the clear \
+             anyway — the whole block is the fill byte {:#04x}", addr, FILL);
+    }
+}
+
+// ── H22 compat gate: the class partition must not have moved ────────
+//
+// The claim the whole fix rests on is that declaring these structures plain
+// reproduces exactly the partition the old keyless window produced by
+// accident — same addresses, same side. If that holds, images written by
+// either version read under both and no format version has changed.
+//
+// Bytes cannot be compared across runs: the keybag salt is random, so the
+// same plaintext encrypts differently every time. Polarity can, and it is the
+// property in question. Addresses are deterministic for a fixed workload
+// because the allocator is.
+//
+// Run this on a pre-fix checkout and on this one; the two censuses must
+// match. It is `--nocapture` output rather than an assertion because the
+// baseline lives in another commit, not in this file.
+#[test]
+fn h22_compat_gate_prints_the_class_partition() {
+    use engram_fs::crypto::Keybag;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("gate.img");
+    let path_str = path.to_str().unwrap();
+    let passphrase = b"compat-gate-fixed-workload";
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 4000, passphrase).unwrap();
+
+    // A fixed workload: files, a snapshot to materialise the refcount tree,
+    // recorded checksums to materialise the checksum tree, one checkpoint.
+    {
         let mut dev = BlockDevice::open(&path).unwrap();
         let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
@@ -3083,14 +3138,20 @@ fn smoke_ad_volume_data_never_lands_plaintext() {
         ).unwrap();
         let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let volume_id = record.volume_id;
         let mut vol = Volume::open_versioned(record, 0);
 
-        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
-        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![FILL; 12000]).unwrap();
-        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
-            "secret.dat", f.id, InodeType::File).unwrap();
-        let addrs: Vec<u64> = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap()
-            .all_block_addrs().collect();
+        let mut addrs = Vec::new();
+        for i in 0..3u8 {
+            let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+            vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0xE0 | i; 7000]).unwrap();
+            vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+                &format!("g{}.dat", i), f.id, InodeType::File).unwrap();
+            addrs.extend(vol.get_inode_with_omap(&dev, &omap, f.id).unwrap().all_block_addrs());
+        }
+        for (i, a) in addrs.iter().enumerate() {
+            alloc.record_checksum(*a, 0x600D_0000u32 ^ (i as u32));
+        }
 
         vol.sync_record();
         omap.flush(&dev, &mut alloc).unwrap();
@@ -3098,12 +3159,18 @@ fn smoke_ad_volume_data_never_lands_plaintext() {
         sb.omap_root = omap.root();
         sb.next_oid = omap.next_oid();
         sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
 
-        // THE OMITTED BARRIER. Every other caller syncs here, so the volume's
-        // own blocks are already durable — as ciphertext — before the key goes
-        // away. Nothing makes that mandatory.
-        let saved = dev.take_encryption_key();
+        let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
+            SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else { SnapshotCatalog::new() };
         let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut snap_catalog,
+            &mut container_omap, "gate", volume_id).unwrap();
+        sb.snapshot_catalog_root = snap_catalog.root();
+
+        dev.sync().unwrap();
         let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
@@ -3111,28 +3178,26 @@ fn smoke_ad_volume_data_never_lands_plaintext() {
         sb.container_omap_root = container_omap.root();
         sb.container_omap_next_oid = container_omap.next_oid();
         alloc.flush(&mut dev).unwrap();
-        let refused = engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).is_err();
-        if let Some((vek, start)) = saved { dev.restore_encryption_key(vek, start); }
-
-        (addrs, sb.omap_root, refused)
-    };
-
-    if refused {
-        return; // The commit declined to write volume bytes with no key. Correct.
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
-    let dev = BlockDevice::open(&path).unwrap();
-    for addr in &data_addrs {
-        let mut raw = zero_block();
-        dev.read_block_raw(*addr, &mut raw).unwrap();
-        assert!(!raw.iter().all(|&b| b == FILL),
-            "user data reached the platter in the clear at block {}: the whole \
-             block is the fill byte {:#04x}", addr, FILL);
-    }
-    let mut raw = zero_block();
-    dev.read_block_raw(volume_omap_root, &mut raw).unwrap();
-    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    assert!(magic != engram_fs::btree::BTREE_MAGIC && magic != engram_fs::btree::BTREE_MAGIC_V2,
-        "the volume's own omap root at {} is plaintext on disk (magic {:#010x})",
-        volume_omap_root, magic);
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut kb = engram_fs::block::zero_block();
+    dev.read_block(record.keybag_block, &mut kb).unwrap();
+    let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
+    let encrypt_start = record.keybag_block + 1;
+
+    let census = polarity_census(&dev, &vek, encrypt_start, sb.block_count);
+    let plain: Vec<u64> = census.iter().filter(|(_, p)| *p == Polarity::Plaintext).map(|(a, _)| *a).collect();
+    let cipher: Vec<u64> = census.iter().filter(|(_, p)| *p == Polarity::Ciphertext).map(|(a, _)| *a).collect();
+    eprintln!("[GATE] encrypt_start={}", encrypt_start);
+    eprintln!("[GATE] roots: refcount={} checksum={} container_omap={} catalog={} snap_catalog={} volume_omap={}",
+        sb.refcount_tree_root, sb.checksum_tree_root, sb.container_omap_root,
+        sb.volume_catalog_root, sb.snapshot_catalog_root, sb.omap_root);
+    eprintln!("[GATE] PLAINTEXT  {:?}", plain);
+    eprintln!("[GATE] CIPHERTEXT {:?}", cipher);
 }

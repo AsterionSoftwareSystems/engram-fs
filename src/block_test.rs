@@ -530,3 +530,40 @@ fn a_plain_block_reads_the_same_with_and_without_the_key() {
     dev.read_block_raw(150, &mut cold).unwrap();
     assert_eq!(cold, bytes, "and with no key at all");
 }
+
+/// The flush must refuse rather than leak. An encrypted image with no key
+/// installed has nothing to encrypt a volume-class block with, and writing it
+/// in the clear is worse than failing the commit — the caller can retry a
+/// failure; it cannot un-publish a plaintext block.
+#[test]
+fn an_encrypted_device_with_no_key_refuses_to_flush_volume_blocks() {
+    let (_d, dev) = temp_device(200);
+    dev.declare_encrypted(100);
+
+    let secret = [0x9Eu8; BLOCK_SIZE];
+    dev.write_block(150, &secret).unwrap();
+    let r = dev.sync();
+    assert!(matches!(r, Err(BlockError::KeyMissing { addr: 150 })),
+        "expected the flush to refuse block 150, got {:?}", r.map(|_| ()));
+
+    // Refused means not written, not written-and-then-reported.
+    let mut raw = zero_block();
+    dev.read_block_raw(150, &mut raw).unwrap();
+    assert_ne!(raw, secret, "the block reached the disk despite the refusal");
+}
+
+/// Container metadata is exactly what must still be writable in that state:
+/// it is stored in the clear on purpose, so no key is needed for it.
+#[test]
+fn an_encrypted_device_with_no_key_still_writes_container_metadata() {
+    let (_d, dev) = temp_device(200);
+    dev.declare_encrypted(100);
+
+    let node = [0x4Du8; BLOCK_SIZE];
+    dev.write_block_plain(150, &node).unwrap();
+    dev.sync().expect("a plain-declared block needs no key");
+
+    let mut raw = zero_block();
+    dev.read_block_raw(150, &mut raw).unwrap();
+    assert_eq!(raw, node);
+}

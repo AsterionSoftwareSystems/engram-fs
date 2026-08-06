@@ -331,28 +331,23 @@ impl FsState {
         self.vol.record.omap_root = self.omap.root();
         self.vol.record.next_oid = self.omap.next_oid();
 
-        // Flush encrypted volume data to disk BEFORE clearing VEK.
-        // This ensures omap, inode tree, and data blocks are written as ciphertext.
+        // An ordinary write barrier: get the volume's own work durable before
+        // the checkpoint that will claim it is. It used to be load-bearing for
+        // confidentiality too — everything still dirty when the key came off
+        // went to the platter in the clear — which is not a job a barrier can
+        // hold. `flush_dirty_locked` refuses that write outright now.
         self.dev.sync()
             .map_err(|e| format!("sync encrypted data: {}", e))?;
 
-        // Temporarily clear VEK for container metadata writes.
-        // Volume catalog, allocator (bitmap/CIB/refcount tree), and
-        // checkpoint commit must write plaintext (readable without key).
-        //
-        // The key MUST be restored on every exit path: an early `?` here used
-        // to drop the VEK, leaving the mount running unencrypted — subsequent
-        // writes landed as plaintext and reads returned ciphertext garbage.
-        let saved_vek = self.dev.take_encryption_key();
-        let result = Self::checkpoint_body(
+        // The container structures written below say for themselves that they
+        // are stored in the clear, so the key stays installed. Suspending it
+        // here used to be how they got that way — and it painted every other
+        // dirty block above the boundary plaintext along with them.
+        Self::checkpoint_body(
             &mut self.dev, &mut self.alloc, &mut self.vol, &self.omap,
             &mut self.container_omap, &mut self.sb, &mut self.volume_catalog_root,
             &self.integrity, release,
-        );
-        if let Some((vek, start)) = saved_vek {
-            self.dev.restore_encryption_key(vek, start);
-        }
-        result?;
+        )?;
 
         // TRIM: punch holes for freed blocks. This MUST come after the commit:
         // until the new slot is durable, the previous checkpoint (the recovery
@@ -3108,14 +3103,7 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
     vol.record.encrypted = true;
     vol.record.keybag_block = keybag_block;
 
-    // Flush encrypted volume data to disk BEFORE clearing VEK.
-    // This ensures omap and inode tree nodes are written as ciphertext.
     dev.sync().map_err(|e| format!("sync encrypted data: {}", e))?;
-
-    // Temporarily clear VEK for container metadata writes.
-    // Volume catalog, allocator (bitmap/CIB/refcount tree), and
-    // checkpoint commit must be written as plaintext (readable without key).
-    let saved = dev.take_encryption_key();
 
     // Create container-level omap for catalog B-trees.
     let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST).plain();
@@ -3157,11 +3145,6 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
         .map_err(|e| format!("checkpoint: {}", e))?;
 
     dev.sync().map_err(|e| format!("sync: {}", e))?;
-
-    // Restore VEK (not strictly needed since we're about to drop dev, but clean).
-    if let Some((vek, start)) = saved {
-        dev.restore_encryption_key(vek, start);
-    }
 
     Ok(())
 }
@@ -3291,6 +3274,13 @@ pub fn unlock_volume(
 
     if !record.encrypted || record.keybag_block == 0 {
         return Ok(None);
+    }
+
+    // Volume-wide mode encrypts through the device, so the device has to know
+    // the image is encrypted whether or not this call succeeds — a wrong
+    // passphrase must not leave it willing to write volume data in the clear.
+    if record.encryption_mode != 2 {
+        dev.declare_encrypted(record.keybag_block + 1);
     }
 
     // Read keybag block (plaintext — keybag is never encrypted on disk).

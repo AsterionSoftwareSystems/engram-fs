@@ -60,6 +60,9 @@ pub enum BlockError {
     UnalignedSize { size: u64 },
     /// Requested device size is zero.
     ZeroSize,
+    /// A block belonging to an encrypted volume was about to reach the disk
+    /// with no key installed to encrypt it with.
+    KeyMissing { addr: BlockAddress },
 }
 
 impl fmt::Display for BlockError {
@@ -73,6 +76,9 @@ impl fmt::Display for BlockError {
                 write!(f, "backing file size {} is not aligned to block size {}", size, BLOCK_SIZE)
             }
             BlockError::ZeroSize => write!(f, "device size cannot be zero"),
+            BlockError::KeyMissing { addr } => write!(f,
+                "block {} belongs to an encrypted volume and no key is installed \
+                 to encrypt it with; refusing to write it in the clear", addr),
         }
     }
 }
@@ -152,6 +158,11 @@ pub struct BlockDevice {
     /// Whether the backing store supports `fallocate(PUNCH_HOLE)`.
     /// Detected at open time; if false, TRIM ops are silently skipped.
     trim_supported: bool,
+    /// Set once the image is known to hold a volume-wide encrypted volume,
+    /// whether or not anyone has unlocked it yet. It is what lets the flush
+    /// tell "this image has nothing to encrypt" apart from "this image has a
+    /// key and nobody installed it", which otherwise look identical.
+    declared_encrypted: RwLock<bool>,
 }
 
 impl BlockDevice {
@@ -181,6 +192,7 @@ impl BlockDevice {
             encrypt_start: RwLock::new(u64::MAX), // No encryption by default
             trim_pending: RwLock::new(Vec::new()),
             trim_supported,
+            declared_encrypted: RwLock::new(false),
         })
     }
 
@@ -213,6 +225,7 @@ impl BlockDevice {
             // Punching holes in a read-only handle is neither possible nor
             // ever wanted here.
             trim_supported: false,
+            declared_encrypted: RwLock::new(false),
         })
     }
 
@@ -246,6 +259,7 @@ impl BlockDevice {
             encrypt_start: RwLock::new(u64::MAX), // No encryption by default
             trim_pending: RwLock::new(Vec::new()),
             trim_supported,
+            declared_encrypted: RwLock::new(false),
         })
     }
 
@@ -275,25 +289,21 @@ impl BlockDevice {
         *start = start_block;
     }
 
+    /// Record that this image carries a volume-wide encrypted volume, and
+    /// where its encrypted range starts — before any passphrase is supplied.
+    ///
+    /// Without this the flush cannot refuse anything: `encrypt_start` is
+    /// `u64::MAX` until a key arrives, so every address looks like container
+    /// metadata and nothing is ever above the boundary.
+    pub fn declare_encrypted(&self, start_block: u64) {
+        *self.declared_encrypted.write().unwrap() = true;
+        let mut start = self.encrypt_start.write().unwrap();
+        if start_block < *start { *start = start_block; }
+    }
+
     /// Check if encryption is active.
     pub fn is_encrypted(&self) -> bool {
         self.encryption_key.read().unwrap().is_some()
-    }
-
-    /// Temporarily remove the encryption key and return it.
-    ///
-    /// Used to wrap container metadata operations (allocator flush,
-    /// volume catalog flush, checkpoint commit) that must write
-    /// plaintext. Call `set_encryption_key` to restore afterwards.
-    pub fn take_encryption_key(&self) -> Option<(Vek, u64)> {
-        let mut key = self.encryption_key.write().unwrap();
-        let start = *self.encrypt_start.read().unwrap();
-        key.take().map(|vek| (vek, start))
-    }
-
-    /// Restore a previously taken encryption key.
-    pub fn restore_encryption_key(&self, vek: Vek, start_block: u64) {
-        self.set_encryption_key(vek, start_block);
     }
 
     /// Validate that a block address is within bounds.
@@ -562,8 +572,18 @@ impl BlockDevice {
             .map(|(&addr, _)| addr)
             .collect();
 
+        let declared = *self.declared_encrypted.read().unwrap();
         for &addr in &dirty_addrs {
             let mut data = cache[&addr].data;
+            // Volume data and volume metadata may not reach the platter in the
+            // clear. This used to hold because a `dev.sync()` sat in front of
+            // the window where the key came off — a write barrier carrying a
+            // confidentiality property, which nothing enforced and one edit
+            // could remove. The entry stays dirty, so the caller's commit
+            // fails rather than leaking and reporting success.
+            if declared && !cache[&addr].plain && addr >= enc_start && key_guard.is_none() {
+                return Err(BlockError::KeyMissing { addr });
+            }
             // Encrypt before writing to disk (cache keeps plaintext).
             //
             // The class comes from the entry, declared by the owner that wrote
