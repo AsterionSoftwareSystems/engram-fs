@@ -2729,3 +2729,421 @@ fn smoke_aa_repeated_sessions_leak_nothing() {
             "session {} left the image dirty:\n{}", cycle, report);
     }
 }
+
+// ── H22: the polarity census ────────────────────────────────────────
+//
+// A block above `encrypt_start` on an encrypted image is supposed to be
+// ciphertext. Some are not, and which ones is the whole of H22. This walks
+// every live block and asks the only question that settles it: do the RAW
+// bytes parse as a B-tree node, or do the DECRYPTED bytes? Fletcher-64 makes
+// the answer unambiguous — a wrong-polarity buffer fails it with probability
+// 1 - 2^-64.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Polarity { Plaintext, Ciphertext, Neither }
+
+fn polarity_census(
+    dev: &BlockDevice,
+    vek: &engram_fs::crypto::Vek,
+    first: u64,
+    last: u64,
+) -> Vec<(u64, Polarity)> {
+    use engram_fs::block::zero_block;
+    use engram_fs::btree::BTreeNode;
+
+    let mut out = Vec::new();
+    for addr in first..last {
+        let mut raw = zero_block();
+        // Raw, so the device's own key state cannot colour the answer.
+        if dev.read_block_raw(addr, &mut raw).is_err() { continue }
+        let plain_ok = BTreeNode::from_block(&raw, addr).is_ok();
+        let mut dec = raw;
+        engram_fs::crypto::aes_xts_decrypt_block(vek, addr, &mut dec);
+        let cipher_ok = BTreeNode::from_block(&dec, addr).is_ok();
+        let p = match (plain_ok, cipher_ok) {
+            (true, _) => Polarity::Plaintext,
+            (false, true) => Polarity::Ciphertext,
+            _ => Polarity::Neither,
+        };
+        if p != Polarity::Neither { out.push((addr, p)); }
+    }
+    out
+}
+
+/// The census must not invent polarity where there is no encryption: on an
+/// unencrypted image every node is plaintext by definition, so a census that
+/// ever reports Ciphertext there is reporting its own noise.
+#[test]
+fn polarity_census_reports_plaintext_on_an_unencrypted_image() {
+    use engram_fs::crypto::Keybag;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("census.img");
+    engram_fs::fuse_fs::mkfs(path.to_str().unwrap(), 2000).unwrap();
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    // Any key at all: on an unencrypted image nothing was ever encrypted with
+    // it, so every hit must land in the Plaintext column.
+    let (_, vek) = Keybag::create(b"a key that encrypted nothing").unwrap();
+
+    let census = polarity_census(&dev, &vek, FIRST_DATA_BLOCK, sb.block_count);
+    assert!(!census.is_empty(), "a formatted image has B-tree nodes to find");
+    assert!(census.iter().all(|(_, p)| *p == Polarity::Plaintext),
+        "census reported ciphertext on an unencrypted image: {:?}",
+        census.iter().filter(|(_, p)| *p != Polarity::Plaintext).collect::<Vec<_>>());
+}
+// ── Smoke AB: the refcount B-tree shares H22's polarity ─────────
+//
+// smoke_m leaves the refcount tree EMPTY (`refcount_tree_root ==
+// BLOCK_ADDR_INVALID`), so only the checksum tree is exercised there and H22
+// reads as a defect of one tree. A snapshot bumps every reachable block to
+// rc >= 2, which is the only thing that materialises the refcount tree. This
+// builds that fixture on an ENCRYPTED image, and both trees behave the same:
+// their roots land above `encrypt_start`, reach disk in plaintext because
+// `alloc.flush` runs inside the `take_encryption_key` window, and decrypt to
+// noise for anything that unlocks before reading them.
+#[test]
+#[ignore = "open: the refcount B-tree has H22's polarity too. A snapshot on an \
+encrypted image puts the refcount root above encrypt_start (measured: root 76, \
+encrypt_start 72), plaintext on disk (magic ERTB), noise through the installed \
+key — and Allocator::load after unlock_volume fails outright with a fletcher64 \
+mismatch, which is worse than smoke_m's fsck-only symptom. See \
+docs/DATA-LOSS-REPORT.md H22."]
+fn smoke_ab_encrypted_refcount_tree_polarity() {
+    use engram_fs::block::{BLOCK_ADDR_INVALID, zero_block};
+    use engram_fs::btree::{BTREE_MAGIC, BTREE_MAGIC_V2};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ab.img");
+    let path_str = path.to_str().unwrap();
+    let passphrase = b"refcount-polarity-42";
+
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+
+    // ── Step 1: write files, then snapshot → refcount tree becomes non-empty ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start,
+        ).unwrap();
+
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let volume_id = record.volume_id;
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let mut data_addrs = Vec::new();
+        for i in 0..4u8 {
+            let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+            let payload = vec![0xC0 | i; 9000];
+            vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &payload).unwrap();
+            vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+                &format!("enc_{}.dat", i), f.id, InodeType::File).unwrap();
+            let ino = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+            data_addrs.extend(ino.all_block_addrs());
+        }
+
+        // Populate the checksum tree the way `cow::record_block_checksum`
+        // does, so both physical trees are non-empty in one fixture.
+        for (i, addr) in data_addrs.iter().enumerate() {
+            alloc.record_checksum(*addr, 0xDEAD_0000u32 ^ (i as u32));
+        }
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.used_blocks();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        // The snapshot walk reads the volume's omap and inode trees, which are
+        // ciphertext — it must run with the key still installed.
+        let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
+            SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else {
+            SnapshotCatalog::new()
+        };
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut snap_catalog,
+            &mut container_omap, "snap_enc", volume_id).unwrap();
+        sb.snapshot_catalog_root = snap_catalog.root();
+
+        // The container-metadata window, exactly as fuse_fs::checkpoint_inner
+        // and every other caller writes it.
+        dev.sync().unwrap();
+        let saved_vek = dev.take_encryption_key();
+        assert!(!dev.is_encrypted(), "key must be off inside the window");
+
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        if let Some((vek, start)) = saved_vek {
+            dev.restore_encryption_key(vek, start);
+        }
+    }
+
+    // ── Step 2: cold reopen — where did the refcount root land, and what
+    //            polarity is it on disk? ──
+    let refcount_root;
+    let checksum_root;
+    let encrypt_start;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+
+        refcount_root = sb.refcount_tree_root;
+        checksum_root = sb.checksum_tree_root;
+        encrypt_start = record.keybag_block + 1;
+
+        eprintln!("[AB] encrypt_start={} refcount_tree_root={} checksum_tree_root={}",
+            encrypt_start, refcount_root, checksum_root);
+
+        // Fixture guards: without a materialised tree above the boundary
+        // there is nothing to measure and the test would pass vacuously.
+        assert!(refcount_root != BLOCK_ADDR_INVALID && refcount_root != 0,
+            "fixture failed: the refcount tree is still empty");
+        assert!(checksum_root != BLOCK_ADDR_INVALID && checksum_root != 0,
+            "fixture failed: the checksum tree is still empty");
+        assert!(refcount_root >= encrypt_start && checksum_root >= encrypt_start,
+            "fixture failed: a tree root ({} / {}) is below encrypt_start {}",
+            refcount_root, checksum_root, encrypt_start);
+
+        // The trees are container metadata: they must be READABLE WITHOUT the
+        // passphrase, which is exactly why the mount path loads the allocator
+        // before it unlocks. That is the property to preserve, whatever the
+        // fix does about polarity.
+        let mut raw = zero_block();
+        dev.read_block_raw(refcount_root, &mut raw).unwrap();
+        let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        eprintln!("[AB] raw   @{}: magic={:#010x} head={:02x?}", refcount_root, magic, &raw[..8]);
+    }
+
+    // ── Step 3: fresh device, key installed FIRST — the same address must
+    //            still resolve to a node, not to noise ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        // `load_volume` never touches the refcount tree, so this address has
+        // no cache entry and the read must reach the disk — no cache hit can
+        // mask the result.
+        for (name, root) in [("refcount", refcount_root), ("checksum", checksum_root)] {
+            let mut cooked = zero_block();
+            dev.read_block(root, &mut cooked).unwrap();
+            let magic = u32::from_le_bytes([cooked[0], cooked[1], cooked[2], cooked[3]]);
+            eprintln!("[AB] keyed {} @{}: magic={:#010x} head={:02x?}",
+                name, root, magic, &cooked[..8]);
+            assert!(magic == BTREE_MAGIC || magic == BTREE_MAGIC_V2,
+                "the {} tree root at {} (encrypt_start {}) does not read as a B-tree \
+                 node once the volume key is installed: magic {:#010x}. The node is \
+                 on disk in plaintext and read_block decrypts it.",
+                name, root, encrypt_start, magic);
+        }
+    }
+
+    // ── Step 4: the consequence — Allocator::load after unlock ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        // The control: the same load with no key installed succeeds, which is
+        // what makes this an ASYMMETRY rather than plain corruption.
+        let loaded = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start,
+        );
+        let mut alloc = match loaded {
+            Ok(a) => a,
+            Err(e) => panic!(
+                "SMOKE AB: Allocator::load walks the refcount B-tree at {}; after \
+                 unlock_volume it fails where the keyless load succeeds: {}",
+                refcount_root, e
+            ),
+        };
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(),
+            "SMOKE AB: fsck after unlock must be CLEAN:\n{}", report);
+    }
+
+    // ── Step 5: the keyless control — this ordering works today ──
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start,
+        ).expect("the keyless load is the mount path's ordering and must keep working");
+    }
+}
+
+// ── Smoke AC: the container omap and volume catalog are exposed too ──
+//
+// H22 was written up as a defect of the allocator's two trees. It is not.
+// The volume catalog and the container omap land on disk in plaintext by the
+// same route, and are simply MASKED: `load_volume` reads them with no key
+// installed, warming a cache that is keyed by address alone and never
+// invalidated when a key appears. Unlock first, on a device whose cache has
+// never seen those addresses, and `load_volume` itself fails.
+#[test]
+#[ignore = "open: H22 — the container omap and volume catalog have the same \
+polarity as the allocator trees. Masked on the mount path because load_volume \
+reads them keylessly first and warms the address-keyed cache. See \
+docs/DATA-LOSS-REPORT.md H22."]
+fn smoke_ac_encrypted_cold_container_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ac.img");
+    let passphrase = b"cold-container-read-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+
+    // Learn the layout, and the VEK, without disturbing anything.
+    let (catalog_root, container_root, encrypt_start, vek) = {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        // `unlock_volume` installs the key on the device and hands back None
+        // for volume-wide mode, so the census takes the VEK from the keybag —
+        // which lives below encrypt_start and is plaintext by construction.
+        let mut kb = engram_fs::block::zero_block();
+        dev.read_block(record.keybag_block, &mut kb).unwrap();
+        let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
+        assert!(!record.encrypted || record.encryption_mode != 2,
+            "this fixture needs volume-wide encryption, not per-file");
+        (sb.volume_catalog_root, sb.container_omap_root, record.keybag_block + 1, vek)
+    };
+
+    // The census names the exposure before any reader gets a chance to mask it.
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let census = polarity_census(&dev, &vek, encrypt_start, 3000);
+        let plain: Vec<u64> = census.iter()
+            .filter(|(_, p)| *p == Polarity::Plaintext).map(|(a, _)| *a).collect();
+        eprintln!("[AC] encrypt_start={} catalog_root={} container_root={} plaintext above the line: {:?}",
+            encrypt_start, catalog_root, container_root, plain);
+    }
+
+    // A device that has never read these addresses, with the key installed
+    // before anything touches them. No cache entry can stand in for the disk.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    drop(dev);
+
+    let mut cold = BlockDevice::open(&path).unwrap();
+    let sb2 = engram_fs::checkpoint::checkpoint_recover(&mut cold).unwrap();
+    engram_fs::fuse_fs::unlock_volume(&cold, &record, passphrase).unwrap();
+
+    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb2);
+    let catalog = engram_fs::volume::VolumeCatalog::with_root(sb2.volume_catalog_root);
+    let listed = catalog.list(&cold, &container_omap);
+    assert!(listed.is_ok(),
+        "the volume catalog must enumerate on a cold device with the key already \
+         installed; it only appears to work because load_volume warms the cache \
+         first: {:?}", listed.err());
+    assert_eq!(listed.unwrap().len(), 1, "the root volume must be found");
+}
+
+// ── Smoke AD: no volume-class block may reach the platter in the clear ──
+//
+// The standing confidentiality invariant. Volume data and volume metadata are
+// kept out of plaintext by exactly one `dev.sync()` placed before the key is
+// suspended — a barrier, holding a security property, that nothing enforces.
+// This fixture omits that one call, which is all it takes.
+//
+// Either the commit refuses, or the bytes are ciphertext. Never the fill byte
+// on the platter.
+#[test]
+#[ignore = "open: H22's confidentiality half. Volume data is kept encrypted by \
+one dev.sync() before the keyless window, enforced by nothing; omit it and user \
+bytes reach the disk in the clear. See docs/DATA-LOSS-REPORT.md H22."]
+fn smoke_ad_volume_data_never_lands_plaintext() {
+    use engram_fs::block::zero_block;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ad.img");
+    let passphrase = b"confidentiality-invariant-42";
+    const FILL: u8 = 0xBB;
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+
+    let (data_addrs, volume_omap_root, refused) = {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start,
+        ).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![FILL; 12000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "secret.dat", f.id, InodeType::File).unwrap();
+        let addrs: Vec<u64> = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap()
+            .all_block_addrs().collect();
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+
+        // THE OMITTED BARRIER. Every other caller syncs here, so the volume's
+        // own blocks are already durable — as ciphertext — before the key goes
+        // away. Nothing makes that mandatory.
+        let saved = dev.take_encryption_key();
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        let refused = engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).is_err();
+        if let Some((vek, start)) = saved { dev.restore_encryption_key(vek, start); }
+
+        (addrs, sb.omap_root, refused)
+    };
+
+    if refused {
+        return; // The commit declined to write volume bytes with no key. Correct.
+    }
+
+    let dev = BlockDevice::open(&path).unwrap();
+    for addr in &data_addrs {
+        let mut raw = zero_block();
+        dev.read_block_raw(*addr, &mut raw).unwrap();
+        assert!(!raw.iter().all(|&b| b == FILL),
+            "user data reached the platter in the clear at block {}: the whole \
+             block is the fill byte {:#04x}", addr, FILL);
+    }
+    let mut raw = zero_block();
+    dev.read_block_raw(volume_omap_root, &mut raw).unwrap();
+    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    assert!(magic != engram_fs::btree::BTREE_MAGIC && magic != engram_fs::btree::BTREE_MAGIC_V2,
+        "the volume's own omap root at {} is plaintext on disk (magic {:#010x})",
+        volume_omap_root, magic);
+}
