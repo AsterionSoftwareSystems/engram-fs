@@ -3201,3 +3201,242 @@ fn h22_compat_gate_prints_the_class_partition() {
     eprintln!("[GATE] PLAINTEXT  {:?}", plain);
     eprintln!("[GATE] CIPHERTEXT {:?}", cipher);
 }
+
+// ── Smoke AE: an older image holds the snapshot catalog encrypted ────
+//
+// The one structure whose on-disk polarity depends on which tool created the
+// image: a mount held the volume key while writing one, an offline command
+// did not. Reading it is not optional — `recover_orphans` walks it to decide
+// which blocks a live snapshot still holds, and it runs with no passphrase.
+//
+// So the catalog reads both polarities, declared class first, and writes only
+// the declared one. This builds the legacy shape on purpose and checks both
+// halves: it is readable, and it heals.
+#[test]
+fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
+    use engram_fs::block::zero_block;
+    use engram_fs::crypto::Keybag;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ae.img");
+    let passphrase = b"legacy-catalog-polarity-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+
+    // A normal image with a snapshot. Its catalog is written in the clear.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let vid = record.volume_id;
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"held by a snapshot").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "kept.txt", f.id, InodeType::File).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        let mut cat = SnapshotCatalog::new();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut cat, &mut co, "kept", vid).unwrap();
+        sb.snapshot_catalog_root = cat.root();
+        dev.sync().unwrap();
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // Turn it into what an older build would have left: the same node, in the
+    // other polarity. Written through the plain path on a device holding no
+    // key, so the ciphertext lands verbatim instead of being encrypted twice.
+    let node_addr;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut kb = zero_block();
+        dev.read_block(record.keybag_block, &mut kb).unwrap();
+        let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
+
+        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        node_addr = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
+
+        let mut raw = zero_block();
+        dev.read_block_raw(node_addr, &mut raw).unwrap();
+        // v1 magic: the snapshot catalog carries no NodeType stamp, so its
+        // nodes are written in the pre-trailer format. Either magic means the
+        // block is a readable node, which is all this fixture needs.
+        let m = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        assert!(m == engram_fs::btree::BTREE_MAGIC || m == engram_fs::btree::BTREE_MAGIC_V2,
+            "fixture: the catalog node should start out in the clear, got {:#010x}", m);
+        engram_fs::crypto::aes_xts_encrypt_block(&vek, node_addr, &mut raw);
+        dev.write_block_plain(node_addr, &raw).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // Readable anyway — and with no passphrase, which is what recover_orphans
+    // and the offline tools actually have.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let cat = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+        let listed = cat.list(&dev, &co)
+            .expect("a catalog written by an older build must still enumerate");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "kept");
+    }
+
+    // And it heals: the next mutation rewrites it in the declared class.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let vid = record.volume_id;
+
+        let mut cat = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut cat, &mut co, "second", vid).unwrap();
+        sb.snapshot_catalog_root = cat.root();
+        dev.sync().unwrap();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let co = engram_fs::fuse_fs::load_container_omap(&sb);
+    let healed = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
+    let mut raw = zero_block();
+    dev.read_block_raw(healed, &mut raw).unwrap();
+    let m = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    assert!(m == engram_fs::btree::BTREE_MAGIC || m == engram_fs::btree::BTREE_MAGIC_V2,
+        "the catalog should be back in the clear after a mutation, at block {} (magic {:#010x})",
+        healed, m);
+
+    let cat = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+    assert_eq!(cat.list(&dev, &co).unwrap().len(), 2);
+}
+
+// ── Smoke AF: an unreadable snapshot catalog may not become free space ──
+//
+// `recover_orphans` frees every block it did not reach. The catalog walk was
+// discarded with `let _`, so a catalog it could not read reported no snapshot
+// blocks at all — and every block a live snapshot held looked like an orphan.
+#[test]
+fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
+    use engram_fs::block::zero_block;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_af.img");
+    engram_fs::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
+
+    let data_addrs;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let vid = record.volume_id;
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x33u8; 16000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "snapped.bin", f.id, InodeType::File).unwrap();
+        let f = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+        data_addrs = f.all_block_addrs().collect::<Vec<_>>();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        let mut cat = SnapshotCatalog::new();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut cat, &mut co, "held", vid).unwrap();
+        sb.snapshot_catalog_root = cat.root();
+
+        // Remove it from the live volume, so those blocks are now reachable
+        // ONLY through the snapshot. Without that the file keeps them alive on
+        // its own and the walk has nothing to get wrong.
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "snapped.bin").unwrap();
+        let gone = vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, f.id).unwrap();
+        engram_fs::clone::release_file_blocks(&mut alloc, &mut vol, &gone).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        dev.sync().unwrap();
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // Damage the catalog node itself — media damage, not a polarity question,
+    // so the legacy probe cannot rescue it and must not pretend to.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let node = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
+        let mut buf = zero_block();
+        dev.read_block_raw(node, &mut buf).unwrap();
+        buf[100] ^= 0xFF;
+        dev.write_block_plain(node, &buf).unwrap();
+        dev.sync().unwrap();
+    }
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+
+    let r = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb);
+    assert!(r.is_err(),
+        "orphan recovery walked a catalog it could not read and carried on: {:?}",
+        r.map(|rep| format!("{:?}", rep)));
+    let msg = format!("{}", r.unwrap_err());
+    assert!(msg.contains("snapshot catalog"), "the error must name what it could not read: {}", msg);
+
+    // And nothing was freed on the way to that error.
+    for addr in &data_addrs {
+        assert!(alloc.is_used(*addr).unwrap(),
+            "block {} belongs to a live snapshot and was freed anyway", addr);
+    }
+}

@@ -567,3 +567,57 @@ fn an_encrypted_device_with_no_key_still_writes_container_metadata() {
     dev.read_block_raw(150, &mut raw).unwrap();
     assert_eq!(raw, node);
 }
+
+/// The cache is keyed by address alone, so a clean entry fetched by one class
+/// of reader must not be served to the other. Otherwise the first reader's
+/// interpretation becomes everyone's: a container node read once through the
+/// volume-class path stays garbage for the rest of the run, which is how a
+/// correctly written tree still reads as a checksum failure.
+#[test]
+fn a_cached_block_is_not_served_across_classes() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"one address two questions").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let node = [0x3Bu8; BLOCK_SIZE];
+    dev.write_block_plain(150, &node).unwrap();
+    dev.sync().unwrap();
+
+    // The wrong reader goes first and caches its own interpretation.
+    let mut wrong = zero_block();
+    dev.read_block(150, &mut wrong).unwrap();
+    assert_ne!(wrong, node, "the volume-class reader should decrypt these bytes");
+
+    // The owner's reader must still get the truth.
+    let mut right = zero_block();
+    dev.read_block_plain(150, &mut right).unwrap();
+    assert_eq!(right, node, "a cached wrong-class entry was served to the owner");
+
+    // And back again, so the correction is not one-directional.
+    let mut wrong2 = zero_block();
+    dev.read_block(150, &mut wrong2).unwrap();
+    assert_eq!(wrong2, wrong);
+}
+
+/// A dirty entry is the writer's own bytes and outranks the platter for
+/// everyone — the class only decides what happens at the disk boundary.
+#[test]
+fn a_dirty_block_is_served_to_both_classes() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"dirty outranks the platter").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let pending = [0x6Fu8; BLOCK_SIZE];
+    dev.write_block(150, &pending).unwrap();
+
+    let mut a = zero_block();
+    let mut b = zero_block();
+    dev.read_block(150, &mut a).unwrap();
+    dev.read_block_plain(150, &mut b).unwrap();
+    assert_eq!(a, pending);
+    assert_eq!(b, pending, "an unflushed write must not be re-read from disk");
+}

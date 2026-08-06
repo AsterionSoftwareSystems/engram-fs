@@ -1891,7 +1891,10 @@ fn check_snapshot_catalog(
     use crate::snapshot::SnapshotRecord;
     use crate::inode::{Inode, InodeType, collect_overflow_blocks};
 
-    let cat_tree = BTree::with_root(sb.snapshot_catalog_root);
+    // Through the catalog, so this walk reads it in the class the catalog
+    // declares — and tolerates an older image that holds it in the other one.
+    let cat_tree = crate::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        .into_tree();
     let mut cat_nodes: Vec<BlockAddress> = Vec::new();
     let mut snap_records: Vec<SnapshotRecord> = Vec::new();
 

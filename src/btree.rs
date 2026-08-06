@@ -605,6 +605,9 @@ pub struct BTree {
     /// used to be inferred at flush time from whether a key happened to be
     /// installed, which is H22.
     plain: bool,
+    /// Whether to fall back to the other polarity when a node will not parse.
+    /// See `tolerate_legacy_polarity`.
+    probe_legacy: bool,
     /// What this tree is, stamped into every node it writes. `Unknown` leaves
     /// nodes unstamped, which is how a tree that has not been told its own kind
     /// keeps producing the pre-trailer format instead of a wrong one.
@@ -614,22 +617,22 @@ pub struct BTree {
 impl BTree {
     /// Create a new empty B-tree (no root yet). Normal CoW mode.
     pub fn new() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
     }
 
     /// Create a B-tree with a known root address. Normal CoW mode.
     pub fn with_root(root: BlockAddress) -> Self {
-        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
+        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
     }
 
     /// Create a new empty B-tree with always-CoW mode enabled.
     pub fn new_versioned() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
     }
 
     /// Create a B-tree with a known root and always-CoW mode enabled.
     pub fn with_root_versioned(root: BlockAddress) -> Self {
-        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
+        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
     }
 
     /// Declare what this tree is, so its nodes carry a type a reader can check.
@@ -643,6 +646,25 @@ impl BTree {
     /// Declare this tree's nodes as container metadata, stored in the clear.
     pub fn plain(mut self) -> Self {
         self.plain = true;
+        self
+    }
+
+    /// Tolerate nodes written in the other polarity by an older build.
+    ///
+    /// The single piece of legacy tolerance in this design, and it exists for
+    /// exactly one structure: the snapshot catalog, whose on-disk polarity
+    /// depends on which tool created the image — a mount held the key when it
+    /// wrote one, an offline command did not. Everything else was written the
+    /// same way by every version.
+    ///
+    /// Ordered, never ambiguous: the declared class is always tried first, so
+    /// two readers cannot reach different answers about the same block. A
+    /// false accept would need a wrong-polarity buffer to pass both the magic
+    /// and Fletcher-64. Writes are unconditionally in the declared class, so a
+    /// catalog heals itself at the next mutation and this can be deleted once
+    /// no image predates the fix.
+    pub fn tolerate_legacy_polarity(mut self) -> Self {
+        self.probe_legacy = true;
         self
     }
 
@@ -680,7 +702,26 @@ impl BTree {
     fn read_node(&self, dev: &BlockDevice, addr: BlockAddress) -> Result<BTreeNode, BTreeError> {
         let mut buf = zero_block();
         self.rd(dev, addr, &mut buf)?;
-        BTreeNode::from_block(&buf, addr)
+        self.parse_node(dev, addr, &buf)
+    }
+
+    /// Parse a node, falling back to the other polarity only where that has
+    /// been asked for. Returns the FIRST error, so a tree that is simply
+    /// damaged still reports what is wrong with it rather than what the
+    /// fallback thought.
+    fn parse_node(&self, dev: &BlockDevice, addr: BlockAddress, buf: &Block)
+        -> Result<BTreeNode, BTreeError>
+    {
+        let first = match BTreeNode::from_block(buf, addr) {
+            Ok(node) => return Ok(node),
+            Err(e) => e,
+        };
+        if !(self.probe_legacy && self.plain && dev.is_encrypted()) {
+            return Err(first);
+        }
+        let mut alt = zero_block();
+        dev.read_block_decrypted_uncached(addr, &mut alt)?;
+        BTreeNode::from_block(&alt, addr).map_err(|_| first)
     }
 
     /// Write a node to a block. If the block is shared (refcount > 1),

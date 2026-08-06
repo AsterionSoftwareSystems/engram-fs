@@ -885,15 +885,25 @@ pub fn recover_orphans(
     let container_omap = if sb.container_omap_root != 0
         && sb.container_omap_root != crate::block::BLOCK_ADDR_INVALID
     {
+        // Everything below decides what is safe to FREE. A walk that fails
+        // and is discarded does not report less — it reports that the blocks
+        // it never reached are unreferenced, and the caller force_frees them.
+        // Refusing is the only safe answer to a structure we cannot read.
         let co_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut co_nodes: Vec<BlockAddress> = Vec::new();
-        let _ = co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()));
+        co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()))
+            .map_err(|e| CheckpointError::Recovery(format!(
+                "container omap tree at {} is unreadable, so nothing can be \
+                 declared an orphan: {}", sb.container_omap_root, e)))?;
         for addr in &co_nodes {
             reachable.insert(*addr);
         }
         let co = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         let mut co_phys: Vec<BlockAddress> = Vec::new();
-        let _ = co.for_each(dev, |_oid, phys| { co_phys.push(phys); true });
+        co.for_each(dev, |_oid, phys| { co_phys.push(phys); true })
+            .map_err(|e| CheckpointError::Recovery(format!(
+                "container omap at {} is unreadable, so nothing can be \
+                 declared an orphan: {}", sb.container_omap_root, e)))?;
         for addr in co_phys { reachable.insert(addr); }
         co
     } else {
@@ -906,16 +916,24 @@ pub fn recover_orphans(
     {
         use crate::snapshot::SnapshotRecord;
 
-        let cat_tree = BTree::with_root(sb.snapshot_catalog_root);
+        let cat_tree = crate::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+            .into_tree();
         let mut cat_nodes: Vec<BlockAddress> = Vec::new();
         let mut snap_records: Vec<SnapshotRecord> = Vec::new();
 
-        let _ = cat_tree.walk_all_with_omap(dev, &container_omap, &mut cat_nodes, |_k, v| {
+        // The snapshot catalog is the whole record of which blocks the
+        // snapshots hold. Swallowing this walk made an unreadable catalog
+        // contribute zero reachable blocks, so every block a live snapshot
+        // owned looked like an orphan and was freed.
+        cat_tree.walk_all_with_omap(dev, &container_omap, &mut cat_nodes, |_k, v| {
             if let Ok(rec) = SnapshotRecord::from_bytes(v) {
                 snap_records.push(rec);
             }
             Ok(())
-        });
+        }).map_err(|e| CheckpointError::Recovery(format!(
+            "snapshot catalog at {} is unreadable, so the blocks its snapshots \
+             hold cannot be told apart from orphans: {}",
+            sb.snapshot_catalog_root, e)))?;
         for addr in cat_nodes {
             reachable.insert(addr);
         }
@@ -928,7 +946,11 @@ pub fn recover_orphans(
             // Walk snapshot's omap B-tree nodes
             let snap_omap_tree = BTree::with_root(rec.omap_root);
             let mut snap_omap_nodes: Vec<BlockAddress> = Vec::new();
-            let _ = snap_omap_tree.walk_all(dev, &mut snap_omap_nodes, |_k, _v| Ok(()));
+            snap_omap_tree.walk_all(dev, &mut snap_omap_nodes, |_k, _v| Ok(()))
+                .map_err(|e| CheckpointError::Recovery(format!(
+                    "snapshot '{}' omap at {} is unreadable, so its blocks \
+                     cannot be told apart from orphans: {}",
+                    rec.name, rec.omap_root, e)))?;
             for addr in snap_omap_nodes {
                 reachable.insert(addr);
             }
@@ -936,10 +958,12 @@ pub fn recover_orphans(
             // Walk snapshot's omap entries (physical inode tree nodes)
             let snap_omap = ObjectMap::with_root(rec.omap_root, rec.next_oid);
             let mut snap_phys: Vec<BlockAddress> = Vec::new();
-            let _ = snap_omap.for_each(dev, |_oid, phys| {
+            snap_omap.for_each(dev, |_oid, phys| {
                 snap_phys.push(phys);
                 true
-            });
+            }).map_err(|e| CheckpointError::Recovery(format!(
+                "snapshot '{}' omap at {} is unreadable, so its blocks cannot \
+                 be told apart from orphans: {}", rec.name, rec.omap_root, e)))?;
             for addr in snap_phys {
                 reachable.insert(addr);
             }

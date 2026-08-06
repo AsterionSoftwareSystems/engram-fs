@@ -64,12 +64,32 @@ pub struct SnapshotCatalog {
 impl SnapshotCatalog {
     /// Create a new empty snapshot catalog (omap-virtualized).
     pub fn new() -> Self {
-        SnapshotCatalog { tree: BTree::new_versioned() }
+        SnapshotCatalog { tree: Self::tree(BTree::new_versioned()) }
     }
 
     /// Load an existing catalog from a known B-tree root OID.
     pub fn with_root(root: BlockAddress) -> Self {
-        SnapshotCatalog { tree: BTree::with_root_versioned(root) }
+        SnapshotCatalog { tree: Self::tree(BTree::with_root_versioned(root)) }
+    }
+
+    /// Container metadata, and it has to be: `checkpoint_missing_blocks` walks
+    /// this catalog to decide which blocks a rollback may free, and it runs
+    /// offline with no passphrase. A catalog it cannot read contributes no
+    /// reachable blocks at all, so the rollback frees data a live snapshot
+    /// still holds.
+    ///
+    /// Older images have it in the other polarity — a mount held the key while
+    /// writing one, an offline command did not — so this is the one tree that
+    /// tolerates both on read. It heals at the next mutation.
+    fn tree(t: BTree) -> BTree {
+        t.plain().tolerate_legacy_polarity()
+    }
+
+    /// The underlying tree, for the reachability walks that need node
+    /// addresses rather than records — with the catalog's own read class,
+    /// which is the point of going through here instead of `BTree::with_root`.
+    pub fn into_tree(self) -> BTree {
+        self.tree
     }
 
     /// B-tree root OID (resolved through container omap).

@@ -301,6 +301,40 @@ impl BlockDevice {
         if start_block < *start { *start = start_block; }
     }
 
+    /// Read a block from the disk and decrypt it, touching nothing else — for
+    /// the one structure whose on-disk polarity depends on which version of
+    /// the code wrote the image.
+    ///
+    /// Deliberately cache-free in both directions. The cache is keyed by
+    /// address alone, so writing this result into it would leave a decrypted
+    /// buffer standing in for a block that is actually plaintext whenever the
+    /// guess is wrong — the same poisoning that sank the first attempt at
+    /// this bug, reintroduced one layer down. A legacy node costs a disk read
+    /// per access until the next mutation rewrites it in the declared class.
+    pub fn read_block_decrypted_uncached(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
+        self.validate_addr(addr)?;
+        // A dirty entry is someone's unflushed write and outranks the platter.
+        if let Some(entry) = self.cache.read().unwrap().get(&addr) {
+            if entry.dirty {
+                *buf = entry.data;
+                return Ok(());
+            }
+        }
+        let mut disk = zero_block();
+        {
+            let mut file = self.file.lock().unwrap();
+            Self::disk_read_locked(&mut file, addr, &mut disk)?;
+        }
+        let enc_start = *self.encrypt_start.read().unwrap();
+        if addr >= enc_start {
+            if let Some(ref vek) = *self.encryption_key.read().unwrap() {
+                crypto::aes_xts_decrypt_block(vek, addr, &mut disk);
+            }
+        }
+        *buf = disk;
+        Ok(())
+    }
+
     /// Check if encryption is active.
     pub fn is_encrypted(&self) -> bool {
         self.encryption_key.read().unwrap().is_some()
@@ -403,6 +437,19 @@ impl BlockDevice {
         {
             let cache = self.cache.read().unwrap();
             if let Some(entry) = cache.get(&addr) {
+                // A clean entry holds whatever the reader who fetched it
+                // decided the block was. Serve it only to readers asking the
+                // same question: the cache is keyed by address alone, so
+                // otherwise the first reader's interpretation becomes
+                // everyone's, and a container node fetched once through the
+                // volume-class reader stays garbage for the rest of the run.
+                //
+                // A dirty entry is different — the cache holds plaintext, so
+                // its content is the writer's own bytes and correct for
+                // anybody. Its class only decides what happens at the disk.
+                if !entry.dirty && entry.plain != plain {
+                    // Fall through to the disk and re-interpret.
+                } else {
                 *buf = entry.data;
                 // Re-storing an already-set bit would bounce the cache line
                 // between cores on every hit of a hot block.
@@ -410,6 +457,7 @@ impl BlockDevice {
                     entry.referenced.store(true, Ordering::Relaxed);
                 }
                 return Ok(());
+                }
             }
         } // read-lock dropped here — no upgrade deadlock
 
@@ -439,12 +487,22 @@ impl BlockDevice {
         }
         // Inserted cold: a block read once has not yet earned protection, so a
         // streaming scan cannot evict the hot set out from under itself.
-        cache.entry(addr).or_insert(CacheEntry {
-            data: disk_buf,
-            dirty: false,
-            plain,
-            referenced: AtomicBool::new(false),
-        });
+        match cache.get_mut(&addr) {
+            // Won by a dirty write while we were reading: that is the truth.
+            Some(e) if e.dirty => *buf = e.data,
+            // A clean entry in the other class is the stale interpretation we
+            // came here to replace.
+            Some(e) if e.plain != plain => { e.data = disk_buf; e.plain = plain; }
+            Some(_) => {}
+            None => {
+                cache.insert(addr, CacheEntry {
+                    data: disk_buf,
+                    dirty: false,
+                    plain,
+                    referenced: AtomicBool::new(false),
+                });
+            }
+        }
         Ok(())
     }
 
