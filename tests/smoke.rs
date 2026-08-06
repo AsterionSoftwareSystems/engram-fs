@@ -1381,11 +1381,6 @@ fn smoke_l_trim_defrag() {
 // ── Smoke M: TRIM + defrag with encryption ──────────────────────
 
 #[test]
-#[ignore = "open: on an encrypted image the allocator's checksum B-tree lands on \
-disk in plaintext while every later read decrypts it. Raw bytes at the root block \
-are a valid node (ERT2 magic); read_block through the installed key returns noise. \
-Not the fixture and not the trim — both were fixed here, and the block is intact \
-and correctly marked used when the commit returns. See docs/DATA-LOSS-REPORT.md H22."]
 fn smoke_m_trim_defrag_encrypted() {
     use engram_fs::block::{BLOCK_SIZE, zero_block};
     use engram_fs::inode::Extent;
@@ -2803,12 +2798,6 @@ fn polarity_census_reports_plaintext_on_an_unencrypted_image() {
 // `alloc.flush` runs inside the `take_encryption_key` window, and decrypt to
 // noise for anything that unlocks before reading them.
 #[test]
-#[ignore = "open: the refcount B-tree has H22's polarity too. A snapshot on an \
-encrypted image puts the refcount root above encrypt_start (measured: root 76, \
-encrypt_start 72), plaintext on disk (magic ERTB), noise through the installed \
-key — and Allocator::load after unlock_volume fails outright with a fletcher64 \
-mismatch, which is worse than smoke_m's fsck-only symptom. See \
-docs/DATA-LOSS-REPORT.md H22."]
 fn smoke_ab_encrypted_refcount_tree_polarity() {
     use engram_fs::block::{BLOCK_ADDR_INVALID, zero_block};
     use engram_fs::btree::{BTREE_MAGIC, BTREE_MAGIC_V2};
@@ -2941,19 +2930,23 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
         let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
-        // `load_volume` never touches the refcount tree, so this address has
-        // no cache entry and the read must reach the disk — no cache hit can
-        // mask the result.
+        // `load_volume` never touches the refcount tree, so these addresses
+        // have no cache entry and the reads must reach the disk — no cache hit
+        // can mask the result.
+        //
+        // Read through the class the owner declared. `read_block` is the
+        // volume-class reader and would decrypt these, correctly: asking the
+        // wrong question of the right block is not the bug. The bug is whether
+        // the owner's own reader still works once a key exists.
         for (name, root) in [("refcount", refcount_root), ("checksum", checksum_root)] {
             let mut cooked = zero_block();
-            dev.read_block(root, &mut cooked).unwrap();
+            dev.read_block_plain(root, &mut cooked).unwrap();
             let magic = u32::from_le_bytes([cooked[0], cooked[1], cooked[2], cooked[3]]);
-            eprintln!("[AB] keyed {} @{}: magic={:#010x} head={:02x?}",
+            eprintln!("[AB] plain {} @{}: magic={:#010x} head={:02x?}",
                 name, root, magic, &cooked[..8]);
             assert!(magic == BTREE_MAGIC || magic == BTREE_MAGIC_V2,
                 "the {} tree root at {} (encrypt_start {}) does not read as a B-tree \
-                 node once the volume key is installed: magic {:#010x}. The node is \
-                 on disk in plaintext and read_block decrypts it.",
+                 node once the volume key is installed: magic {:#010x}.",
                 name, root, encrypt_start, magic);
         }
     }
@@ -3006,10 +2999,6 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
 // invalidated when a key appears. Unlock first, on a device whose cache has
 // never seen those addresses, and `load_volume` itself fails.
 #[test]
-#[ignore = "open: H22 — the container omap and volume catalog have the same \
-polarity as the allocator trees. Masked on the mount path because load_volume \
-reads them keylessly first and warms the address-keyed cache. See \
-docs/DATA-LOSS-REPORT.md H22."]
 fn smoke_ac_encrypted_cold_container_read() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ac.img");

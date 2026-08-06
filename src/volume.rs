@@ -2538,12 +2538,12 @@ pub struct VolumeCatalog {
 impl VolumeCatalog {
     /// Create a new empty volume catalog (omap-virtualized).
     pub fn new() -> Self {
-        VolumeCatalog { tree: BTree::new_versioned().typed(crate::btree::NodeType::VolumeCatalog) }
+        VolumeCatalog { tree: BTree::new_versioned().typed(crate::btree::NodeType::VolumeCatalog).plain() }
     }
 
     /// Load an existing catalog from a known B-tree root OID.
     pub fn with_root(root: BlockAddress) -> Self {
-        VolumeCatalog { tree: BTree::with_root_versioned(root).typed(crate::btree::NodeType::VolumeCatalog) }
+        VolumeCatalog { tree: BTree::with_root_versioned(root).typed(crate::btree::NodeType::VolumeCatalog).plain() }
     }
 
     /// B-tree root OID (resolved through container omap).

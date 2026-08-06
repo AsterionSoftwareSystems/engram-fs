@@ -1411,7 +1411,7 @@ fn run_info(image: &str) -> Result<(), String> {
     eprintln!("    shared_blocks:       {} (refcount cache entries)", shared);
     eprintln!("    refcount_tree_root:  {}", fmt_addr(sb.refcount_tree_root));
     if sb.checksum_tree_root != 0 && sb.checksum_tree_root != engram_fs::block::BLOCK_ADDR_INVALID {
-        let tree = engram_fs::btree::BTree::with_root(sb.checksum_tree_root);
+        let tree = engram_fs::btree::BTree::with_root(sb.checksum_tree_root).plain();
         let mut n = 0u64;
         let _ = tree.for_each(&dev, |_k, _v| { n += 1; true });
         eprintln!("    checksum_tree_root:  {} ({} data block checksums)", fmt_addr(sb.checksum_tree_root), n);

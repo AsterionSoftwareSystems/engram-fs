@@ -596,6 +596,15 @@ pub struct BTree {
     /// (it may be needed by previous checkpoints). These addresses are collected
     /// here and drained by the owner (e.g., ObjectMap) when it's safe to free them.
     pub stale_blocks: Vec<BlockAddress>,
+    /// Whether this tree's nodes are stored in the clear.
+    ///
+    /// Container metadata has to be readable before anyone has supplied a
+    /// passphrase — the mount loads the allocator and enumerates volumes
+    /// before it can unlock anything. That is a property of which tree this
+    /// is, so the tree carries it and every node it writes inherits it. It
+    /// used to be inferred at flush time from whether a key happened to be
+    /// installed, which is H22.
+    plain: bool,
     /// What this tree is, stamped into every node it writes. `Unknown` leaves
     /// nodes unstamped, which is how a tree that has not been told its own kind
     /// keeps producing the pre-trailer format instead of a wrong one.
@@ -605,22 +614,22 @@ pub struct BTree {
 impl BTree {
     /// Create a new empty B-tree (no root yet). Normal CoW mode.
     pub fn new() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
     }
 
     /// Create a B-tree with a known root address. Normal CoW mode.
     pub fn with_root(root: BlockAddress) -> Self {
-        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
+        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
     }
 
     /// Create a new empty B-tree with always-CoW mode enabled.
     pub fn new_versioned() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
     }
 
     /// Create a B-tree with a known root and always-CoW mode enabled.
     pub fn with_root_versioned(root: BlockAddress) -> Self {
-        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown }
+        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false }
     }
 
     /// Declare what this tree is, so its nodes carry a type a reader can check.
@@ -629,6 +638,27 @@ impl BTree {
     pub fn typed(mut self, node_type: NodeType) -> Self {
         self.node_type = node_type;
         self
+    }
+
+    /// Declare this tree's nodes as container metadata, stored in the clear.
+    pub fn plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
+    /// True if this tree's nodes are stored in the clear.
+    pub fn is_plain(&self) -> bool {
+        self.plain
+    }
+
+    /// The two class-aware I/O primitives every node read and write goes
+    /// through, so the class is decided in one place instead of ten.
+    fn rd(&self, dev: &BlockDevice, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
+        if self.plain { dev.read_block_plain(addr, buf) } else { dev.read_block(addr, buf) }
+    }
+
+    fn wr(&self, dev: &BlockDevice, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
+        if self.plain { dev.write_block_plain(addr, buf) } else { dev.write_block(addr, buf) }
     }
 
     /// What this tree stamps its nodes as.
@@ -649,7 +679,7 @@ impl BTree {
     /// Read a node from disk with CRC32 verification.
     fn read_node(&self, dev: &BlockDevice, addr: BlockAddress) -> Result<BTreeNode, BTreeError> {
         let mut buf = zero_block();
-        dev.read_block(addr, &mut buf)?;
+        self.rd(dev, addr, &mut buf)?;
         BTreeNode::from_block(&buf, addr)
     }
 
@@ -694,7 +724,7 @@ impl BTree {
             let new_addr = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
             // A physical tree identifies a node by where it lives, so the stamp
             // has to wait until the address is decided.
-            dev.write_block(new_addr, &node.to_block_with(self.stamp(alloc, new_addr))?)?;
+            self.wr(dev, new_addr, &node.to_block_with(self.stamp(alloc, new_addr))?)?;
             if !self.always_cow {
                 // Normal CoW: unref old block (may free if rc → 0)
                 alloc.unref_block(addr).map_err(|e| BTreeError::Format(e.to_string()))?;
@@ -706,7 +736,7 @@ impl BTree {
             Ok(new_addr)
         } else {
             // Sole owner, no versioning: write in place
-            dev.write_block(addr, &node.to_block_with(self.stamp(alloc, addr))?)?;
+            self.wr(dev, addr, &node.to_block_with(self.stamp(alloc, addr))?)?;
             Ok(addr)
         }
     }
@@ -719,7 +749,7 @@ impl BTree {
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
         let addr = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(addr, &node.to_block_with(self.stamp(alloc, addr))?)?;
+        self.wr(dev, addr, &node.to_block_with(self.stamp(alloc, addr))?)?;
         Ok(addr)
     }
 
@@ -1106,7 +1136,7 @@ impl BTree {
         // reader tell "this is the node I asked for" from "this is a valid node
         // that happens to live here".
         let new_phys = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(new_phys, &node.to_block_with(self.stamp(alloc, oid))?)?;
+        self.wr(dev, new_phys, &node.to_block_with(self.stamp(alloc, oid))?)?;
         // Update omap: OID now points to new physical block.
         // omap.update() automatically registers old_phys as stale;
         // it will be freed when omap.flush() is called.
@@ -1128,10 +1158,10 @@ impl BTree {
         // written twice: once to claim an address, then stamped once its
         // identity is known. Only on node creation, not on every update.
         let phys = alloc.alloc_metadata().map_err(|e| BTreeError::Format(e.to_string()))?;
-        dev.write_block(phys, &node.to_block()?)?;
+        self.wr(dev, phys, &node.to_block()?)?;
         let oid = omap.alloc_oid(dev, alloc, phys)
             .map_err(|e| BTreeError::Format(format!("omap alloc_oid: {}", e)))?;
-        dev.write_block(phys, &node.to_block_with(self.stamp(alloc, oid))?)?;
+        self.wr(dev, phys, &node.to_block_with(self.stamp(alloc, oid))?)?;
         Ok(oid)
     }
 
@@ -1612,11 +1642,11 @@ impl BTree {
     ) -> Result<BlockAddress, BTreeError> {
         // The raw trees are physical: identity is the address.
         if ctx.is_txn(addr) {
-            dev.write_block(addr, &node.to_block_with(self.stamp_raw(ctx, addr))?)?;
+            self.wr(dev, addr, &node.to_block_with(self.stamp_raw(ctx, addr))?)?;
             Ok(addr)
         } else {
             let new_addr = ctx.alloc()?;
-            dev.write_block(new_addr, &node.to_block_with(self.stamp_raw(ctx, new_addr))?)?;
+            self.wr(dev, new_addr, &node.to_block_with(self.stamp_raw(ctx, new_addr))?)?;
             ctx.free(addr)?;
             Ok(new_addr)
         }
@@ -1630,7 +1660,7 @@ impl BTree {
         node: &BTreeNode,
     ) -> Result<BlockAddress, BTreeError> {
         let addr = ctx.alloc()?;
-        dev.write_block(addr, &node.to_block_with(self.stamp_raw(ctx, addr))?)?;
+        self.wr(dev, addr, &node.to_block_with(self.stamp_raw(ctx, addr))?)?;
         Ok(addr)
     }
 

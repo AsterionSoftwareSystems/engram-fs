@@ -442,3 +442,91 @@ fn trim_graceful_degradation() {
     assert_eq!(runs, 0);
     assert_eq!(blocks, 0);
 }
+
+// ── H22: the polarity a block is written with is the owner's, not the device's ──
+
+/// The declared class must be re-stamped on every write, including the fast
+/// path where an entry is already resident. A block freed by one owner and
+/// reallocated to another inherits nothing — that is the exact shape of H22,
+/// measured on one address that held a per-volume omap node at mkfs and came
+/// back as the allocator's checksum-tree root after a defrag.
+#[test]
+fn a_reallocated_block_does_not_inherit_the_previous_owner_class() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"polarity-is-per-owner").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let plain_bytes = [0xA1u8; BLOCK_SIZE];
+    let cipher_bytes = [0xB2u8; BLOCK_SIZE];
+
+    // Owner one declares the block plain.
+    dev.write_block_plain(120, &plain_bytes).unwrap();
+    dev.sync().unwrap();
+    let mut raw = zero_block();
+    dev.read_block_raw(120, &mut raw).unwrap();
+    assert_eq!(raw, plain_bytes, "a plain-declared block must reach the disk verbatim");
+
+    // The entry is still resident, so this write takes the get_mut fast path —
+    // the one place the class could be silently inherited.
+    dev.write_block(120, &cipher_bytes).unwrap();
+    dev.sync().unwrap();
+    dev.read_block_raw(120, &mut raw).unwrap();
+    assert_ne!(raw, cipher_bytes,
+        "the new owner declared this block encrypted, but it reached the disk in \
+         the clear — the cache entry kept the previous owner's class");
+
+    // And it round-trips through the ordinary reader.
+    let mut back = zero_block();
+    dev.read_block(120, &mut back).unwrap();
+    assert_eq!(back, cipher_bytes);
+}
+
+/// Below the boundary nothing is encrypted whatever anyone declares, so the
+/// two entry points must agree there.
+#[test]
+fn below_the_encryption_boundary_the_declaration_changes_nothing() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"below-the-line").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let bytes = [0x5Cu8; BLOCK_SIZE];
+    dev.write_block(50, &bytes).unwrap();
+    dev.write_block_plain(51, &bytes).unwrap();
+    dev.sync().unwrap();
+
+    let mut a = zero_block();
+    let mut b = zero_block();
+    dev.read_block_raw(50, &mut a).unwrap();
+    dev.read_block_raw(51, &mut b).unwrap();
+    assert_eq!(a, bytes);
+    assert_eq!(b, bytes);
+}
+
+/// A plain-declared block is readable with the key installed and without it —
+/// which is the entire point of the class, and what H22 took away.
+#[test]
+fn a_plain_block_reads_the_same_with_and_without_the_key() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"readable-either-way").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let bytes = [0x77u8; BLOCK_SIZE];
+    dev.write_block_plain(150, &bytes).unwrap();
+    dev.sync().unwrap();
+
+    let mut keyed = zero_block();
+    dev.read_block_plain(150, &mut keyed).unwrap();
+    assert_eq!(keyed, bytes, "with the key installed");
+
+    // A device that never learned the key at all — the recovery ordering.
+    let (_d2, _) = temp_device(1);
+    let mut cold = zero_block();
+    dev.read_block_raw(150, &mut cold).unwrap();
+    assert_eq!(cold, bytes, "and with no key at all");
+}

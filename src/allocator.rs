@@ -230,11 +230,11 @@ impl Allocator {
             bitmap: Bitmap::new(bitmap_start, total_blocks),
             refcount_cache: HashMap::new(),
             refcount_dirty: HashSet::new(),
-            refcount_tree: BTree::new().typed(crate::btree::NodeType::Refcount),
+            refcount_tree: BTree::new().typed(crate::btree::NodeType::Refcount).plain(),
             txn_blocks: HashSet::new(),
             spaceherd: SpaceHerd::new(total_blocks, cib_start),
             trim_queue: Vec::new(),
-            checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum),
+            checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum).plain(),
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
@@ -295,7 +295,8 @@ impl Allocator {
         let mut out_of_range = 0u64;
 
         let tree = if refcount_tree_root != 0 && refcount_tree_root != BLOCK_ADDR_INVALID {
-            let t = BTree::with_root(refcount_tree_root);
+            let t = BTree::with_root(refcount_tree_root)
+                .typed(crate::btree::NodeType::Refcount).plain();
             t.for_each(dev, |key, val| {
                 if key.len() < 8 || val.len() < 4 {
                     return true;
@@ -317,7 +318,7 @@ impl Allocator {
             })?;
             t
         } else {
-            BTree::new()
+            BTree::new().typed(crate::btree::NodeType::Refcount).plain()
         };
 
         // The whole rc>=2 population is resident before the first I/O. There is
@@ -356,7 +357,7 @@ impl Allocator {
             txn_blocks: HashSet::new(),
             spaceherd,
             trim_queue: Vec::new(),
-            checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum),
+            checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum).plain(),
             checksum_dirty: HashMap::new(),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
@@ -620,7 +621,11 @@ impl Allocator {
     /// Call right after `load()`, like `load_cab`.
     pub fn set_checksum_tree_root(&mut self, root: BlockAddress) {
         if root != 0 && root != BLOCK_ADDR_INVALID {
-            self.checksum_tree = BTree::with_root(root);
+            // Rebuilt, so everything the tree knows about itself has to be put
+            // back. This used to hand over a bare tree, which silently dropped
+            // the identity stamp on every node written after the first reload.
+            self.checksum_tree = BTree::with_root(root)
+                .typed(crate::btree::NodeType::Checksum).plain();
         }
     }
 

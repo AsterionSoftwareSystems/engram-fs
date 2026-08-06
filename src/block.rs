@@ -107,6 +107,15 @@ const EVICT_BATCH: usize = MAX_CACHE_ENTRIES / 16;
 struct CacheEntry {
     data: Block,
     dirty: bool,
+    /// Whether this block belongs to a structure that is stored in the clear.
+    ///
+    /// Declared by whoever wrote it, and it must be SET on every write, never
+    /// merged with what was here before: a block freed by one owner and
+    /// reallocated to another inherits nothing. That is not hypothetical — one
+    /// measured address held a per-volume omap node (ciphertext) at mkfs, was
+    /// freed by a defrag copy-on-write, and came back as the allocator's
+    /// checksum-tree root (plaintext) in the same image.
+    plain: bool,
     /// Second-chance bit: set by a hit, cleared by the eviction sweep, so an
     /// entry survives one sweep per hit it took. Atomic because hits are
     /// served under a SHARED cache lock — a plain bool could not be touched
@@ -363,6 +372,21 @@ impl BlockDevice {
     }
 
     pub fn read_block(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
+        self.read_inner(addr, buf, false)
+    }
+
+    /// Read a block belonging to a structure stored in the clear.
+    ///
+    /// Not `read_block_raw`: that one bypasses dirty cache entries, and the
+    /// allocator's B-trees are built and re-read inside a single
+    /// `Allocator::flush` before any sync — a dirty-bypassing read would hand
+    /// back a superseded generation, and only under node splits, which is the
+    /// worst possible way to find out.
+    pub fn read_block_plain(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
+        self.read_inner(addr, buf, true)
+    }
+
+    fn read_inner(&self, addr: BlockAddress, buf: &mut Block, plain: bool) -> Result<(), BlockError> {
         self.validate_addr(addr)?;
 
         // Fast path: read-lock → cache hit
@@ -388,7 +412,7 @@ impl BlockDevice {
 
         // Decrypt if encryption is active and block is in encrypted range
         let enc_start = *self.encrypt_start.read().unwrap();
-        if addr >= enc_start {
+        if !plain && addr >= enc_start {
             let key_guard = self.encryption_key.read().unwrap();
             if let Some(ref vek) = *key_guard {
                 crypto::aes_xts_decrypt_block(vek, addr, &mut disk_buf);
@@ -408,6 +432,7 @@ impl BlockDevice {
         cache.entry(addr).or_insert(CacheEntry {
             data: disk_buf,
             dirty: false,
+            plain,
             referenced: AtomicBool::new(false),
         });
         Ok(())
@@ -418,11 +443,23 @@ impl BlockDevice {
     /// The block is NOT written to disk here. It is marked dirty and
     /// will be flushed to disk on the next `sync()` call.
     pub fn write_block(&self, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
+        self.write_inner(addr, buf, false)
+    }
+
+    /// Write a block belonging to a structure stored in the clear — container
+    /// metadata that has to be readable before anyone supplies a passphrase.
+    pub fn write_block_plain(&self, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
+        self.write_inner(addr, buf, true)
+    }
+
+    fn write_inner(&self, addr: BlockAddress, buf: &Block, plain: bool) -> Result<(), BlockError> {
         self.validate_addr(addr)?;
         let mut cache = self.cache.write().unwrap();
         if let Some(entry) = cache.get_mut(&addr) {
             entry.data = *buf;
             entry.dirty = true;
+            // Set, not merge. See `CacheEntry::plain`.
+            entry.plain = plain;
             entry.referenced.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -432,6 +469,7 @@ impl BlockDevice {
         cache.insert(addr, CacheEntry {
             data: *buf,
             dirty: true,
+            plain,
             referenced: AtomicBool::new(true),
         });
         Ok(())
@@ -526,8 +564,13 @@ impl BlockDevice {
 
         for &addr in &dirty_addrs {
             let mut data = cache[&addr].data;
-            // Encrypt before writing to disk (cache keeps plaintext)
-            if addr >= enc_start {
+            // Encrypt before writing to disk (cache keeps plaintext).
+            //
+            // The class comes from the entry, declared by the owner that wrote
+            // it. Deriving it here from whether a key happens to be installed
+            // is what H22 was: a flush inside a keyless window painted every
+            // dirty block above the boundary plaintext, whoever owned it.
+            if !cache[&addr].plain && addr >= enc_start {
                 if let Some(ref vek) = *key_guard {
                     crypto::aes_xts_encrypt_block(vek, addr, &mut data);
                 }

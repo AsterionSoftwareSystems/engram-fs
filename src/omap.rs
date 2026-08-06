@@ -139,6 +139,16 @@ impl ObjectMap {
         }
     }
 
+    /// Declare this omap's nodes as container metadata, stored in the clear.
+    ///
+    /// Only the CONTAINER omap. A per-volume omap indexes the volume's own
+    /// trees and is encrypted with them; the two wear the same `NodeType` and
+    /// cannot be told apart by inspection, which is why the caller declares it.
+    pub fn plain(mut self) -> Self {
+        self.tree = self.tree.plain();
+        self
+    }
+
     /// Load an existing object map from a known B-tree root.
     pub fn with_root(root: BlockAddress, next_oid: ObjectId) -> Self {
         ObjectMap {

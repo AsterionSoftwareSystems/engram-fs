@@ -677,7 +677,7 @@ pub fn recover_orphans(
     // alloc.flush() rebuilt the trees over their just-freed nodes.
     for root in [sb.refcount_tree_root, sb.checksum_tree_root] {
         if root != 0 && root != crate::block::BLOCK_ADDR_INVALID {
-            let tree = BTree::with_root(root);
+            let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
             if tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
                 for addr in nodes {
@@ -718,7 +718,7 @@ pub fn recover_orphans(
     {
         use crate::volume::VolumeCatalog;
         let container_omap = if sb.container_omap_root != 0 {
-            ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid)
+            ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain()
         } else if let Some(ref om) = omap {
             ObjectMap::with_root(om.root(), om.next_oid())
         } else {
@@ -885,13 +885,13 @@ pub fn recover_orphans(
     let container_omap = if sb.container_omap_root != 0
         && sb.container_omap_root != crate::block::BLOCK_ADDR_INVALID
     {
-        let co_tree = BTree::with_root(sb.container_omap_root);
+        let co_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut co_nodes: Vec<BlockAddress> = Vec::new();
         let _ = co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()));
         for addr in &co_nodes {
             reachable.insert(*addr);
         }
-        let co = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        let co = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         let mut co_phys: Vec<BlockAddress> = Vec::new();
         let _ = co.for_each(dev, |_oid, phys| { co_phys.push(phys); true });
         for addr in co_phys { reachable.insert(addr); }

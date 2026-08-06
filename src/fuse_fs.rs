@@ -2982,7 +2982,7 @@ fn mkfs_with_sampling(image_path: &str, block_count: u64, sampling_factor: u64) 
     vol.record.next_oid = vol_omap.next_oid();
 
     // Create container-level omap for catalog B-trees.
-    let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST);
+    let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST).plain();
 
     // Create volume catalog and register the root volume.
     let mut catalog = VolumeCatalog::new();
@@ -3118,7 +3118,7 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
     let saved = dev.take_encryption_key();
 
     // Create container-level omap for catalog B-trees.
-    let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST);
+    let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST).plain();
 
     // Create volume catalog and register the root volume.
     let mut catalog = VolumeCatalog::new();
@@ -3235,7 +3235,7 @@ pub fn mkfs_per_file_encrypted(image_path: &str, block_count: u64, passphrase: &
     vol.record.encryption_mode = 2;
 
     // Create container-level omap for catalog B-trees.
-    let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST);
+    let mut container_omap = ObjectMap::new(crate::omap::OID_FIRST).plain();
 
     let mut catalog = VolumeCatalog::new();
     catalog.insert(&dev, &mut alloc, &mut container_omap, &vol.record)
@@ -3322,10 +3322,12 @@ pub fn unlock_volume(
 /// If the superblock has no container_omap_root (freshly formatted or pre-v8),
 /// returns a new empty omap.
 pub fn load_container_omap(sb: &Superblock) -> ObjectMap {
+    // Container metadata: the mount enumerates volumes through this omap
+    // before it has a passphrase to unlock any of them with.
     if sb.container_omap_root != 0 {
-        ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid)
+        ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain()
     } else {
-        ObjectMap::new(crate::omap::OID_FIRST)
+        ObjectMap::new(crate::omap::OID_FIRST).plain()
     }
 }
 

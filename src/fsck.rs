@@ -468,7 +468,7 @@ fn collect_checkpoint_blocks(
         (sb.checksum_tree_root, "checksum"),
     ] {
         if root != 0 && root != BLOCK_ADDR_INVALID {
-            let tree = BTree::with_root(root);
+            let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
             if tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
                 out.extend(nodes);
@@ -480,12 +480,12 @@ fn collect_checkpoint_blocks(
     // every catalog update frees its old nodes — which is most of what a
     // one-shot command retires.
     if sb.container_omap_root != 0 && sb.container_omap_root != BLOCK_ADDR_INVALID {
-        let cont_tree = BTree::with_root(sb.container_omap_root);
+        let cont_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut nodes: Vec<BlockAddress> = Vec::new();
         if cont_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
             out.extend(nodes);
         }
-        let cont = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        let cont = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         let _ = cont.for_each(dev, |_oid, phys| { out.insert(phys); true });
 
         // Catalog B-tree nodes are OID-addressed through that omap.
@@ -600,7 +600,7 @@ pub(crate) fn fsck_inner_with_retained(
 
     // Walk refcount B-tree (if present) to include its nodes in reachable set.
     if sb.refcount_tree_root != 0 && sb.refcount_tree_root != BLOCK_ADDR_INVALID {
-        let rc_tree = BTree::with_root(sb.refcount_tree_root);
+        let rc_tree = BTree::with_root(sb.refcount_tree_root).plain();
         let mut rc_nodes: Vec<BlockAddress> = Vec::new();
         let walk_result = rc_tree.walk_all(dev, &mut rc_nodes, |_k, _v| Ok(()));
         for addr in &rc_nodes {
@@ -618,7 +618,7 @@ pub(crate) fn fsck_inner_with_retained(
     // fsck symmetry: every block category the allocator can own must be
     // counted here, or it shows up as a bitmap orphan.
     if sb.checksum_tree_root != 0 && sb.checksum_tree_root != BLOCK_ADDR_INVALID {
-        let cs_tree = BTree::with_root(sb.checksum_tree_root);
+        let cs_tree = BTree::with_root(sb.checksum_tree_root).plain();
         let mut cs_nodes: Vec<BlockAddress> = Vec::new();
         let walk_result = cs_tree.walk_all(dev, &mut cs_nodes, |_k, _v| Ok(()));
         for addr in &cs_nodes {
@@ -639,14 +639,14 @@ pub(crate) fn fsck_inner_with_retained(
     let container_omap = if sb.container_omap_root != 0
         && sb.container_omap_root != BLOCK_ADDR_INVALID
     {
-        ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid)
+        ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain()
     } else {
         ObjectMap::new(crate::omap::OID_FIRST)
     };
 
     // Walk container omap tree nodes as reachable.
     if sb.container_omap_root != 0 && sb.container_omap_root != BLOCK_ADDR_INVALID {
-        let co_tree = BTree::with_root(sb.container_omap_root);
+        let co_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut co_nodes: Vec<BlockAddress> = Vec::new();
         let walk_result = co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()));
         for addr in &co_nodes {
@@ -2319,7 +2319,7 @@ pub fn scrub_resumable(
     let checksum_tree = if sb.checksum_tree_root != 0
         && sb.checksum_tree_root != BLOCK_ADDR_INVALID
     {
-        BTree::with_root(sb.checksum_tree_root)
+        BTree::with_root(sb.checksum_tree_root).plain()
     } else {
         BTree::new()
     };
@@ -2566,14 +2566,14 @@ fn verify_root_crc32c(
     // snapshot_catalog_root is an OID in the container omap, not a block address
     // — resolve it, or the check reads an unrelated block and always fails.
     let snap_phys = if sb.container_omap_root != 0 {
-        let om = crate::omap::ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        let om = crate::omap::ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         crate::fuse_fs::resolve_catalog_root(dev, &om, sb.snapshot_catalog_root)
     } else {
         sb.snapshot_catalog_root
     };
 
     let volcat_phys = if sb.container_omap_root != 0 {
-        let om = crate::omap::ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid);
+        let om = crate::omap::ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         crate::fuse_fs::resolve_catalog_root(dev, &om, sb.volume_catalog_root)
     } else {
         sb.volume_catalog_root
