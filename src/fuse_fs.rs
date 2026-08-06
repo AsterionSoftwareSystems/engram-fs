@@ -3355,6 +3355,23 @@ pub fn load_volume(
         let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         let record = catalog.lookup_by_name(dev, &container_omap, volume_name)
             .map_err(|e| format!("volume lookup '{}': {}", volume_name, e))?;
+
+        // The device learns the container is encrypted from the CATALOG, not
+        // from a successful unlock. Any volume in it being encrypted is
+        // enough: `encrypt_start` is device-wide, so a tool that opens the
+        // image and writes without unlocking would otherwise put volume-class
+        // blocks on the platter in the clear and report success. It now hits
+        // KeyMissing at the flush instead.
+        //
+        // This is how `volume create` on an encrypted container was writing
+        // the new volume's omap and directory nodes unencrypted: it takes no
+        // passphrase, so nothing ever called unlock_volume.
+        if let Ok(all) = catalog.list(dev, &container_omap) {
+            if let Some(enc) = all.iter().find(|r| r.encrypted && r.encryption_mode != 2) {
+                dev.declare_encrypted(enc.keybag_block + 1);
+            }
+        }
+
         let omap = if record.omap_root != 0 {
             ObjectMap::with_root(record.omap_root, record.next_oid)
         } else {
@@ -3889,6 +3906,34 @@ pub fn volume_create(
 
     let mut container_omap = load_container_omap(&sb);
     let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+
+    // Refuse inside an encrypted container, rather than quietly adding an
+    // unencrypted volume to one.
+    //
+    // This command takes no passphrase and has no encryption path: it builds a
+    // VolumeRecord with `encrypted: false` and no keybag, so the new volume's
+    // omap, directory nodes and user data all went to the platter in the
+    // clear, in an image whose whole point is that they do not. Measured on a
+    // fresh `mkfs --encrypt`: volume 1's omap root reads as ciphertext, volume
+    // 2's reads as a plain B-tree node.
+    //
+    // It got worse downstream. The device key comes from the root volume's
+    // keybag, so fsck cannot walk the new volume at all, counts its live
+    // blocks as orphans, and `fsck --repair --yes` frees them — 24 blocks in
+    // one measured case, 165 in a three-volume image, whose volumes then
+    // returned EIO on every access.
+    //
+    // Giving the volume its own keybag is the real fix and it is a feature,
+    // not a guard. Until then this says so.
+    if let Ok(existing) = catalog.list(&dev, &container_omap) {
+        if let Some(enc) = existing.iter().find(|r| r.encrypted && r.encryption_mode != 2) {
+            return Err(format!(
+                "cannot add a volume to an encrypted container: volume '{}' uses \
+                 volume-wide encryption and `volume create` has no encryption path, \
+                 so '{}' would be written in the clear inside it",
+                enc.name, name));
+        }
+    }
 
     // Check for duplicate name.
     if catalog.lookup_by_name(&dev, &container_omap, name).is_ok() {

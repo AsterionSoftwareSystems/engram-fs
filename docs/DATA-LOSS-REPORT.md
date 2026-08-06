@@ -122,48 +122,104 @@ refuted, or reclassified as a platform limitation with its mechanism stated.
 - **Snapshots are deletable by one unprivileged command.** They are a recovery
   convenience, not a ransomware defence.
 
-### H22 — On an encrypted image, the allocator's checksum B-tree is written in plaintext and read through the key
+### H22 — Encryption polarity was decided at flush time from ambient state
 
-*Open. Reproduced, mechanism not fully explained.* `tests/smoke.rs::smoke_m_trim_defrag_encrypted`,
-currently `#[ignore]`d, is the reproduction.
+*Closed.* The reproductions are `smoke_m_trim_defrag_encrypted`,
+`smoke_ab_encrypted_refcount_tree_polarity`, `smoke_ac_encrypted_cold_container_read`
+and `smoke_ad_volume_data_never_lands_plaintext`; all four pass and none is ignored.
 
-An encrypted image whose data-checksum B-tree is non-empty comes back from a
-reopen with that tree unreadable. Reading the root block raw returns a valid
-node — `ERT2` magic, correct Fletcher-64 — while reading it through
-`BlockDevice::read_block` with the volume key installed returns noise. The disk
-holds plaintext; the reader decrypts it.
+`BlockDevice::flush_dirty_locked` read two globals — is a key installed, is the
+address above `encrypt_start` — and applied that answer to every dirty block,
+whoever owned it. Being stored in the clear is a property of the structure that
+owns a block, and ownership moves: one measured address held a per-volume omap
+node, encrypted, at mkfs; a defrag copy-on-write freed it; it came back as the
+allocator's checksum-tree root, in the clear. No positional rule can be right
+about that block at both moments.
 
-What has been ruled out, each by measurement rather than by argument:
+The exact write, from an instrumented run:
 
-- **Not the trim.** The block is byte-identical before and after `trim_image`.
-- **Not a lost or double allocation.** The block is marked used and holds a
-  valid node when the commit that wrote it returns.
-- **Not the fixture.** Two real defects in it were found and fixed on the way
-  here — it charged 40 blocks straight from the allocator without going through
-  the volume, and it never persisted `checksum_tree_root`. Neither was the
-  cause.
+```
+DISK-WRITE addr=72 key=false enc_start=72 above_boundary=true
+           ENCRYPTED=false cache=ERT2(type=Checksum oid=72 xid=4)
+           disk_head=[45, 52, 54, 32, ...]
+```
 
-Only the allocator's two physical trees are exposed. They are container
-metadata, meant to be readable without a passphrase, but their nodes are
-allocated from the general pool and therefore land above `encrypt_start`, where
-the device encrypts. Every other path keeps the key off on both sides —
-`Allocator::load` runs before the volume is unlocked and the flush is wrapped at
-the checkpoint — so the asymmetry stays invisible until something reads those
-trees after an unlock.
+Proof it was not "encrypted under a different key": the correct ciphertext for
+that block starts `0f 8c 14 f7`, while the disk held `45 52 54 32` with a
+self-consistent PLAINTEXT Fletcher-64 and a decodable object trailer. Under any
+key the bytes would be pseudorandom and could carry neither.
 
-The obvious fix is not the right one. Suspending the key around the reads
-(`take_encryption_key`, or an RAII guard over it) was tried and is wrong:
-`read_block` populates the shared block cache, so a keyless read poisons that
-entry for every subsequent keyed reader. It made `ctl::key` fail on the omap
-instead. The fix belongs at the tree's own I/O — the physical trees already
-carry a `NodeType`, so they can route through `read_block_raw` and a raw write
-and stop depending on global key state — plus a decision about images already
-written the other way.
+**The fix.** The class travels with the write. A cache entry records what its
+writer declared, the flush obeys the entry, and `BTree` carries the same bit
+into every node it touches. The flag is named `plain`, not `encrypt`, so that
+forgetting to declare a container structure encrypts it and fails loudly on a
+checksum — the opposite default would put user data on the platter in the clear
+and say nothing. Nothing on disk changed: the class partition a fixed workload
+produces is identical before and after, which is checked rather than argued.
 
-Blast radius: an encrypted image loses the ability to verify recorded data
-checksums, and fsck reports the tree as damaged. No user data is lost — the
-checksum tree is verification metadata — but fsck cannot distinguish this from
-real damage, which is its own hazard.
+**What measurement contradicted in the first write-up of this finding**, all of
+it wrong in the direction of making the bug look smaller:
+
+- *"Only the allocator's two physical trees are exposed."* False. The volume
+  catalog and the container omap are in the same class and were merely masked —
+  `load_volume` reads them with no key installed, warming a cache keyed by
+  address alone that is never invalidated when a key appears. On a cold device
+  with the key installed first, `load_volume` itself fails.
+- *"Every other path keeps the key off on both sides."* False. Which structures
+  came out in the clear was decided entirely by which side of a `dev.sync()`
+  they were dirtied on; which of them ever FAILED was decided by whether their
+  reader unlocked before or after touching them.
+- *"A keyless read poisons that entry for every subsequent keyed reader."* Over-
+  general. Poisoning is class-specific. The RAII guard failed because it was
+  scoped over structures whose owner writes them encrypted, not because guards
+  poison.
+- *"The physical trees already carry a NodeType, so the fix can route on it."*
+  Refuted on all three clauses: the stamp is not durable (`Allocator::load`
+  rebuilt the refcount tree untyped and `set_checksum_tree_root` dropped the
+  type, so after one reopen both roots wrote v1 nodes with no identity),
+  `NodeType::Omap` is worn by both the container omap and every per-volume omap
+  so it cannot discriminate anyway, and `read_block_raw` bypasses dirty cache
+  entries and would hand back a superseded generation mid-flush.
+- *"No user data is lost."* Understated both ways. The refcount tree fails
+  harder than the checksum tree, because `Allocator::load` walks it — an
+  unlock-then-load ordering could not open the image at all. And the
+  confidentiality half was held by exactly one `dev.sync()` placed before the
+  keyless window: remove that one call and a file written as `0xBB` reaches the
+  platter as `0xBB`.
+
+`encrypt_start` cannot be part of any fix, and a reserved plaintext arena cannot
+work either: the metadata trees scale with the container, and against the
+existing `ceil(N/1024)` reserve a realistic checksum tree overshoots by ~13.5x at
+every container size. Rekey is inert with respect to all of this — `Keybag::rekey`
+re-wraps the same VEK and neither rekey path installs a device key; measured, 2
+of 5000 blocks changed.
+
+### H23 — `volume create` writes an unencrypted volume inside an encrypted container
+
+*Open, and now refused.* Reachable with three shipping commands and no injected
+damage: `mkfs --encrypt`, then `volume create`.
+
+`volume_create` has no encryption path. It builds a `VolumeRecord` with
+`encrypted: false` and no keybag, so the new volume's omap, directory nodes and
+user data all land in the clear inside an image whose whole purpose is that they
+do not. Measured on a fresh `mkfs --encrypt`: volume 1's omap root reads as
+ciphertext, volume 2's reads as a plain B-tree node.
+
+Downstream it is worse than a leak. The device key comes from the root volume's
+keybag, so fsck cannot walk the new volume at all, counts its live blocks as
+orphans, and `fsck --repair --yes` frees them — 24 blocks in one measured case,
+165 in a three-volume image, whose volumes then returned EIO on every access.
+
+`volume create` now refuses on an encrypted container and says why. Giving each
+volume its own keybag is the real fix and it is a feature, not a guard.
+
+This is also why offline `fsck` and `scrub` still refuse volume-wide encrypted
+images. That refusal was lifted once H22 gave every block a declared class, and
+put back after the scenario matrix found the verdict wrong in both directions on
+images built entirely from shipping commands. Re-lifting needs, at minimum:
+`volume create` becoming passphrase-aware, and the full matrix — mount/write
+cycles, remount-and-rewrite, snapshots, defrag, trim, clone, multi-volume, crash,
+scrub — re-run with repair a bit-exact no-op on every healthy image.
 
 ---
 

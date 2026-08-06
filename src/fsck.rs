@@ -445,7 +445,7 @@ pub fn checkpoint_missing_blocks(
     alloc: &Allocator,
 ) -> Vec<BlockAddress> {
     let mut blocks: HashSet<BlockAddress> = HashSet::new();
-    collect_checkpoint_blocks(dev, sb, &mut blocks);
+    collect_checkpoint_blocks_split(dev, sb, &mut blocks, None);
     let mut missing: Vec<BlockAddress> = blocks
         .into_iter()
         .filter(|&b| !alloc.is_used(b).unwrap_or(true))
@@ -458,11 +458,24 @@ pub fn checkpoint_missing_blocks(
 /// those map to, the inode tree, and the raw refcount/checksum trees.
 /// Best-effort — a retained generation that no longer parses simply
 /// contributes nothing.
-fn collect_checkpoint_blocks(
+/// `container_out`, when given, receives only the CONTAINER half of what this
+/// collects. The retained generation holds both halves — the allocator's trees
+/// and the catalogs, which are stored in the clear, and the volume's own omap
+/// and inode trees, which are ciphertext — and the polarity audit has to tell
+/// them apart. Handing it the whole set makes it call every retained volume
+/// node a container block that will not read; handing it nothing makes it call
+/// every retained container node a leak. Both were observed.
+fn collect_checkpoint_blocks_split(
     dev: &BlockDevice,
     sb: &Superblock,
     out: &mut HashSet<BlockAddress>,
+    mut container_out: Option<&mut HashSet<BlockAddress>>,
 ) {
+    macro_rules! container {
+        ($nodes:expr) => {
+            if let Some(c) = container_out.as_deref_mut() { c.extend($nodes.iter().copied()); }
+        };
+    }
     for (root, _) in [
         (sb.refcount_tree_root, "refcount"),
         (sb.checksum_tree_root, "checksum"),
@@ -471,6 +484,7 @@ fn collect_checkpoint_blocks(
             let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
             if tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
+                container!(nodes);
                 out.extend(nodes);
             }
         }
@@ -483,19 +497,24 @@ fn collect_checkpoint_blocks(
         let cont_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut nodes: Vec<BlockAddress> = Vec::new();
         if cont_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
+            container!(nodes);
             out.extend(nodes);
         }
         let cont = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
-        let _ = cont.for_each(dev, |_oid, phys| { out.insert(phys); true });
+        let mut mapped: Vec<BlockAddress> = Vec::new();
+        let _ = cont.for_each(dev, |_oid, phys| { mapped.push(phys); true });
+        container!(mapped);
+        out.extend(mapped.iter().copied());
 
         // Catalog B-tree nodes are OID-addressed through that omap.
         for root in [sb.volume_catalog_root, sb.snapshot_catalog_root] {
             if root == 0 || root == BLOCK_ADDR_INVALID {
                 continue;
             }
-            let tree = BTree::with_root(root);
+            let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
             let _ = tree.walk_all_with_omap(dev, &cont, &mut nodes, |_k, _v| Ok(()));
+            container!(nodes);
             out.extend(nodes);
         }
     }
@@ -555,6 +574,9 @@ pub(crate) fn fsck_inner_with_retained(
     // Phase 2: walk inode B-tree, verify structure, collect all blocks
     let mut computed_refs: HashMap<BlockAddress, u32> = HashMap::new();
     let mut reachable: HashSet<BlockAddress> = HashSet::new();
+    // The container half of the reachable set, kept apart because the polarity
+    // audit needs to know which side of the line each block is on.
+    let mut container_nodes: HashSet<BlockAddress> = HashSet::new();
 
     // Fixed metadata blocks are always reachable
     // Fixed metadata blocks — entire checkpoint ring
@@ -577,7 +599,8 @@ pub(crate) fn fsck_inner_with_retained(
     // (and stops --repair from freeing the very thing it protects).
     if let Some(prev) = retained {
         let mut prev_blocks: HashSet<BlockAddress> = HashSet::new();
-        collect_checkpoint_blocks(dev, prev, &mut prev_blocks);
+        let mut prev_container: HashSet<BlockAddress> = HashSet::new();
+        collect_checkpoint_blocks_split(dev, prev, &mut prev_blocks, Some(&mut prev_container));
         // Retention is best-effort: a one-shot CLI command commits with the
         // releasing variant, which frees the previous generation on purpose
         // (nothing would ever release it otherwise). Counting a deliberately
@@ -590,6 +613,13 @@ pub(crate) fn fsck_inner_with_retained(
             v.sort_unstable();
             eprintln!("retained blocks: {:?}", v);
         }
+        // The retained generation is container metadata too — the previous
+        // checkpoint's own roots and their nodes. Adding it to `reachable`
+        // without adding it here made the polarity audit accuse those blocks
+        // of leaking, on most ordinary mount/write/unmount cycles: the report
+        // said Bitmap OK, Refcounts OK, zero orphans, and then flagged blocks
+        // it had just counted as legitimately retained.
+        container_nodes.extend(prev_container);
         reachable.extend(prev_blocks);
     }
 
@@ -605,6 +635,7 @@ pub(crate) fn fsck_inner_with_retained(
         let walk_result = rc_tree.walk_all(dev, &mut rc_nodes, |_k, _v| Ok(()));
         for addr in &rc_nodes {
             reachable.insert(*addr);
+            container_nodes.insert(*addr);
         }
         report.nodes_checked += rc_nodes.len() as u64;
         report.metadata_nodes_verified += rc_nodes.len() as u64;
@@ -623,6 +654,7 @@ pub(crate) fn fsck_inner_with_retained(
         let walk_result = cs_tree.walk_all(dev, &mut cs_nodes, |_k, _v| Ok(()));
         for addr in &cs_nodes {
             reachable.insert(*addr);
+            container_nodes.insert(*addr);
         }
         report.nodes_checked += cs_nodes.len() as u64;
         report.metadata_nodes_verified += cs_nodes.len() as u64;
@@ -651,6 +683,7 @@ pub(crate) fn fsck_inner_with_retained(
         let walk_result = co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()));
         for addr in &co_nodes {
             reachable.insert(*addr);
+            container_nodes.insert(*addr);
             *computed_refs.entry(*addr).or_insert(0) += 1;
         }
         report.nodes_checked += co_nodes.len() as u64;
@@ -677,6 +710,7 @@ pub(crate) fn fsck_inner_with_retained(
             Ok(nodes) => {
                 for addr in &nodes {
                     reachable.insert(*addr);
+                    container_nodes.insert(*addr);
                     *computed_refs.entry(*addr).or_insert(0) += 1;
                 }
                 report.nodes_checked += nodes.len() as u64;
@@ -875,8 +909,13 @@ pub(crate) fn fsck_inner_with_retained(
         && sb.snapshot_catalog_root != BLOCK_ADDR_INVALID
     {
         check_snapshot_catalog(dev, sb, &container_omap, &mut report, &mut computed_refs, &mut reachable,
-            &known_volume_ids);
+            &mut container_nodes, &known_volume_ids);
     }
+
+    // Every block is either container metadata, stored in the clear, or volume
+    // data that must not be. Which one is a property of the owner, and it used
+    // to be decided from ambient key state instead — see H22.
+    audit_block_polarity(dev, sb, alloc, &container_nodes, &mut report);
 
     // ── PARALLEL ZONE 2 ─────────────────────────────────────────────
     // Phase 3 (refcounts) and Phase 4 (bitmap, chunked) run in parallel.
@@ -1886,6 +1925,7 @@ fn check_snapshot_catalog(
     report: &mut FsckReport,
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
+    container_nodes: &mut HashSet<BlockAddress>,
     known_volume_ids: &HashSet<u64>,
 ) {
     use crate::snapshot::SnapshotRecord;
@@ -1915,6 +1955,7 @@ fn check_snapshot_catalog(
     }
     for addr in &cat_nodes {
         reachable.insert(*addr);
+        container_nodes.insert(*addr);
     }
     report.nodes_checked += cat_nodes.len() as u64;
     report.metadata_nodes_verified += cat_nodes.len() as u64;
@@ -1978,7 +2019,12 @@ fn check_snapshot_catalog(
             let mut snap_data_addrs: Vec<BlockAddress> = Vec::new();
             let mut snap_inode_nodes: Vec<BlockAddress> = Vec::new();
 
-            let _ = snap_inode_tree.walk_all_with_omap(dev, &snap_omap, &mut snap_inode_nodes, |_key, value| {
+            // Reported, not discarded. Everything this walk reaches is a block
+            // a live snapshot holds, and a walk that fails silently does not
+            // report fewer of them — it reports none, which downstream reads
+            // as "unreferenced". The sibling omap walk above already says so
+            // out loud; this one did not.
+            let snap_inode_walk = snap_inode_tree.walk_all_with_omap(dev, &snap_omap, &mut snap_inode_nodes, |_key, value| {
                 if let Ok((inode, ov_addr)) = Inode::from_bytes_ext(value) {
                     match inode.inode_type {
                         InodeType::File | InodeType::Symlink => {
@@ -2008,6 +2054,11 @@ fn check_snapshot_catalog(
                 }
                 Ok(())
             });
+            if let Err(e) = snap_inode_walk {
+                report.add(Severity::Error, "snapshot", format!(
+                    "snapshot '{}' inode tree walk failed, so the blocks it holds \
+                     cannot be counted: {}", rec.name, e));
+            }
 
             // Track snapshot inode tree nodes in computed_refs
             for addr in &snap_inode_nodes {
@@ -2860,6 +2911,33 @@ pub fn fsck_repair(
         return Ok(repair_report);
     }
 
+    // Freeing is only safe when the reachable set is complete. Any walk that
+    // failed means whole subtrees were never visited, and every block behind
+    // them now looks unreferenced — so "orphan" stops meaning orphan. Refuse
+    // rather than act on a set that is known to be short.
+    //
+    // The failure this closes is not hypothetical in shape: an unreadable
+    // snapshot catalog used to contribute nothing and take every block its
+    // snapshots held down with it.
+    let incomplete: Vec<&str> = repair_report.initial_report.findings.iter()
+        .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
+        .filter(|f| matches!(f.category,
+            "snapshot" | "container_omap" | "volume_catalog" | "omap"
+            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"))
+        .map(|f| f.category)
+        .collect();
+    if !incomplete.is_empty() {
+        let mut kinds: Vec<&str> = incomplete.clone();
+        kinds.sort_unstable();
+        kinds.dedup();
+        return Err(format!(
+            "refusing to repair: {} could not be walked in full ({}), so the set \
+             of reachable blocks is short and anything freed as an orphan may be \
+             live. Fix what is unreadable first, or recover from a checkpoint.",
+            if kinds.len() == 1 { "a structure" } else { "structures" },
+            kinds.join(", ")));
+    }
+
     // Phase 2: Re-allocate blocks the trees reach that the bitmap calls free.
     //
     // This comes before anything that ALLOCATES. The namespace rebuild below
@@ -2950,3 +3028,99 @@ pub fn fsck_repair(
 #[cfg(test)]
 #[path = "fsck_test.rs"]
 mod tests;
+
+// ── Encryption polarity audit ───────────────────────────────────────
+
+/// Check that every block is stored in the class its owner meant.
+///
+/// On a volume-wide encrypted image each block is either container metadata,
+/// stored in the clear so recovery can read it with no passphrase, or volume
+/// data and metadata, which must be ciphertext. Which one a block is used to
+/// be decided at flush time from whether a key happened to be installed — see
+/// H22 — and the two failure directions are not symmetric:
+///
+/// - A container node written encrypted costs availability. Nothing without
+///   the passphrase can read it, and `Allocator::load` walks one of these
+///   trees at every open, so the image may not open at all.
+/// - A volume block written in the clear costs confidentiality, and rewriting
+///   it does not undo that. The bytes were on the platter.
+///
+/// The test is the block's own Fletcher-64: a buffer read in the wrong class
+/// fails it with probability 1 - 2^-64, so "parses raw" and "parses decrypted"
+/// are a decisive pair rather than a heuristic.
+pub fn audit_block_polarity(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    alloc: &Allocator,
+    container_nodes: &HashSet<BlockAddress>,
+    report: &mut FsckReport,
+) {
+    use crate::block::zero_block;
+    use crate::btree::BTreeNode;
+
+    // Nothing to audit unless the device actually encrypts something: on an
+    // unencrypted image every block is plaintext and correctly so.
+    if !dev.is_encrypted() {
+        return;
+    }
+    let first = dev.encrypt_start();
+    if first == crate::block::BLOCK_ADDR_INVALID || first >= sb.block_count {
+        return;
+    }
+
+    let mut in_the_clear = 0u64;
+    let mut encrypted_container = 0u64;
+
+    for addr in first..sb.block_count {
+        if !alloc.is_used(addr).unwrap_or(false) {
+            continue;
+        }
+        let mut raw = zero_block();
+        if dev.read_block_raw(addr, &mut raw).is_err() {
+            continue;
+        }
+        let parses_raw = BTreeNode::from_block(&raw, addr).is_ok();
+        let is_container = container_nodes.contains(&addr);
+
+        if is_container && !parses_raw {
+            encrypted_container += 1;
+            if encrypted_container <= 8 {
+                report.add(Severity::Error, "polarity", format!(
+                    "container block {} is not readable without the passphrase — \
+                     it was written encrypted by a build that decided the class \
+                     from key state instead of from its owner", addr));
+            }
+        } else if !is_container && parses_raw {
+            // Not corruption. The block is intact and its content is correct;
+            // what is wrong is that anyone can read it.
+            in_the_clear += 1;
+            if in_the_clear <= 8 {
+                report.add(Severity::Error, "polarity", format!(
+                    "block {} belongs to an encrypted volume but is on disk in \
+                     the clear; rewriting it does not take that back", addr));
+            }
+        }
+    }
+
+    if encrypted_container > 8 {
+        report.add(Severity::Error, "polarity", format!(
+            "... and {} more container blocks unreadable without the passphrase",
+            encrypted_container - 8));
+    }
+    if in_the_clear > 8 {
+        report.add(Severity::Error, "polarity", format!(
+            "... and {} more volume blocks on disk in the clear", in_the_clear - 8));
+    }
+    if encrypted_container == 0 && in_the_clear == 0 {
+        // Precisely what was checked, and nothing more. The test is whether a
+        // block parses as a B-tree node, so it covers metadata and says
+        // nothing at all about file data: a data block fails that parse in
+        // either class, so a volume whose contents are on the platter in the
+        // clear passes this pass. Claiming "every block" here would make the
+        // report the evidence for a security property it cannot see.
+        report.add(Severity::Info, "polarity", format!(
+            "every metadata node above block {} is stored in the class its owner \
+             declared (file data is not covered — a data block reads the same \
+             either way)", first));
+    }
+}

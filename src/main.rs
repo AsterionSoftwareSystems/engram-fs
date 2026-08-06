@@ -1280,14 +1280,64 @@ fn volume_wide_encryption_mode(image: &str) -> Result<Option<u8>, String> {
 /// orphans. Reading each class with the right key state is a change inside
 /// fsck/scrub, not something the CLI can arrange, so the CLI refuses instead
 /// of printing a verdict nobody should trust.
+/// Offline verification of a volume-wide encrypted image is refused.
+///
+/// This was lifted once H22 gave every block a declared class, and then put
+/// back, because measuring it found the verdict wrong in both directions on
+/// images built entirely from shipping commands:
+///
+/// - `volume create` has no encryption path at all, so a second volume inside
+///   an encrypted container is written in the clear. fsck cannot walk it
+///   (the device key comes from the root volume's keybag), reports its live
+///   blocks as orphans, and `--repair --yes` frees them: 24 blocks in one
+///   measured case, 165 in a three-volume image, after which those volumes
+///   returned EIO on every access. That is the accident this refusal exists
+///   to prevent, reachable today with no injected damage.
+/// - The polarity audit accuses the retained previous checkpoint's own
+///   container roots of leaking, on most ordinary mount/write/unmount cycles,
+///   because they reach the reachable set without reaching the container set.
+///
+/// Both are fixed below and in fsck; the refusal stays until the whole
+/// scenario matrix is re-run clean, because a wrong verdict costs data and
+/// this only costs a capability. `require_passphrase_for_encrypted` stays as
+/// the inner guard so no path can regress to a keyless half-walk.
 fn reject_volume_wide_encryption(image: &str, verb: &str) -> Result<(), String> {
     if let Some(mode) = volume_wide_encryption_mode(image)? {
         return Err(format!(
             "{} cannot verify '{}': it uses volume-wide encryption (encryption_mode={}). \
-             Container metadata is stored plaintext while volume metadata is ciphertext, \
-             and the device key is all-or-nothing, so any verdict would be noise — and \
-             `fsck --repair` would free live blocks it misread as orphans. \
-             Unencrypted and per-file-encrypted (encryption_mode=2) images verify normally.",
+             Verification of these images is not yet trustworthy — `volume create` writes \
+             a second volume in the clear, which fsck then reads as orphaned, and \
+             `--repair --yes` would free live blocks. Unencrypted and per-file-encrypted \
+             (encryption_mode=2) images verify normally.",
+            verb, image, mode));
+    }
+    Ok(())
+}
+
+/// The inner guard: even once the refusal lifts, a verdict reached without the
+/// volume key is a verdict about half the image.
+///
+/// This used to refuse outright, and the reason it gave was true at the time:
+/// container metadata was plaintext, volume metadata was ciphertext, and the
+/// device key was all-or-nothing, so half of every walk read noise and
+/// `fsck --repair` would have freed live blocks it misread as orphans.
+///
+/// The class is per-block now — its owner declares it — so both halves are
+/// readable in one pass. What is still true is that the VOLUME half needs the
+/// passphrase: without it fsck can walk the container and nothing else, and a
+/// verdict from half a walk is the same trap under a friendlier name.
+fn require_passphrase_for_encrypted(
+    image: &str, verb: &str, passphrase: Option<&str>,
+) -> Result<(), String> {
+    if passphrase.is_some() {
+        return Ok(());
+    }
+    if let Some(mode) = volume_wide_encryption_mode(image)? {
+        return Err(format!(
+            "{} needs the passphrase for '{}': it uses volume-wide encryption \
+             (encryption_mode={}), so the volume's own trees are ciphertext and \
+             a verdict without them would be a verdict about half the image. \
+             Re-run with --passphrase <p>.",
             verb, image, mode));
     }
     Ok(())
@@ -1295,6 +1345,7 @@ fn reject_volume_wide_encryption(image: &str, verb: &str) -> Result<(), String> 
 
 fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
     reject_volume_wide_encryption(image, "fsck")?;
+    require_passphrase_for_encrypted(image, "fsck", passphrase)?;
     let (mut dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
     let report = engram_fs::fsck::fsck(&mut dev, &alloc, &sb);
     eprintln!("Image:               {} ({} blocks, {} bytes)",
@@ -1305,6 +1356,7 @@ fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
 
 fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<bool, String> {
     reject_volume_wide_encryption(image, "fsck --repair")?;
+    require_passphrase_for_encrypted(image, "fsck --repair", passphrase)?;
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
     eprintln!("Image:               {} ({} blocks, {} bytes)",
         image, sb.block_count, sb.block_count * 4096);
@@ -1342,6 +1394,7 @@ fn run_scrub(image: &str, full: bool, resume: bool, passphrase: Option<&str>) ->
     use engram_fs::fsck::{ScrubState, scrub_resumable};
 
     reject_volume_wide_encryption(image, "scrub")?;
+    require_passphrase_for_encrypted(image, "scrub", passphrase)?;
     let (mut dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
     let mode = if full { "full" } else if resume { "resume" } else { "sampled" };
     eprintln!("Scrubbing {} ({} mode, sampling_factor={})",

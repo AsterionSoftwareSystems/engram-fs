@@ -335,6 +335,11 @@ impl BlockDevice {
         Ok(())
     }
 
+    /// First address subject to encryption; `u64::MAX` when nothing is.
+    pub fn encrypt_start(&self) -> u64 {
+        *self.encrypt_start.read().unwrap()
+    }
+
     /// Check if encryption is active.
     pub fn is_encrypted(&self) -> bool {
         self.encryption_key.read().unwrap().is_some()
