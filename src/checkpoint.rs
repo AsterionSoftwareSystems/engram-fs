@@ -496,11 +496,26 @@ fn walk_volume_reachable(
     let vol_omap: Option<ObjectMap> = if vol_has_omap {
         let omap_tree = BTree::with_root(omap_root);
         let mut omap_nodes: Vec<BlockAddress> = Vec::new();
-        let _ = omap_tree.walk_all(dev, &mut omap_nodes, |_k, _v| Ok(()));
+        // Same rule as the container walks fifteen lines up, and it was not
+        // applied here: everything this function reaches is a block something
+        // still holds, and the caller force_frees whatever it did not reach. A
+        // discarded failure does not report fewer blocks, it reports none.
+        //
+        // On an encrypted image this is not a corruption case, it is the
+        // ordinary one. `recover_orphans` runs at src/fuse_fs.rs:3608, before
+        // the volume record is loaded and long before anyone supplies a
+        // passphrase, so the volume's own trees are ciphertext to it.
+        omap_tree.walk_all(dev, &mut omap_nodes, |_k, _v| Ok(()))
+            .map_err(|e| CheckpointError::Recovery(format!(
+                "volume omap tree at {} is unreadable, so nothing can be \
+                 declared an orphan: {}", omap_root, e)))?;
         for addr in omap_nodes { reachable.insert(addr); }
         let om = ObjectMap::with_root(omap_root, next_oid);
         let mut omap_phys: Vec<BlockAddress> = Vec::new();
-        let _ = om.for_each(dev, |_oid, phys| { omap_phys.push(phys); true });
+        om.for_each(dev, |_oid, phys| { omap_phys.push(phys); true })
+            .map_err(|e| CheckpointError::Recovery(format!(
+                "volume omap at {} is unreadable, so nothing can be declared \
+                 an orphan: {}", omap_root, e)))?;
         for addr in omap_phys { reachable.insert(addr); }
         Some(om)
     } else {
@@ -594,7 +609,9 @@ fn walk_volume_reachable(
         } else {
             dir_tree.walk_all(dev, &mut dir_nodes, |_k, _v| Ok(()))
         };
-        let _ = walk_r;
+        walk_r.map_err(|e| CheckpointError::Recovery(format!(
+            "directory tree at {} is unreadable, so its blocks cannot be told \
+             apart from orphans: {}", dir_root, e)))?;
         for addr in dir_nodes { reachable.insert(addr); }
     }
 

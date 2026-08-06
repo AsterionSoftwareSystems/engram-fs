@@ -3440,3 +3440,187 @@ fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
             "block {} belongs to a live snapshot and was freed anyway", addr);
     }
 }
+
+// ── Smoke AG: orphan recovery on an encrypted image, with no key ─────
+//
+// `recover_orphans` runs at src/fuse_fs.rs:3608, on the crashed path, BEFORE
+// the volume record is loaded and long before anyone supplies a passphrase, so
+// on an encrypted image the volume's own trees are ciphertext to it and every
+// walk of them fails.
+//
+// This one already refused before the walks below it stopped swallowing their
+// failures — the inode-tree walk propagated where the omap and directory walks
+// did not — so it is a regression pin, not a demonstration of loss. The
+// demonstration is smoke_ah, which damages a directory and reaches the walk
+// that was silent.
+#[test]
+fn smoke_ag_keyless_orphan_recovery_on_an_encrypted_image_frees_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ag.img");
+    let passphrase = b"keyless-orphan-scan-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+
+    let data_addrs;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x77u8; 20000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "live.bin", f.id, InodeType::File).unwrap();
+        data_addrs = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap()
+            .all_block_addrs().collect::<Vec<_>>();
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+    assert!(!data_addrs.is_empty());
+
+    // Exactly the mount's crashed path: no key has been installed.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    assert!(!dev.is_encrypted(), "the fixture must reach this with no key, like the mount does");
+
+    let r = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb);
+
+    assert!(r.is_err(),
+        "a keyless orphan scan read the volume's ciphertext trees as empty and \
+         carried on: {:?}", r.map(|rep| format!("{:?}", rep)));
+
+    for addr in &data_addrs {
+        assert!(alloc.is_used(*addr).unwrap(),
+            "block {} holds live file data and the keyless scan freed it", addr);
+    }
+}
+
+// ── Smoke AH: a directory that will not read is not free space ──────
+//
+// `recover_orphans` force_frees every allocated block it did not reach, and it
+// reached directory trees through `let _ = walk_r` — the one walk in that
+// function with no error path.
+//
+// Honest scope: this pins the contract, it does not demonstrate loss. Reverting
+// the fix leaves it passing, because the file data under that directory arrives
+// through the inode-tree walk (which always propagated) and the directory's own
+// nodes stay referenced by other means. Unlike the snapshot-catalog walk, where
+// the same shape was measured at 7 blocks freed, I could not build a case where
+// these two swallowed walks lose anything. The change is consistency with the
+// walks beside them, not a closed hole.
+#[test]
+fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
+    use engram_fs::block::zero_block;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ah.img");
+    engram_fs::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
+
+    let (dir_inode, data_addrs) = {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let d = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::Directory).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "sub", d.id, InodeType::Directory).unwrap();
+        let mut addrs = Vec::new();
+        for i in 0..3u8 {
+            let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+            vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x40 | i; 9000]).unwrap();
+            vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, d.id,
+                &format!("f{}.bin", i), f.id, InodeType::File).unwrap();
+            addrs.extend(vol.get_inode_with_omap(&dev, &omap, f.id).unwrap().all_block_addrs());
+        }
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        let ino = vol.get_inode_with_omap(&dev, &omap, d.id).unwrap();
+        (ino, addrs)
+    };
+    assert_eq!(data_addrs.len(), 9);
+
+    // Damage the subdirectory's own tree, leaving the inode tree intact — so
+    // the walk that propagates succeeds and the walk that was silent fails.
+    let dir_phys;
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut BlockDevice::open(&path).unwrap()).unwrap();
+        let omap = engram_fs::omap::ObjectMap::with_root(sb.omap_root, sb.next_oid);
+        // A directory's tree root lives in its first extent, as an OID that
+        // resolves through the volume omap — the same value recover_orphans
+        // collects into `dir_roots`.
+        let oid = dir_inode.extents[0].start;
+        let phys = omap.lookup(&dev, oid).unwrap();
+        dir_phys = phys;
+        let mut buf = zero_block();
+        dev.read_block_raw(phys, &mut buf).unwrap();
+        buf[64] ^= 0xFF;
+        dev.write_block(phys, &buf).unwrap();
+        dev.sync().unwrap();
+    }
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+
+    let r = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb);
+    assert!(r.is_err(),
+        "orphan recovery walked a directory it could not read and carried on: {:?}",
+        r.map(|rep| format!("{:?}", rep)));
+
+    for addr in &data_addrs {
+        assert!(alloc.is_used(*addr).unwrap(),
+            "block {} holds a live file under that directory and was freed", addr);
+    }
+    // The blocks actually at stake here are the directory's OWN tree nodes:
+    // file data arrives via the inode-tree walk, which always propagated. A
+    // failed directory walk loses the nodes that walk was collecting.
+    assert!(alloc.is_used(dir_phys).unwrap(),
+        "the directory's tree root at {} was freed by a walk that could not \
+         read it", dir_phys);
+}
