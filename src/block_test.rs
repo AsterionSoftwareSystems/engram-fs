@@ -536,13 +536,17 @@ fn a_plain_block_reads_the_same_with_and_without_the_key() {
 #[test]
 fn an_encrypted_device_with_no_key_refuses_to_flush_volume_blocks() {
     let (_d, dev) = temp_device(200);
-    dev.declare_encrypted(100);
+    dev.register_volume_locked("secrets", 100);
 
     let secret = [0x9Eu8; BLOCK_SIZE];
     dev.write_block(150, &secret).unwrap();
     let r = dev.sync();
-    assert!(matches!(r, Err(BlockError::KeyMissing { addr: 150 })),
+    assert!(matches!(r, Err(BlockError::KeyLocked { addr: 150, .. })),
         "expected the flush to refuse block 150, got {:?}", r.map(|_| ()));
+    // The refusal names whose passphrase is missing — that is what an
+    // operator acts on, not a block number.
+    let msg = format!("{}", dev.sync().unwrap_err());
+    assert!(msg.contains("secrets"), "the error must name the volume: {}", msg);
 
     // Refused means not written, not written-and-then-reported.
     let mut raw = zero_block();
@@ -555,7 +559,7 @@ fn an_encrypted_device_with_no_key_refuses_to_flush_volume_blocks() {
 #[test]
 fn an_encrypted_device_with_no_key_still_writes_container_metadata() {
     let (_d, dev) = temp_device(200);
-    dev.declare_encrypted(100);
+    dev.register_volume_locked("secrets", 100);
 
     let node = [0x4Du8; BLOCK_SIZE];
     dev.write_block_plain(150, &node).unwrap();
@@ -618,4 +622,23 @@ fn a_dirty_block_is_served_to_both_classes() {
     dev.read_block_plain(150, &mut b).unwrap();
     assert_eq!(a, pending);
     assert_eq!(b, pending, "an unflushed write must not be re-read from disk");
+}
+
+/// The undeclared-writes census must stay zero for a whole single-tenant
+/// session: both entry points assign a concrete key, so nothing can produce
+/// an undeclared write today. The per-volume-key format change gates on this
+/// number across the full matrix — this pins the mechanism it will read.
+#[test]
+fn the_undeclared_write_census_is_zero_for_a_keyed_session() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"census-pin").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let bytes = [0x2Au8; BLOCK_SIZE];
+    dev.write_block_plain(50, &bytes).unwrap();
+    dev.write_block(150, &bytes).unwrap();
+    dev.sync().unwrap();
+    assert_eq!(dev.undeclared_writes(), 0);
 }

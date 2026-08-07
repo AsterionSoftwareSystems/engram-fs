@@ -3280,7 +3280,7 @@ pub fn unlock_volume(
     // the image is encrypted whether or not this call succeeds — a wrong
     // passphrase must not leave it willing to write volume data in the clear.
     if record.encryption_mode != 2 {
-        dev.declare_encrypted(record.keybag_block + 1);
+        dev.register_volume_locked(&record.name, record.keybag_block + 1);
     }
 
     // Read keybag block (plaintext — keybag is never encrypted on disk).
@@ -3368,7 +3368,7 @@ pub fn load_volume(
         // passphrase, so nothing ever called unlock_volume.
         if let Ok(all) = catalog.list(dev, &container_omap) {
             if let Some(enc) = all.iter().find(|r| r.encrypted && r.encryption_mode != 2) {
-                dev.declare_encrypted(enc.keybag_block + 1);
+                dev.register_volume_locked(&enc.name, enc.keybag_block + 1);
             }
         }
 

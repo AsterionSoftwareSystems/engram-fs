@@ -61,8 +61,8 @@ pub enum BlockError {
     /// Requested device size is zero.
     ZeroSize,
     /// A block belonging to an encrypted volume was about to reach the disk
-    /// with no key installed to encrypt it with.
-    KeyMissing { addr: BlockAddress },
+    /// while that volume is locked — no key to encrypt it with.
+    KeyLocked { addr: BlockAddress, volume: String },
 }
 
 impl fmt::Display for BlockError {
@@ -76,9 +76,10 @@ impl fmt::Display for BlockError {
                 write!(f, "backing file size {} is not aligned to block size {}", size, BLOCK_SIZE)
             }
             BlockError::ZeroSize => write!(f, "device size cannot be zero"),
-            BlockError::KeyMissing { addr } => write!(f,
-                "block {} belongs to an encrypted volume and no key is installed \
-                 to encrypt it with; refusing to write it in the clear", addr),
+            BlockError::KeyLocked { addr, volume } => write!(f,
+                "block {} belongs to encrypted volume '{}', which is locked; \
+                 refusing to write it in the clear — supply that volume's \
+                 passphrase", addr, volume),
         }
     }
 }
@@ -98,6 +99,62 @@ impl From<io::Error> for BlockError {
     }
 }
 
+// ── Keys ────────────────────────────────────────────────────────────
+
+/// Mount-local handle for the key a block is written under.
+///
+/// Dense and session-scoped, deliberately NOT `volume_id`: volume ids grow
+/// without bound and are reused after `volume delete`, and a reused id keyed
+/// into anything cryptographic is a misdirected decrypt waiting to happen.
+pub type KeyId = u16;
+
+/// The container's slot: superblock, checkpoint ring, bitmap, CIB/CAB,
+/// keybags, the allocator's trees, the catalogs and the container omap.
+/// Always stored in the clear — recovery has to read all of it before anyone
+/// can supply a passphrase.
+pub const KEY_CONTAINER: KeyId = 0;
+
+/// No owner declared. Flushes verbatim and is counted, so "every block's key
+/// is known" is a number a gate can check instead of a claim.
+pub const KEY_UNDECLARED: KeyId = u16::MAX;
+
+/// What the device does with blocks written under one key slot.
+enum KeyPolicy {
+    /// Unencrypted volume: bytes land verbatim.
+    Clear,
+    /// Per-file volume (mode 2): the Volume layer encrypts file content with
+    /// per-file keys; the device writes what it is handed.
+    PerFile,
+    /// Volume-wide (mode 0), unlocked: AES-256-XTS at the I/O boundary, the
+    /// block address as the tweak. The cache always holds plaintext.
+    Whole(Vek),
+    /// Known encrypted, not yet unlocked. Reads of these blocks return
+    /// ciphertext (callers fail on checksums); a flush REFUSES rather than
+    /// writing in the clear — a caller can retry a failed commit, it cannot
+    /// un-publish a plaintext block.
+    Locked,
+}
+
+/// The keys this session knows, indexed by `KeyId`. Slot 0 is the container
+/// and is not stored — it is plaintext by definition. Volume slots start at 1.
+///
+/// One entry today: stage 2 of the per-volume-key plan is single-tenant, and
+/// the vec exists so that N volumes with N keys is a data change, not a
+/// redesign. fsck's parallel per-volume walk needs exactly this shape — a key
+/// chosen per block from a shared read-locked table, never a key "installed"
+/// on the device where two threads would fight over it.
+#[derive(Default)]
+struct KeyRing {
+    volumes: Vec<(KeyPolicy, String)>,
+}
+
+impl KeyRing {
+    fn get(&self, key: KeyId) -> Option<&(KeyPolicy, String)> {
+        if key == KEY_CONTAINER || key == KEY_UNDECLARED { return None }
+        self.volumes.get((key - 1) as usize)
+    }
+}
+
 // ── Block Device ────────────────────────────────────────────────────
 
 /// Cache capacity. 32768 entries × 4KB = 128MB max memory.
@@ -113,7 +170,7 @@ const EVICT_BATCH: usize = MAX_CACHE_ENTRIES / 16;
 struct CacheEntry {
     data: Block,
     dirty: bool,
-    /// Whether this block belongs to a structure that is stored in the clear.
+    /// The key this block was written under.
     ///
     /// Declared by whoever wrote it, and it must be SET on every write, never
     /// merged with what was here before: a block freed by one owner and
@@ -121,7 +178,7 @@ struct CacheEntry {
     /// measured address held a per-volume omap node (ciphertext) at mkfs, was
     /// freed by a defrag copy-on-write, and came back as the allocator's
     /// checksum-tree root (plaintext) in the same image.
-    plain: bool,
+    key: KeyId,
     /// Second-chance bit: set by a hit, cleared by the eviction sweep, so an
     /// entry survives one sweep per hit it took. Atomic because hits are
     /// served under a SHARED cache lock — a plain bool could not be touched
@@ -144,25 +201,23 @@ pub struct BlockDevice {
     block_count: u64,
     /// Unified cache: clean (read cache) + dirty (write-back buffer).
     cache: RwLock<HashMap<BlockAddress, CacheEntry>>,
-    /// Optional volume encryption key for AES-256-XTS encryption.
-    /// When set, blocks at addr >= encrypt_start are encrypted/decrypted
-    /// transparently at the I/O boundary. Cache always stores plaintext.
-    encryption_key: RwLock<Option<Vek>>,
-    /// First block address that is subject to encryption. Blocks below this
-    /// address are always plaintext (container metadata: superblock, checkpoint,
-    /// bitmap, CIB, refcount tree area). Set alongside the encryption key.
+    /// The keys this session knows. See `KeyRing`.
+    keys: RwLock<KeyRing>,
+    /// Transitional: the old positional boundary, kept ONLY for the debug
+    /// cross-check in the flush ("everything below the fixed region is
+    /// written through the container slot") and for fsck's polarity audit.
+    /// No I/O decision reads it any more.
     encrypt_start: RwLock<u64>,
+    /// Blocks flushed through a slot nobody registered, while at least one
+    /// real slot existed. Stage 4 of the per-volume-key plan gates on this
+    /// being zero across the whole matrix; until then it is reported.
+    undeclared_writes: std::sync::atomic::AtomicU64,
     /// Pending TRIM ranges: (start_addr, block_count). Accumulated from
     /// freed blocks, drained via `flush_trim()` at checkpoint boundaries.
     trim_pending: RwLock<Vec<(BlockAddress, u64)>>,
     /// Whether the backing store supports `fallocate(PUNCH_HOLE)`.
     /// Detected at open time; if false, TRIM ops are silently skipped.
     trim_supported: bool,
-    /// Set once the image is known to hold a volume-wide encrypted volume,
-    /// whether or not anyone has unlocked it yet. It is what lets the flush
-    /// tell "this image has nothing to encrypt" apart from "this image has a
-    /// key and nobody installed it", which otherwise look identical.
-    declared_encrypted: RwLock<bool>,
 }
 
 impl BlockDevice {
@@ -188,11 +243,11 @@ impl BlockDevice {
             file: Mutex::new(file),
             block_count: size / BLOCK_SIZE as u64,
             cache: RwLock::new(HashMap::new()),
-            encryption_key: RwLock::new(None),
+            keys: RwLock::new(KeyRing::default()),
             encrypt_start: RwLock::new(u64::MAX), // No encryption by default
             trim_pending: RwLock::new(Vec::new()),
             trim_supported,
-            declared_encrypted: RwLock::new(false),
+            undeclared_writes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -219,13 +274,13 @@ impl BlockDevice {
             file: Mutex::new(file),
             block_count: size / BLOCK_SIZE as u64,
             cache: RwLock::new(HashMap::new()),
-            encryption_key: RwLock::new(None),
+            keys: RwLock::new(KeyRing::default()),
             encrypt_start: RwLock::new(u64::MAX),
             trim_pending: RwLock::new(Vec::new()),
             // Punching holes in a read-only handle is neither possible nor
             // ever wanted here.
             trim_supported: false,
-            declared_encrypted: RwLock::new(false),
+            undeclared_writes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -255,11 +310,11 @@ impl BlockDevice {
             file: Mutex::new(file),
             block_count,
             cache: RwLock::new(HashMap::new()),
-            encryption_key: RwLock::new(None),
+            keys: RwLock::new(KeyRing::default()),
             encrypt_start: RwLock::new(u64::MAX), // No encryption by default
             trim_pending: RwLock::new(Vec::new()),
             trim_supported,
-            declared_encrypted: RwLock::new(false),
+            undeclared_writes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -273,32 +328,47 @@ impl BlockDevice {
         self.block_count * BLOCK_SIZE as u64
     }
 
-    /// Install a volume encryption key for transparent AES-256-XTS encryption.
+    /// Install the volume's AES-256-XTS key: slot 1 becomes `Whole(vek)`.
     ///
-    /// Once set, all block reads at addr >= `start_block` will be
-    /// decrypted after disk read, and all block writes will be encrypted
-    /// before disk write. Cache always stores plaintext.
-    ///
-    /// `start_block` should be set to the first block after all container
-    /// metadata (bitmap, CIB, refcount area) so that container metadata
-    /// remains plaintext on disk.
+    /// Single-tenant shim over the ring — every existing caller (unlock, the
+    /// mkfs variants, a hundred tests) names one volume-wide key per session,
+    /// and slot 1 is where this session's volume lives until stage 5 hands
+    /// out per-volume ids. `start_block` feeds only the transitional
+    /// cross-check and the polarity audit; no I/O decision reads it.
     pub fn set_encryption_key(&self, vek: Vek, start_block: u64) {
-        let mut key = self.encryption_key.write().unwrap();
-        *key = Some(vek);
+        let mut ring = self.keys.write().unwrap();
+        let label = ring.volumes.first().map(|(_, l)| l.clone())
+            .unwrap_or_else(|| "volume".to_string());
+        match ring.volumes.first_mut() {
+            Some(slot) => *slot = (KeyPolicy::Whole(vek), label),
+            None => ring.volumes.push((KeyPolicy::Whole(vek), label)),
+        }
         let mut start = self.encrypt_start.write().unwrap();
         *start = start_block;
     }
 
-    /// Record that this image carries a volume-wide encrypted volume, and
-    /// where its encrypted range starts — before any passphrase is supplied.
+    /// Register that this session's volume is encrypted before anyone has
+    /// supplied a passphrase: slot 1 becomes `Locked`, so a volume-class
+    /// flush refuses instead of leaking, and the refusal can name the volume
+    /// whose passphrase is missing.
     ///
-    /// Without this the flush cannot refuse anything: `encrypt_start` is
-    /// `u64::MAX` until a key arrives, so every address looks like container
-    /// metadata and nothing is ever above the boundary.
-    pub fn declare_encrypted(&self, start_block: u64) {
-        *self.declared_encrypted.write().unwrap() = true;
+    /// A `Whole` slot is never downgraded — unlock wins over a later
+    /// catalog scan noticing the same fact.
+    pub fn register_volume_locked(&self, label: &str, start_block: u64) {
+        let mut ring = self.keys.write().unwrap();
+        match ring.volumes.first_mut() {
+            Some((KeyPolicy::Whole(_), _)) => {}
+            Some(slot) => *slot = (KeyPolicy::Locked, label.to_string()),
+            None => ring.volumes.push((KeyPolicy::Locked, label.to_string())),
+        }
         let mut start = self.encrypt_start.write().unwrap();
         if start_block < *start { *start = start_block; }
+    }
+
+    /// Blocks flushed through a slot nobody registered while a real slot
+    /// existed. The per-volume-key format change gates on this being zero.
+    pub fn undeclared_writes(&self) -> u64 {
+        self.undeclared_writes.load(Ordering::Relaxed)
     }
 
     /// Read a block from the disk and decrypt it, touching nothing else — for
@@ -325,9 +395,9 @@ impl BlockDevice {
             let mut file = self.file.lock().unwrap();
             Self::disk_read_locked(&mut file, addr, &mut disk)?;
         }
-        let enc_start = *self.encrypt_start.read().unwrap();
-        if addr >= enc_start {
-            if let Some(ref vek) = *self.encryption_key.read().unwrap() {
+        {
+            let ring = self.keys.read().unwrap();
+            if let Some((KeyPolicy::Whole(vek), _)) = ring.get(1) {
                 crypto::aes_xts_decrypt_block(vek, addr, &mut disk);
             }
         }
@@ -340,9 +410,10 @@ impl BlockDevice {
         *self.encrypt_start.read().unwrap()
     }
 
-    /// Check if encryption is active.
+    /// Check if encryption is active: any slot holding an installed key.
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_key.read().unwrap().is_some()
+        self.keys.read().unwrap().volumes.iter()
+            .any(|(p, _)| matches!(p, KeyPolicy::Whole(_)))
     }
 
     /// Validate that a block address is within bounds.
@@ -421,7 +492,8 @@ impl BlockDevice {
     }
 
     pub fn read_block(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
-        self.read_inner(addr, buf, false)
+        // Slot 1: this session's volume. Single-tenant until stage 5.
+        self.read_inner(addr, buf, 1)
     }
 
     /// Read a block belonging to a structure stored in the clear.
@@ -432,10 +504,10 @@ impl BlockDevice {
     /// back a superseded generation, and only under node splits, which is the
     /// worst possible way to find out.
     pub fn read_block_plain(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
-        self.read_inner(addr, buf, true)
+        self.read_inner(addr, buf, KEY_CONTAINER)
     }
 
-    fn read_inner(&self, addr: BlockAddress, buf: &mut Block, plain: bool) -> Result<(), BlockError> {
+    fn read_inner(&self, addr: BlockAddress, buf: &mut Block, key: KeyId) -> Result<(), BlockError> {
         self.validate_addr(addr)?;
 
         // Fast path: read-lock → cache hit
@@ -452,7 +524,7 @@ impl BlockDevice {
                 // A dirty entry is different — the cache holds plaintext, so
                 // its content is the writer's own bytes and correct for
                 // anybody. Its class only decides what happens at the disk.
-                if !entry.dirty && entry.plain != plain {
+                if !entry.dirty && entry.key != key {
                     // Fall through to the disk and re-interpret.
                 } else {
                 *buf = entry.data;
@@ -474,10 +546,9 @@ impl BlockDevice {
         }
 
         // Decrypt if encryption is active and block is in encrypted range
-        let enc_start = *self.encrypt_start.read().unwrap();
-        if !plain && addr >= enc_start {
-            let key_guard = self.encryption_key.read().unwrap();
-            if let Some(ref vek) = *key_guard {
+        {
+            let ring = self.keys.read().unwrap();
+            if let Some((KeyPolicy::Whole(vek), _)) = ring.get(key) {
                 crypto::aes_xts_decrypt_block(vek, addr, &mut disk_buf);
             }
         }
@@ -495,15 +566,15 @@ impl BlockDevice {
         match cache.get_mut(&addr) {
             // Won by a dirty write while we were reading: that is the truth.
             Some(e) if e.dirty => *buf = e.data,
-            // A clean entry in the other class is the stale interpretation we
+            // A clean entry under another key is the stale interpretation we
             // came here to replace.
-            Some(e) if e.plain != plain => { e.data = disk_buf; e.plain = plain; }
+            Some(e) if e.key != key => { e.data = disk_buf; e.key = key; }
             Some(_) => {}
             None => {
                 cache.insert(addr, CacheEntry {
                     data: disk_buf,
                     dirty: false,
-                    plain,
+                    key,
                     referenced: AtomicBool::new(false),
                 });
             }
@@ -516,23 +587,23 @@ impl BlockDevice {
     /// The block is NOT written to disk here. It is marked dirty and
     /// will be flushed to disk on the next `sync()` call.
     pub fn write_block(&self, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
-        self.write_inner(addr, buf, false)
+        self.write_inner(addr, buf, 1)
     }
 
     /// Write a block belonging to a structure stored in the clear — container
     /// metadata that has to be readable before anyone supplies a passphrase.
     pub fn write_block_plain(&self, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
-        self.write_inner(addr, buf, true)
+        self.write_inner(addr, buf, KEY_CONTAINER)
     }
 
-    fn write_inner(&self, addr: BlockAddress, buf: &Block, plain: bool) -> Result<(), BlockError> {
+    fn write_inner(&self, addr: BlockAddress, buf: &Block, key: KeyId) -> Result<(), BlockError> {
         self.validate_addr(addr)?;
         let mut cache = self.cache.write().unwrap();
         if let Some(entry) = cache.get_mut(&addr) {
             entry.data = *buf;
             entry.dirty = true;
-            // Set, not merge. See `CacheEntry::plain`.
-            entry.plain = plain;
+            // Set, not merge. See `CacheEntry::key`.
+            entry.key = key;
             entry.referenced.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -542,7 +613,7 @@ impl BlockDevice {
         cache.insert(addr, CacheEntry {
             data: *buf,
             dirty: true,
-            plain,
+            key,
             referenced: AtomicBool::new(true),
         });
         Ok(())
@@ -628,7 +699,7 @@ impl BlockDevice {
         cache: &mut HashMap<BlockAddress, CacheEntry>,
     ) -> Result<(), BlockError> {
         let mut file = self.file.lock().unwrap();
-        let key_guard = self.encryption_key.read().unwrap();
+        let ring = self.keys.read().unwrap();
         let enc_start = *self.encrypt_start.read().unwrap();
 
         let dirty_addrs: Vec<BlockAddress> = cache.iter()
@@ -636,38 +707,43 @@ impl BlockDevice {
             .map(|(&addr, _)| addr)
             .collect();
 
-        let declared = *self.declared_encrypted.read().unwrap();
         for &addr in &dirty_addrs {
+            let entry_key = cache[&addr].key;
             let mut data = cache[&addr].data;
-            // Volume data and volume metadata may not reach the platter in the
-            // clear. This used to hold because a `dev.sync()` sat in front of
-            // the window where the key came off — a write barrier carrying a
-            // confidentiality property, which nothing enforced and one edit
-            // could remove. The entry stays dirty, so the caller's commit
-            // fails rather than leaking and reporting success.
-            if declared && !cache[&addr].plain && addr >= enc_start && key_guard.is_none() {
-                return Err(BlockError::KeyMissing { addr });
-            }
-            // Transitional cross-check, debug builds only: while the
-            // positional boundary still exists, every fixed-region block below
-            // it must also be DECLARED plain, and nothing above it may be —
-            // except the container structures, which are the whole point of
-            // the declaration. So only the "below the line but not declared"
-            // direction is checkable, and it catches exactly the I/O sites
-            // that were plaintext by position rather than by intent.
+
+            // Transitional cross-check, debug builds only: while the old
+            // positional boundary still exists, everything below it must go
+            // out through the container slot. It catches exactly the I/O
+            // sites that were plaintext by position rather than by intent.
             debug_assert!(
-                enc_start == BLOCK_ADDR_INVALID || !(addr < enc_start && !cache[&addr].plain),
+                enc_start == BLOCK_ADDR_INVALID
+                    || !(addr < enc_start && entry_key != KEY_CONTAINER),
                 "block {} sits in the fixed plaintext region but was written \
-                 through the volume-class path", addr);
-            // Encrypt before writing to disk (cache keeps plaintext).
-            //
-            // The class comes from the entry, declared by the owner that wrote
-            // it. Deriving it here from whether a key happens to be installed
-            // is what H22 was: a flush inside a keyless window painted every
-            // dirty block above the boundary plaintext, whoever owned it.
-            if !cache[&addr].plain && addr >= enc_start {
-                if let Some(ref vek) = *key_guard {
+                 through a volume slot", addr);
+
+            // The one decision H22 was about, now a table lookup: the entry
+            // says whose block this is, the ring says what that owner does.
+            match ring.get(entry_key) {
+                None if entry_key == KEY_CONTAINER => {}
+                None => {
+                    // No such slot. Verbatim — which is correct for every
+                    // unencrypted image, where nothing registers — but if a
+                    // real slot exists this write's owner is unknown, and
+                    // that is a hole the format change must not be built on.
+                    if !ring.volumes.is_empty() {
+                        self.undeclared_writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Some((KeyPolicy::Clear, _)) | Some((KeyPolicy::PerFile, _)) => {}
+                Some((KeyPolicy::Whole(vek), _)) => {
                     crypto::aes_xts_encrypt_block(vek, addr, &mut data);
+                }
+                Some((KeyPolicy::Locked, label)) => {
+                    // Refuse rather than leak. The entry stays dirty, so the
+                    // caller's commit fails instead of publishing plaintext.
+                    return Err(BlockError::KeyLocked {
+                        addr, volume: label.clone(),
+                    });
                 }
             }
             Self::disk_write_locked(&mut file, addr, &data)?;

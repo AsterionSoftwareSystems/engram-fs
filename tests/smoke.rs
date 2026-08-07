@@ -3064,7 +3064,7 @@ fn smoke_ad_volume_data_never_lands_plaintext() {
     // The tool notices the image is encrypted. It does not unlock it. Under
     // the old code this was the whole gap: writes proceeded, and every one of
     // them landed in the clear.
-    dev.declare_encrypted(record.keybag_block + 1);
+    dev.register_volume_locked(&record.name, record.keybag_block + 1);
     let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
         sb.block_count, sb.cib_start,
