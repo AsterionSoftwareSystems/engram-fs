@@ -234,7 +234,7 @@ impl SpaceHerd {
 
         for blk_idx in 0..cib_blocks {
             let mut block = zero_block();
-            dev.read_block(cib_start + blk_idx, &mut block)?;
+            dev.read_block_plain(cib_start + blk_idx, &mut block)?;
 
             // Verify Fletcher-64 checksum.
             let stored = u64::from_le_bytes(
@@ -287,7 +287,7 @@ impl SpaceHerd {
             block[CIB_USABLE_SIZE..CIB_USABLE_SIZE + 8]
                 .copy_from_slice(&checksum.to_le_bytes());
 
-            dev.write_block(self.cib_start + blk_idx, &block)?;
+            dev.write_block_plain(self.cib_start + blk_idx, &block)?;
             chunk_idx += entries_in_block;
         }
 
@@ -479,7 +479,7 @@ impl SpaceHerd {
 
         for blk_idx in 0..cab_block_count {
             let mut block = zero_block();
-            dev.read_block(cab_start + blk_idx, &mut block)?;
+            dev.read_block_plain(cab_start + blk_idx, &mut block)?;
 
             // Verify Fletcher-64 checksum.
             let stored = u64::from_le_bytes(
@@ -534,7 +534,7 @@ impl SpaceHerd {
             block[CIB_USABLE_SIZE..CIB_USABLE_SIZE + 8]
                 .copy_from_slice(&checksum.to_le_bytes());
 
-            dev.write_block(self.cab_start + blk_idx, &block)?;
+            dev.write_block_plain(self.cab_start + blk_idx, &block)?;
             entry_idx += entries_in_block;
         }
         Ok(())

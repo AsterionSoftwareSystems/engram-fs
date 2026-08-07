@@ -1,7 +1,6 @@
 pub mod checksum;
 pub mod block;
 pub mod bitmap;
-pub mod refcount_btree;
 pub mod allocator;
 pub mod btree;
 pub mod superblock;

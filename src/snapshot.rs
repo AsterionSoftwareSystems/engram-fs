@@ -297,7 +297,25 @@ pub fn snapshot_open(
     record: &SnapshotRecord,
     sampling_factor: u64,
 ) -> (ObjectMap, crate::volume::Volume) {
+    snapshot_open_as(record, sampling_factor, None)
+}
+
+/// Open a snapshot inheriting the parent volume's encryption fields.
+///
+/// A snapshot freezes an encrypted volume's trees AS ciphertext, so the
+/// synthetic record this builds must say so. Hardcoding `encrypted: false`
+/// here made every per-file read through a snapshot skip FEK resolution —
+/// the frozen inode's `engram.fek_id` was there, and nothing looked at it.
+pub fn snapshot_open_as(
+    record: &SnapshotRecord,
+    sampling_factor: u64,
+    parent: Option<&crate::volume::VolumeRecord>,
+) -> (ObjectMap, crate::volume::Volume) {
     let omap = ObjectMap::with_root(record.omap_root, record.next_oid);
+    let (encrypted, keybag_block, encryption_mode) = match parent {
+        Some(p) => (p.encrypted, p.keybag_block, p.encryption_mode),
+        None => (false, 0, 0),
+    };
     let vol_record = crate::volume::VolumeRecord {
         volume_id: record.volume_id,
         name: format!("snapshot:{}", record.name),
@@ -310,9 +328,9 @@ pub fn snapshot_open(
         modified: record.created,
         omap_root: 0,
         next_oid: 0,
-    encrypted: false,
-    keybag_block: 0,
-    encryption_mode: 0,
+        encrypted,
+        keybag_block,
+        encryption_mode,
     };
     let vol = crate::volume::Volume::open(vol_record, sampling_factor);
     (omap, vol)

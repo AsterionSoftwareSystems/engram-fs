@@ -1663,6 +1663,19 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
 
     let report = recover_orphans(&mut dev, &mut alloc, &sb)
         .map_err(|e| format!("orphan recovery: {}", e))?;
+    if !report.unwalked.is_empty() {
+        // A rollback is the disaster-recovery tool of last resort; it must not
+        // die because a structure would not read (on an encrypted image, every
+        // volume tree is unreadable here — no passphrase exists on this path).
+        // It proceeds having freed nothing, and says what it could not see.
+        eprintln!("warning: orphan recovery freed nothing — {} structure(s) \
+                   could not be walked:", report.unwalked.len());
+        for u in &report.unwalked {
+            eprintln!("  - {}", u);
+        }
+        eprintln!("  The blocks behind them stay allocated. Run fsck when the \
+                   volume can be unlocked.");
+    }
 
     if dry_run {
         let superseded: Vec<u64> = checkpoint_list(&mut dev)
@@ -2130,13 +2143,11 @@ fn run_restore(
 
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
 
-    // Load live volume and omap.
-    let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true)
-        .map_err(|e| format!("load volume: {}", e))?;
-    let mut omap = omap;
-    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
-
-    // Load snapshot catalog and look up the snapshot.
+    // The snapshot decides which volume this restores into: a snapshot of
+    // volume A restored into volume B would share blocks across volumes,
+    // which the restore itself refuses. Hardcoding "root" here made every
+    // restore of a non-root volume's snapshot die on that refusal with no
+    // way around it.
     if sb.snapshot_catalog_root == 0 {
         return Err("no snapshots exist in this image".into());
     }
@@ -2144,6 +2155,26 @@ fn run_restore(
     let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
     let snap_record = catalog.lookup(&dev, &container_omap, snapshot_name)
         .map_err(|e| format!("{}", e))?;
+    let snap_vol_id = if snap_record.volume_id == 0 { 1 } else { snap_record.volume_id };
+
+    let volume_name = if sb.volume_catalog_root != 0 {
+        let vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.list(&dev, &container_omap)
+            .map_err(|e| format!("volume catalog: {}", e))?
+            .into_iter()
+            .find(|r| r.volume_id == snap_vol_id)
+            .map(|r| r.name)
+            .ok_or_else(|| format!(
+                "snapshot '{}' belongs to volume {} which no longer exists",
+                snapshot_name, snap_vol_id))?
+    } else {
+        "root".to_string()
+    };
+
+    let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, &volume_name, true)
+        .map_err(|e| format!("load volume: {}", e))?;
+    let mut omap = omap;
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
 
     // Parse dest_path into (parent_path, name).
     let dest_path_trimmed = dest_path.trim_end_matches('/');
@@ -2430,7 +2461,7 @@ fn run_rekey(image: &str, old_passphrase: &str, new_passphrase: &str) -> Result<
 
     // Read current keybag.
     let mut kb_block = zero_block();
-    dev.read_block(record.keybag_block, &mut kb_block)
+    dev.read_block_plain(record.keybag_block, &mut kb_block)
         .map_err(|e| format!("read keybag: {}", e))?;
 
     let keybag = Keybag::from_block(&kb_block)
@@ -2442,7 +2473,7 @@ fn run_rekey(image: &str, old_passphrase: &str, new_passphrase: &str) -> Result<
 
     // Write new keybag to the same block.
     let new_kb_data = new_keybag.to_block();
-    dev.write_block(record.keybag_block, &new_kb_data)
+    dev.write_block_plain(record.keybag_block, &new_kb_data)
         .map_err(|e| format!("write keybag: {}", e))?;
 
     // Checkpoint to persist.

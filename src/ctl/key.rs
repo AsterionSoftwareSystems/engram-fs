@@ -346,7 +346,7 @@ fn require_encrypted(record: &VolumeRecord) -> Result<(), CtlError> {
 /// operator's remedy is the same and the distinction leaks nothing useful.
 fn read_keybag(dev: &BlockDevice, addr: u64) -> Result<Keybag, CtlError> {
     let mut block = zero_block();
-    dev.read_block(addr, &mut block)
+    dev.read_block_plain(addr, &mut block)
         .map_err(|e| lib("ENG-E-0801", "read keybag", e).ctx("keybag_block", JsonValue::u(addr)))?;
     Keybag::from_block(&block)
         .map_err(|e| lib("ENG-E-0801", "parse keybag", e).ctx("keybag_block", JsonValue::u(addr)))
@@ -355,7 +355,7 @@ fn read_keybag(dev: &BlockDevice, addr: u64) -> Result<Keybag, CtlError> {
 /// Write the rewritten keybag back to its own block (`main.rs::run_rekey`).
 fn write_keybag(dev: &BlockDevice, addr: u64, keybag: &Keybag) -> Result<(), CtlError> {
     let block = keybag.to_block();
-    dev.write_block(addr, &block)
+    dev.write_block_plain(addr, &block)
         .map_err(|e| lib("ENG-E-0804", "write keybag", e).ctx("keybag_block", JsonValue::u(addr)))
 }
 

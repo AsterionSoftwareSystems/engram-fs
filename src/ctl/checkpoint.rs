@@ -362,6 +362,11 @@ fn rollback(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     alloc.set_transaction_id(sb.checkpoint_seq + 1);
     let recovery = recover_orphans(&mut image.dev, &mut alloc, &sb)
         .map_err(|e| lib("ENG-E-0104", "orphan recovery", e))?;
+    for u in &recovery.unwalked {
+        ctx.warn("ENG-W-0104", format!(
+            "orphan recovery freed nothing: could not walk {} — its blocks stay allocated", u),
+            None);
+    }
 
     image.sb = sb;
     image.alloc = alloc;

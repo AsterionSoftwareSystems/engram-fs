@@ -14,7 +14,7 @@ use crate::block::BlockDevice;
 use crate::cow;
 use crate::inode::{Inode, InodeId, InodeType, now_ns};
 use crate::omap::ObjectMap;
-use crate::snapshot::{SnapshotRecord, snapshot_open};
+use crate::snapshot::SnapshotRecord;
 use crate::volume::{Volume, VolumeError};
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -426,8 +426,28 @@ pub fn restore_file_from_snapshot(
     dest_parent: InodeId,
     dest_name: &str,
 ) -> Result<Inode, CloneError> {
+    // A restore shares blocks: the live inode references the snapshot's
+    // extents and the refcounts go up. Sharing only works inside one volume —
+    // a snapshot of volume A restored into volume B leaves blocks owned by
+    // both, and under per-volume encryption keys one of the two cannot
+    // decrypt them. The container refcount tree would happily count it, which
+    // is exactly why it has to be refused here, where the volumes are known.
+    {
+        let snap_vol_id = if snap_record.volume_id == 0 { 1 } else { snap_record.volume_id };
+        if snap_vol_id != live_vol.volume_id() {
+            return Err(CloneError::Volume(crate::volume::VolumeError::Format(format!(
+                "snapshot '{}' belongs to volume {} and cannot be restored into \
+                 volume {} — blocks may not be shared across volumes",
+                snap_record.name, snap_vol_id, live_vol.volume_id()))));
+        }
+    }
+
     // Step 1: Open frozen snapshot state.
-    let (snap_omap, snap_vol) = snapshot_open(snap_record, live_vol.sampling_factor);
+    let (snap_omap, mut snap_vol) = crate::snapshot::snapshot_open_as(
+        snap_record, live_vol.sampling_factor, Some(&live_vol.record));
+    if let Some(vek) = live_vol.per_file_vek.as_ref() {
+        snap_vol.set_per_file_vek(vek.clone());
+    }
 
     // Step 2: Resolve path in the frozen tree.
     let snap_inode_id = snap_vol.resolve_path_with_omap(dev, &snap_omap, snap_path)
@@ -503,8 +523,28 @@ pub fn restore_dir_from_snapshot(
     dest_parent: InodeId,
     dest_name: &str,
 ) -> Result<Inode, CloneError> {
+    // A restore shares blocks: the live inode references the snapshot's
+    // extents and the refcounts go up. Sharing only works inside one volume —
+    // a snapshot of volume A restored into volume B leaves blocks owned by
+    // both, and under per-volume encryption keys one of the two cannot
+    // decrypt them. The container refcount tree would happily count it, which
+    // is exactly why it has to be refused here, where the volumes are known.
+    {
+        let snap_vol_id = if snap_record.volume_id == 0 { 1 } else { snap_record.volume_id };
+        if snap_vol_id != live_vol.volume_id() {
+            return Err(CloneError::Volume(crate::volume::VolumeError::Format(format!(
+                "snapshot '{}' belongs to volume {} and cannot be restored into \
+                 volume {} — blocks may not be shared across volumes",
+                snap_record.name, snap_vol_id, live_vol.volume_id()))));
+        }
+    }
+
     // Open frozen snapshot state.
-    let (snap_omap, snap_vol) = snapshot_open(snap_record, live_vol.sampling_factor);
+    let (snap_omap, mut snap_vol) = crate::snapshot::snapshot_open_as(
+        snap_record, live_vol.sampling_factor, Some(&live_vol.record));
+    if let Some(vek) = live_vol.per_file_vek.as_ref() {
+        snap_vol.set_per_file_vek(vek.clone());
+    }
 
     // Resolve path in the frozen tree.
     let snap_dir_id = snap_vol.resolve_path_with_omap(dev, &snap_omap, snap_path)

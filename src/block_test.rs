@@ -302,12 +302,12 @@ fn unencrypted_range_bypasses_encryption() {
     let mut write_buf = zero_block();
     write_buf[0] = 0x45; // 'E' for ENFS magic
     write_buf[1] = 0x4E;
-    dev.write_block(addr, &write_buf).unwrap();
+    dev.write_block_plain(addr, &write_buf).unwrap();
     dev.sync().unwrap();
 
     // Read it back from cache — should be plaintext
     let mut read_buf = zero_block();
-    dev.read_block(addr, &mut read_buf).unwrap();
+    dev.read_block_plain(addr, &mut read_buf).unwrap();
     assert_eq!(read_buf[0], 0x45);
     assert_eq!(read_buf[1], 0x4E);
 }
@@ -325,7 +325,7 @@ fn unencrypted_range_stored_as_plaintext_on_disk() {
     let mut write_buf = zero_block();
     write_buf[0] = 0xAA;
     write_buf[1] = 0xBB;
-    dev.write_block(addr, &write_buf).unwrap();
+    dev.write_block_plain(addr, &write_buf).unwrap();
     dev.sync().unwrap();
     drop(dev);
 
@@ -483,10 +483,12 @@ fn a_reallocated_block_does_not_inherit_the_previous_owner_class() {
     assert_eq!(back, cipher_bytes);
 }
 
-/// Below the boundary nothing is encrypted whatever anyone declares, so the
-/// two entry points must agree there.
+/// The fixed region below the boundary is written through the plain API —
+/// that is the stage-1 contract, checked by a debug assert in the flush, so
+/// the region's plaintext-ness comes from declaration rather than from
+/// position. Above the boundary the declaration is what decides.
 #[test]
-fn below_the_encryption_boundary_the_declaration_changes_nothing() {
+fn the_fixed_region_is_declared_plain_not_positionally_plain() {
     use crate::crypto::Keybag;
 
     let (_d, dev) = temp_device(200);
@@ -494,16 +496,12 @@ fn below_the_encryption_boundary_the_declaration_changes_nothing() {
     dev.set_encryption_key(vek, 100);
 
     let bytes = [0x5Cu8; BLOCK_SIZE];
-    dev.write_block(50, &bytes).unwrap();
     dev.write_block_plain(51, &bytes).unwrap();
     dev.sync().unwrap();
 
-    let mut a = zero_block();
     let mut b = zero_block();
-    dev.read_block_raw(50, &mut a).unwrap();
     dev.read_block_raw(51, &mut b).unwrap();
-    assert_eq!(a, bytes);
-    assert_eq!(b, bytes);
+    assert_eq!(b, bytes, "the fixed region lands verbatim");
 }
 
 /// A plain-declared block is readable with the key installed and without it —

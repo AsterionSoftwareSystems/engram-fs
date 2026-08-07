@@ -553,6 +553,7 @@ impl BlockDevice {
         self.write_block(addr, &zero_block())
     }
 
+
     /// Cache pressure relief: reclaim a bounded batch of CLEAN entries.
     ///
     /// Two invariants survive from the earlier fix and must keep holding: a
@@ -647,6 +648,17 @@ impl BlockDevice {
             if declared && !cache[&addr].plain && addr >= enc_start && key_guard.is_none() {
                 return Err(BlockError::KeyMissing { addr });
             }
+            // Transitional cross-check, debug builds only: while the
+            // positional boundary still exists, every fixed-region block below
+            // it must also be DECLARED plain, and nothing above it may be —
+            // except the container structures, which are the whole point of
+            // the declaration. So only the "below the line but not declared"
+            // direction is checkable, and it catches exactly the I/O sites
+            // that were plaintext by position rather than by intent.
+            debug_assert!(
+                enc_start == BLOCK_ADDR_INVALID || !(addr < enc_start && !cache[&addr].plain),
+                "block {} sits in the fixed plaintext region but was written \
+                 through the volume-class path", addr);
             // Encrypt before writing to disk (cache keeps plaintext).
             //
             // The class comes from the entry, declared by the owner that wrote

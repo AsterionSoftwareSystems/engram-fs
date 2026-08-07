@@ -378,7 +378,7 @@ impl Superblock {
     /// Write the superblock to disk at block 0.
     pub fn write(&self, dev: &mut BlockDevice) -> Result<(), SuperblockError> {
         let buf = self.to_block();
-        dev.write_block(SUPERBLOCK_ADDR, &buf)?;
+        dev.write_block_plain(SUPERBLOCK_ADDR, &buf)?;
         dev.sync()?;
         Ok(())
     }
@@ -386,7 +386,7 @@ impl Superblock {
     /// Read the superblock from disk at block 0.
     pub fn read(dev: &mut BlockDevice) -> Result<Self, SuperblockError> {
         let mut buf = zero_block();
-        dev.read_block(SUPERBLOCK_ADDR, &mut buf)?;
+        dev.read_block_plain(SUPERBLOCK_ADDR, &mut buf)?;
         Self::from_block(&buf)
     }
 

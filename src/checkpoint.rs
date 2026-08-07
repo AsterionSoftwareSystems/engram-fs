@@ -92,7 +92,7 @@ fn write_slot(
     let mut buf = sb.to_block();
     let checksum = fletcher64(&buf[..CHECKSUM_OFFSET]);
     buf[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8].copy_from_slice(&checksum.to_le_bytes());
-    dev.write_block(slot, &buf)?;
+    dev.write_block_plain(slot, &buf)?;
     Ok(())
 }
 
@@ -106,7 +106,7 @@ fn read_slot(
 ) -> Result<Option<Superblock>, CheckpointError> {
     assert!(slot < CHECKPOINT_AREA_BLOCKS, "slot {} out of ring range", slot);
     let mut buf = zero_block();
-    if let Err(_) = dev.read_block(slot, &mut buf) {
+    if let Err(_) = dev.read_block_plain(slot, &mut buf) {
         return Ok(None);
     }
 
@@ -475,6 +475,13 @@ pub struct OrphanRecoveryReport {
     pub blocks_reclaimed: u64,
     /// Total bytes freed.
     pub bytes_freed: u64,
+    /// Structures that could not be walked, by name. When this is non-empty
+    /// NOTHING was freed: every block behind an unwalked structure looks
+    /// unreferenced, so "orphan" has stopped meaning orphan. The caller
+    /// decides whether that is fatal (repair) or a reported leak (a crash
+    /// mount, a rollback — both of which used to hard-fail on any encrypted
+    /// image, because this scan runs before anyone supplies a passphrase).
+    pub unwalked: Vec<String>,
 }
 
 /// Scan for and reclaim orphaned blocks after crash recovery.
@@ -669,6 +676,7 @@ pub fn recover_orphans(
 ) -> Result<OrphanRecoveryReport, CheckpointError> {
     let total_blocks = sb.block_count;
     let mut reachable: HashSet<BlockAddress> = HashSet::new();
+    let mut unwalked: Vec<String> = Vec::new();
 
     // 1. Fixed metadata blocks — entire checkpoint ring
     for i in 0..CHECKPOINT_AREA_BLOCKS {
@@ -692,14 +700,14 @@ pub fn recover_orphans(
     // Refcount and checksum B-tree nodes. Omitting these made every rollback
     // force_free the trees' own nodes as "orphans" — and the subsequent
     // alloc.flush() rebuilt the trees over their just-freed nodes.
-    for root in [sb.refcount_tree_root, sb.checksum_tree_root] {
+    for (root, name) in [(sb.refcount_tree_root, "refcount tree"),
+                         (sb.checksum_tree_root, "checksum tree")] {
         if root != 0 && root != crate::block::BLOCK_ADDR_INVALID {
             let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
-            if tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
-                for addr in nodes {
-                    reachable.insert(addr);
-                }
+            match tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())) {
+                Ok(()) => for addr in nodes { reachable.insert(addr); },
+                Err(e) => unwalked.push(format!("{} at {}: {}", name, root, e)),
             }
         }
     }
@@ -743,12 +751,14 @@ pub fn recover_orphans(
         };
         let cat = VolumeCatalog::with_root(sb.volume_catalog_root);
         // Walk catalog B-tree nodes.
-        if let Ok(nodes) = cat.walk_nodes(dev, &container_omap) {
-            for addr in nodes { reachable.insert(addr); }
+        match cat.walk_nodes(dev, &container_omap) {
+            Ok(nodes) => for addr in nodes { reachable.insert(addr); },
+            Err(e) => unwalked.push(format!("volume catalog nodes: {}", e)),
         }
         // Walk each volume's omap + inode tree.
-        if let Ok(volumes) = cat.list(dev, &container_omap) {
-            for vol_rec in &volumes {
+        match cat.list(dev, &container_omap) {
+            Err(e) => unwalked.push(format!("volume catalog: {}", e)),
+            Ok(volumes) => for vol_rec in &volumes {
                 // The keybag holds the wrapped VEK and is referenced only by
                 // the volume record — no tree points at it. Omitting it here
                 // made rollback force_free the key: the volume becomes
@@ -758,9 +768,12 @@ pub fn recover_orphans(
                 {
                     reachable.insert(vol_rec.keybag_block);
                 }
-                walk_volume_reachable(dev, vol_rec.omap_root, vol_rec.next_oid,
-                    vol_rec.inode_tree_root, &mut reachable, total_blocks)?;
-            }
+                if let Err(e) = walk_volume_reachable(dev, vol_rec.omap_root,
+                    vol_rec.next_oid, vol_rec.inode_tree_root, &mut reachable, total_blocks)
+                {
+                    unwalked.push(format!("volume '{}': {}", vol_rec.name, e));
+                }
+            },
         }
     }
 
@@ -819,7 +832,9 @@ pub fn recover_orphans(
             })
         };
 
-        walk_result.map_err(|e| CheckpointError::Recovery(format!("inode tree walk: {}", e)))?;
+        if let Err(e) = walk_result {
+            unwalked.push(format!("inode tree at {}: {}", sb.volume_root, e));
+        }
 
         for addr in &node_blocks {
             reachable.insert(*addr);
@@ -863,7 +878,9 @@ pub fn recover_orphans(
                 true
             })
         };
-        foreach_result.map_err(|e| CheckpointError::Recovery(format!("inode scan: {}", e)))?;
+        if let Err(e) = foreach_result {
+            unwalked.push(format!("inode scan at {}: {}", sb.volume_root, e));
+        }
 
         for dir_root in dir_roots {
             let dir_tree = BTree::with_root(dir_root);
@@ -873,9 +890,9 @@ pub fn recover_orphans(
             } else {
                 dir_tree.walk_all(dev, &mut dir_node_blocks, |_k, _v| Ok(()))
             };
-            walk_r.map_err(|e| CheckpointError::Recovery(
-                format!("dir tree walk at {}: {}", dir_root, e)
-            ))?;
+            if let Err(e) = walk_r {
+                unwalked.push(format!("directory tree at {}: {}", dir_root, e));
+            }
             for addr in dir_node_blocks {
                 reachable.insert(addr);
             }
@@ -908,19 +925,17 @@ pub fn recover_orphans(
         // Refusing is the only safe answer to a structure we cannot read.
         let co_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut co_nodes: Vec<BlockAddress> = Vec::new();
-        co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(()))
-            .map_err(|e| CheckpointError::Recovery(format!(
-                "container omap tree at {} is unreadable, so nothing can be \
-                 declared an orphan: {}", sb.container_omap_root, e)))?;
+        if let Err(e) = co_tree.walk_all(dev, &mut co_nodes, |_k, _v| Ok(())) {
+            unwalked.push(format!("container omap tree at {}: {}", sb.container_omap_root, e));
+        }
         for addr in &co_nodes {
             reachable.insert(*addr);
         }
         let co = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         let mut co_phys: Vec<BlockAddress> = Vec::new();
-        co.for_each(dev, |_oid, phys| { co_phys.push(phys); true })
-            .map_err(|e| CheckpointError::Recovery(format!(
-                "container omap at {} is unreadable, so nothing can be \
-                 declared an orphan: {}", sb.container_omap_root, e)))?;
+        if let Err(e) = co.for_each(dev, |_oid, phys| { co_phys.push(phys); true }) {
+            unwalked.push(format!("container omap at {}: {}", sb.container_omap_root, e));
+        }
         for addr in co_phys { reachable.insert(addr); }
         co
     } else {
@@ -942,15 +957,14 @@ pub fn recover_orphans(
         // snapshots hold. Swallowing this walk made an unreadable catalog
         // contribute zero reachable blocks, so every block a live snapshot
         // owned looked like an orphan and was freed.
-        cat_tree.walk_all_with_omap(dev, &container_omap, &mut cat_nodes, |_k, v| {
+        if let Err(e) = cat_tree.walk_all_with_omap(dev, &container_omap, &mut cat_nodes, |_k, v| {
             if let Ok(rec) = SnapshotRecord::from_bytes(v) {
                 snap_records.push(rec);
             }
             Ok(())
-        }).map_err(|e| CheckpointError::Recovery(format!(
-            "snapshot catalog at {} is unreadable, so the blocks its snapshots \
-             hold cannot be told apart from orphans: {}",
-            sb.snapshot_catalog_root, e)))?;
+        }) {
+            unwalked.push(format!("snapshot catalog at {}: {}", sb.snapshot_catalog_root, e));
+        }
         for addr in cat_nodes {
             reachable.insert(addr);
         }
@@ -963,11 +977,9 @@ pub fn recover_orphans(
             // Walk snapshot's omap B-tree nodes
             let snap_omap_tree = BTree::with_root(rec.omap_root);
             let mut snap_omap_nodes: Vec<BlockAddress> = Vec::new();
-            snap_omap_tree.walk_all(dev, &mut snap_omap_nodes, |_k, _v| Ok(()))
-                .map_err(|e| CheckpointError::Recovery(format!(
-                    "snapshot '{}' omap at {} is unreadable, so its blocks \
-                     cannot be told apart from orphans: {}",
-                    rec.name, rec.omap_root, e)))?;
+            if let Err(e) = snap_omap_tree.walk_all(dev, &mut snap_omap_nodes, |_k, _v| Ok(())) {
+                unwalked.push(format!("snapshot '{}' omap at {}: {}", rec.name, rec.omap_root, e));
+            }
             for addr in snap_omap_nodes {
                 reachable.insert(addr);
             }
@@ -975,12 +987,12 @@ pub fn recover_orphans(
             // Walk snapshot's omap entries (physical inode tree nodes)
             let snap_omap = ObjectMap::with_root(rec.omap_root, rec.next_oid);
             let mut snap_phys: Vec<BlockAddress> = Vec::new();
-            snap_omap.for_each(dev, |_oid, phys| {
+            if let Err(e) = snap_omap.for_each(dev, |_oid, phys| {
                 snap_phys.push(phys);
                 true
-            }).map_err(|e| CheckpointError::Recovery(format!(
-                "snapshot '{}' omap at {} is unreadable, so its blocks cannot \
-                 be told apart from orphans: {}", rec.name, rec.omap_root, e)))?;
+            }) {
+                unwalked.push(format!("snapshot '{}' omap at {}: {}", rec.name, rec.omap_root, e));
+            }
             for addr in snap_phys {
                 reachable.insert(addr);
             }
@@ -1037,6 +1049,14 @@ pub fn recover_orphans(
 
     // 5. Scan bitmap for orphaned blocks
     let mut report = OrphanRecoveryReport::default();
+    report.unwalked = unwalked;
+
+    // Freeing is only sound when the reachable set is complete. With any
+    // structure unwalked, every block behind it looks unreferenced — so the
+    // scan still runs (the caller wants the names), but nothing is freed.
+    if !report.unwalked.is_empty() {
+        return Ok(report);
+    }
 
     for addr in 0..total_blocks {
         let used = alloc.is_used(addr)

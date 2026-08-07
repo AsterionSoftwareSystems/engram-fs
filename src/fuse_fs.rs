@@ -3077,7 +3077,7 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
 
     // Write keybag block (plaintext — no VEK installed yet).
     let keybag_data = keybag.to_block();
-    dev.write_block(keybag_block, &keybag_data)
+    dev.write_block_plain(keybag_block, &keybag_data)
         .map_err(|e| format!("write keybag: {}", e))?;
 
     // Encryption boundary: first block after all container metadata + keybag.
@@ -3195,7 +3195,7 @@ pub fn mkfs_per_file_encrypted(image_path: &str, block_count: u64, passphrase: &
     // Allocate keybag block. Written as plaintext (no device-level encryption).
     let keybag_block = alloc.alloc().map_err(|e| format!("alloc keybag block: {}", e))?;
     let keybag_data = keybag.to_block();
-    dev.write_block(keybag_block, &keybag_data)
+    dev.write_block_plain(keybag_block, &keybag_data)
         .map_err(|e| format!("write keybag: {}", e))?;
 
     // NOTE: No dev.set_encryption_key() — per-file mode does NOT use
@@ -3285,7 +3285,7 @@ pub fn unlock_volume(
 
     // Read keybag block (plaintext — keybag is never encrypted on disk).
     let mut kb_block = zero_block();
-    dev.read_block(record.keybag_block, &mut kb_block)
+    dev.read_block_plain(record.keybag_block, &mut kb_block)
         .map_err(|e| format!("read keybag: {}", e))?;
 
     let keybag = Keybag::from_block(&kb_block)
@@ -3602,10 +3602,32 @@ fn mount_readwrite_inner(
     // from nothing. checkpoint.rs CONTRACT §6 promises these come back "during
     // recovery, not eventually", and nothing was doing it: every crash leaked,
     // and fsck reported ERRORS DETECTED forever after. This runs only on the
+    // Load volume from catalog or legacy superblock.
+    let (record, omap) = load_volume(&dev, &sb, volume_name, true)?;
+
+    // Unlock encryption if volume is encrypted — BEFORE crash recovery, so
+    // the orphan scan can read the volume's own trees. With the key absent
+    // every one of its walks fails, the scan frees nothing, and the mount
+    // leaks until an unlocked pass runs; with the key installed a
+    // credentialled mount recovers like an unencrypted one.
+    let mut per_file_vek = None;
+    if record.encrypted {
+        let pass = passphrase.ok_or_else(||
+            "volume is encrypted — passphrase required (use --passphrase)".to_string())?;
+        per_file_vek = unlock_volume(&dev, &record, pass)?;
+    }
+
     // crashed path, so a clean mount pays nothing for it.
     if crashed {
         let mut sb_for_recovery = sb.clone();
         match checkpoint::recover_orphans(&mut dev, &mut alloc, &sb_for_recovery) {
+            Ok(report) if !report.unwalked.is_empty() => {
+                // Nothing was freed: with any structure unreadable, "orphan"
+                // stops meaning orphan. The mount still comes up.
+                warn!("crash recovery: freed nothing — {} structure(s) could \
+                       not be walked ({}); run `engram-fs fsck`",
+                      report.unwalked.len(), report.unwalked.join("; "));
+            }
             Ok(report) if report.blocks_reclaimed > 0 => {
                 info!("crash recovery: reclaimed {} orphaned block(s) ({} bytes)",
                       report.blocks_reclaimed, report.bytes_freed);
@@ -3621,17 +3643,6 @@ fn mount_readwrite_inner(
             // fsck and read their data.
             Err(e) => warn!("crash recovery: orphan scan failed: {} — run `engram-fs fsck`", e),
         }
-    }
-
-    // Load volume from catalog or legacy superblock.
-    let (record, omap) = load_volume(&dev, &sb, volume_name, true)?;
-
-    // Unlock encryption if volume is encrypted.
-    let mut per_file_vek = None;
-    if record.encrypted {
-        let pass = passphrase.ok_or_else(||
-            "volume is encrypted — passphrase required (use --passphrase)".to_string())?;
-        per_file_vek = unlock_volume(&dev, &record, pass)?;
     }
 
     let other_reserves = compute_other_reserves(&dev, &sb, record.volume_id);
@@ -4334,7 +4345,7 @@ fn retire_stale_checkpoints(dev: &BlockDevice) -> Result<(), String> {
     // Mirrors checkpoint::read_slot (private): Fletcher-64 + parse + validate.
     let slot_seq = |slot: BlockAddress| -> Option<u64> {
         let mut buf = zero_block();
-        dev.read_block(slot, &mut buf).ok()?;
+        dev.read_block_plain(slot, &mut buf).ok()?;
         let stored = u64::from_le_bytes(buf[CK_SUM_OFF..].try_into().ok()?);
         if stored != fletcher64(&buf[..CK_SUM_OFF]) {
             return None;
@@ -4357,7 +4368,10 @@ fn retire_stale_checkpoints(dev: &BlockDevice) -> Result<(), String> {
         if slot == keep {
             continue;
         }
-        dev.zero_block_at(slot).map_err(|e| format!("retire checkpoint slot {}: {}", slot, e))?;
+        // A ring slot is container metadata; zeroing it through the volume
+        // class would trip the fixed-region cross-check, and rightly.
+        dev.write_block_plain(slot, &crate::block::zero_block())
+            .map_err(|e| format!("retire checkpoint slot {}: {}", slot, e))?;
         debug!("trim: retired stale checkpoint slot {} (seq {})", slot, seq);
         retired += 1;
     }

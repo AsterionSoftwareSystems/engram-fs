@@ -1145,13 +1145,13 @@ fn smoke_k_encryption() {
 
         // Read and rekey the keybag.
         let mut kb_block = zero_block();
-        dev.read_block(record.keybag_block, &mut kb_block).unwrap();
+        dev.read_block_plain(record.keybag_block, &mut kb_block).unwrap();
         let keybag = Keybag::from_block(&kb_block).unwrap();
         let new_keybag = keybag.rekey(passphrase, new_passphrase).unwrap();
 
         // Write new keybag.
         let new_kb_data = new_keybag.to_block();
-        dev.write_block(record.keybag_block, &new_kb_data).unwrap();
+        dev.write_block_plain(record.keybag_block, &new_kb_data).unwrap();
 
         // Checkpoint.
         alloc.flush(&mut dev).unwrap();
@@ -2994,7 +2994,7 @@ fn smoke_ac_encrypted_cold_container_read() {
         // for volume-wide mode, so the census takes the VEK from the keybag —
         // which lives below encrypt_start and is plaintext by construction.
         let mut kb = engram_fs::block::zero_block();
-        dev.read_block(record.keybag_block, &mut kb).unwrap();
+        dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
         let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
         assert!(!record.encrypted || record.encryption_mode != 2,
             "this fixture needs volume-wide encryption, not per-file");
@@ -3187,7 +3187,7 @@ fn h22_compat_gate_prints_the_class_partition() {
     let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
     let mut kb = engram_fs::block::zero_block();
-    dev.read_block(record.keybag_block, &mut kb).unwrap();
+    dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
     let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
     let encrypt_start = record.keybag_block + 1;
 
@@ -3270,7 +3270,7 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         let mut kb = zero_block();
-        dev.read_block(record.keybag_block, &mut kb).unwrap();
+        dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
         let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
 
         let co = engram_fs::fuse_fs::load_container_omap(&sb);
@@ -3427,12 +3427,12 @@ fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
-    let r = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb);
-    assert!(r.is_err(),
-        "orphan recovery walked a catalog it could not read and carried on: {:?}",
-        r.map(|rep| format!("{:?}", rep)));
-    let msg = format!("{}", r.unwrap_err());
-    assert!(msg.contains("snapshot catalog"), "the error must name what it could not read: {}", msg);
+    let rep = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
+        .expect("the scan proceeds; the partition carries the failure");
+    assert!(rep.unwalked.iter().any(|u| u.contains("snapshot catalog")),
+        "the partition must name what it could not read: {:?}", rep.unwalked);
+    assert_eq!(rep.blocks_reclaimed, 0,
+        "nothing may be freed while any structure is unwalked");
 
     // And nothing was freed on the way to that error.
     for addr in &data_addrs {
@@ -3506,11 +3506,13 @@ fn smoke_ag_keyless_orphan_recovery_on_an_encrypted_image_frees_nothing() {
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     assert!(!dev.is_encrypted(), "the fixture must reach this with no key, like the mount does");
 
-    let r = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb);
-
-    assert!(r.is_err(),
-        "a keyless orphan scan read the volume's ciphertext trees as empty and \
-         carried on: {:?}", r.map(|rep| format!("{:?}", rep)));
+    let rep = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
+        .expect("the scan proceeds keyless; the partition carries the failures");
+    assert!(!rep.unwalked.is_empty(),
+        "with no key installed the volume's trees are ciphertext and must be \
+         reported unwalked");
+    assert_eq!(rep.blocks_reclaimed, 0,
+        "nothing may be freed while any structure is unwalked");
 
     for addr in &data_addrs {
         assert!(alloc.is_used(*addr).unwrap(),
@@ -3608,10 +3610,12 @@ fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
-    let r = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb);
-    assert!(r.is_err(),
-        "orphan recovery walked a directory it could not read and carried on: {:?}",
-        r.map(|rep| format!("{:?}", rep)));
+    let rep = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
+        .expect("the scan proceeds; the partition carries the failure");
+    assert!(!rep.unwalked.is_empty(),
+        "a directory that will not read must be reported unwalked");
+    assert_eq!(rep.blocks_reclaimed, 0,
+        "nothing may be freed while any structure is unwalked");
 
     for addr in &data_addrs {
         assert!(alloc.is_used(*addr).unwrap(),

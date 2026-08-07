@@ -619,6 +619,27 @@ fn history(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
 
 /// `snapshot restore <IMAGE> <SNAP_PATH> <DEST_PATH> --snapshot NAME` — copy a
 /// frozen object back into the live volume by sharing its blocks.
+
+/// The volume a snapshot belongs to, by name — a restore has to open THAT
+/// volume, because the restore itself refuses to share blocks across volumes.
+fn volume_of_snapshot(
+    image: &image::Image,
+    snap: &crate::snapshot::SnapshotRecord,
+) -> Result<String, CtlError> {
+    let id = if snap.volume_id == 0 { 1 } else { snap.volume_id };
+    if image.sb.volume_catalog_root == 0 {
+        return Ok("root".to_string());
+    }
+    let vc = crate::volume::VolumeCatalog::with_root(image.sb.volume_catalog_root);
+    vc.list(&image.dev, &image.container_omap)
+        .map_err(|e| CtlError::new("ENG-E-0602", format!("volume catalog: {}", e)))?
+        .into_iter()
+        .find(|r| r.volume_id == id)
+        .map(|r| r.name)
+        .ok_or_else(|| CtlError::usage("ENG-E-0602", format!(
+            "snapshot '{}' belongs to volume {} which no longer exists", snap.name, id)))
+}
+
 fn restore(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let image_path = inv.target(0)?;
     let snap_path = inv.target(1)?.to_string();
@@ -636,10 +657,11 @@ fn restore(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
 
     if ctx.dry_run {
         let image = image::open_ro(ctx, image_path)?;
-        let (record, volume_omap) = image.volume("root")?;
-        unlock_if_encrypted(ctx, inv, &image, &record)?;
         let catalog = require_catalog(&image)?;
         let snap_record = lookup(&image, &catalog, &snapshot_name)?;
+        let vol_name = volume_of_snapshot(&image, &snap_record)?;
+        let (record, volume_omap) = image.volume(&vol_name)?;
+        unlock_if_encrypted(ctx, inv, &image, &record)?;
         let live = Volume::open(record, image.sb.sampling_factor);
         let parent_id = resolve_parent(&image, &live, &volume_omap, parent_path)?;
         let (snap_omap, snap_vol) = snapshot_open(&snap_record, image.sb.sampling_factor);
@@ -678,10 +700,11 @@ fn restore(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     }
 
     let mut image = image::open_rw(ctx, image_path)?;
-    let (record, mut volume_omap) = image.volume("root")?;
-    let vek = unlock_if_encrypted(ctx, inv, &image, &record)?;
     let catalog = require_catalog(&image)?;
     let snap_record = lookup(&image, &catalog, &snapshot_name)?;
+    let vol_name = volume_of_snapshot(&image, &snap_record)?;
+    let (record, mut volume_omap) = image.volume(&vol_name)?;
+    let vek = unlock_if_encrypted(ctx, inv, &image, &record)?;
 
     let mut live = Volume::open_versioned(record, image.sb.sampling_factor);
     if let Some(vek) = vek {

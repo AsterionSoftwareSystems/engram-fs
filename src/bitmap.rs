@@ -151,7 +151,7 @@ impl Bitmap {
 
         for i in 0..bitmap_block_count {
             let mut buf = zero_block();
-            dev.read_block(start_addr + i, &mut buf)?;
+            dev.read_block_plain(start_addr + i, &mut buf)?;
             blocks.push(buf);
         }
 
@@ -177,7 +177,7 @@ impl Bitmap {
     pub fn flush(&mut self, dev: &mut BlockDevice) -> Result<(), BitmapError> {
         for i in 0..self.bitmap_block_count as usize {
             if self.dirty[i] {
-                dev.write_block(self.start_addr + i as u64, &self.blocks[i])?;
+                dev.write_block_plain(self.start_addr + i as u64, &self.blocks[i])?;
                 self.dirty[i] = false;
             }
         }
