@@ -642,3 +642,57 @@ fn the_undeclared_write_census_is_zero_for_a_keyed_session() {
     dev.sync().unwrap();
     assert_eq!(dev.undeclared_writes(), 0);
 }
+
+/// The recorded data checksum covers what the disk holds. For an encrypted
+/// volume that is the ciphertext — recording the plaintext CRC made every
+/// entry unverifiable without the passphrase AND published a 32-bit
+/// plaintext-confirmation oracle in a container-class tree.
+#[test]
+fn stored_crc_covers_ciphertext_when_the_key_is_installed() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let data = [0x42u8; BLOCK_SIZE];
+
+    // No key: stored form is the bytes themselves.
+    assert_eq!(dev.stored_crc32c(150, &data), crate::checksum::crc32c(&data));
+
+    let (_kb, vek) = Keybag::create(b"stored-form").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let crc = dev.stored_crc32c(150, &data);
+    assert_ne!(crc, crate::checksum::crc32c(&data),
+        "with a key installed the stored form is ciphertext");
+
+    // And it is exactly what the flush produces.
+    dev.write_block(150, &data).unwrap();
+    dev.sync().unwrap();
+    let mut raw = zero_block();
+    dev.read_block_raw(150, &mut raw).unwrap();
+    assert_eq!(crc, crate::checksum::crc32c(&raw),
+        "stored_crc32c must predict the flushed bytes");
+}
+
+/// `read_block_stored` returns the platter for clean state and the
+/// would-be-flushed bytes for dirty state, so a scrub is right in both.
+#[test]
+fn read_block_stored_serves_the_stored_form_in_both_states() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek) = Keybag::create(b"both-states").unwrap();
+    dev.set_encryption_key(vek, 100);
+
+    let data = [0x77u8; BLOCK_SIZE];
+    dev.write_block(150, &data).unwrap();
+
+    // Dirty: the stored form is computed, not read.
+    let mut dirty_form = zero_block();
+    dev.read_block_stored(150, &mut dirty_form).unwrap();
+    assert_ne!(dirty_form, data, "must be the ciphertext-to-be, not the plaintext");
+
+    dev.sync().unwrap();
+    let mut clean_form = zero_block();
+    dev.read_block_stored(150, &mut clean_form).unwrap();
+    assert_eq!(dirty_form, clean_form, "flush must produce exactly what was predicted");
+}

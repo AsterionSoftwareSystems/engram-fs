@@ -408,6 +408,12 @@ struct VolumeWalkResult {
     computed_refs: HashMap<BlockAddress, u32>,
     reachable: HashSet<BlockAddress>,
     has_omap: bool,
+    /// The volume's name, so an unverified volume is named, not numbered.
+    name: String,
+    /// Whether this volume's trees were walked in full. False means its
+    /// blocks never made it into `reachable`, so "used but unreachable"
+    /// stops implying orphan for the whole image.
+    walked: bool,
 }
 
 // ── Main verification entry point ───────────────────────────────────
@@ -563,6 +569,10 @@ pub(crate) fn fsck_inner_with_retained(
     retained: Option<&Superblock>,
 ) -> (FsckReport, HashMap<BlockAddress, u32>, HashSet<BlockAddress>) {
     let mut report = FsckReport::default();
+    // Volumes whose trees could not be fully walked. Non-zero suspends the
+    // orphan direction of the bitmap check: their blocks never entered the
+    // reachable set, so "used but unreachable" stops meaning anything.
+    let mut unverified_volumes: u32 = 0;
 
     // Phase 1: validate superblock fields
     check_superblock(sb, &mut report);
@@ -777,6 +787,8 @@ pub(crate) fn fsck_inner_with_retained(
                             computed_refs: HashMap::new(),
                             reachable: HashSet::new(),
                             has_omap: false,
+                            name: vol_rec.name.clone(),
+                            walked: true,
                         };
 
                         // Walk this volume's omap B-tree.
@@ -823,19 +835,58 @@ pub(crate) fn fsck_inner_with_retained(
                                 &mut vr.computed_refs, &mut vr.reachable, &vol_omap);
                         }
                         vr.report.volumes_checked += 1;
+                        // Any error inside THIS volume's isolated report means
+                        // its subtree may be partial — a locked volume fails
+                        // its first omap read, but a half-torn one fails
+                        // somewhere in the middle, and both leave blocks the
+                        // walk never saw. Conservative on purpose: freeing
+                        // wants certainty, reporting only wants names.
+                        vr.walked = !vr.report.findings.iter().any(|f|
+                            matches!(f.severity, Severity::Error | Severity::Critical));
                         vr
                     }).collect()
                 });
 
                 // Serial merge of per-volume results.
+                //
+                // Two invariants ride the merge. First: a block may appear in
+                // at most ONE volume's reachable set — the refcount tree is
+                // container-level and would happily count cross-volume
+                // sharing, but under per-volume keys a shared block is
+                // undecryptable by one of its owners, and the restore paths
+                // refuse to create one. Address-based, so it needs no key.
+                // Second: a volume that did not walk clean is named as
+                // unverified, and the orphan direction of the bitmap check is
+                // suppressed for the whole image — its blocks never entered
+                // `reachable`, so "unreachable" stops meaning "orphan".
+                let mut first_owner: HashMap<BlockAddress, String> = HashMap::new();
                 for vr in volume_results {
                     report.has_omap = report.has_omap || vr.has_omap;
+                    if !vr.walked {
+                        report.add(Severity::Error, "unverified", format!(
+                            "volume '{}' could not be fully walked; its blocks are \
+                             not verified and orphan detection is suspended", vr.name));
+                        unverified_volumes += 1;
+                    }
+                    for addr in &vr.reachable {
+                        if let Some(other) = first_owner.get(addr) {
+                            if *other != vr.name {
+                                report.add(Severity::Critical, "cross_volume", format!(
+                                    "block {} is reachable from both volume '{}' and \
+                                     volume '{}' — blocks may not be shared across \
+                                     volumes", addr, other, vr.name));
+                            }
+                        } else {
+                            first_owner.insert(*addr, vr.name.clone());
+                        }
+                    }
                     report.merge(vr.report);
                     for (addr, rc) in vr.computed_refs {
                         *computed_refs.entry(addr).or_insert(0) += rc;
                     }
                     reachable.extend(vr.reachable);
                 }
+                drop(first_owner);
 
                 // Merge phase 5/5b/6 results.
                 report.merge(phase56_report.into_inner().unwrap());
@@ -925,7 +976,7 @@ pub(crate) fn fsck_inner_with_retained(
             check_refcounts(alloc, sb, &computed_refs, &mut r);
             r
         },
-        || check_bitmap_parallel(alloc, sb, &reachable),
+        || check_bitmap_parallel(alloc, sb, &reachable, unverified_volumes > 0),
     );
     report.merge(refcount_report);
     report.merge(bitmap_report);
@@ -1706,6 +1757,7 @@ fn check_bitmap_parallel(
     alloc: &Allocator,
     sb: &Superblock,
     reachable: &HashSet<BlockAddress>,
+    reachable_incomplete: bool,
 ) -> FsckReport {
     const CHUNK: u64 = 8192;
     let chunks = (sb.block_count + CHUNK - 1) / CHUNK;
@@ -1730,9 +1782,16 @@ fn check_bitmap_parallel(
                 }
             };
             if used && !reachable.contains(&addr) {
-                r.add_lazy(quota, Severity::Error, "bitmap", ||
-                    format!("block {}: allocated in bitmap but unreachable (orphan)", addr));
-                r.bitmap_errors += 1;
+                // Only meaningful when every volume walked: an unverified
+                // volume's blocks are all "unreachable" and none of them are
+                // orphans. The use-after-free direction below stays live —
+                // `reachable` is an under-approximation, so anything IN it is
+                // known reachable regardless.
+                if !reachable_incomplete {
+                    r.add_lazy(quota, Severity::Error, "bitmap", ||
+                        format!("block {}: allocated in bitmap but unreachable (orphan)", addr));
+                    r.bitmap_errors += 1;
+                }
             } else if !used && reachable.contains(&addr) {
                 r.add_lazy(quota, Severity::Critical, "bitmap", ||
                     format!("block {}: reachable but NOT allocated in bitmap (use-after-free)", addr));
@@ -2334,8 +2393,13 @@ fn scrub_data_block(
     addr: BlockAddress,
     report: &mut ScrubReport,
 ) -> bool {
+    // Raw, deliberately: the recorded checksum covers the bytes ON DISK —
+    // ciphertext for an encrypted volume — which is what lets an image be
+    // verified for rot without being unlockable. Reading through the
+    // volume-class path would decrypt first and compare plaintext against a
+    // ciphertext CRC, reporting every intact sampled block as corrupt.
     let mut block = crate::block::zero_block();
-    if dev.read_block(addr, &mut block).is_err() {
+    if dev.read_block_stored(addr, &mut block).is_err() {
         return true;
     }
     report.blocks_verified += 1;
@@ -2349,11 +2413,55 @@ fn scrub_data_block(
     }
     // Re-read once: a transient glitch should not be reported as corruption.
     let mut retry = crate::block::zero_block();
-    if dev.read_block(addr, &mut retry).is_ok() && crate::checksum::crc32c(&retry) == expected {
+    if dev.read_block_stored(addr, &mut retry).is_ok() && crate::checksum::crc32c(&retry) == expected {
         report.transient_retries += 1;
         return false;
     }
     true
+}
+
+/// Verify every recorded data checksum against the raw bytes on disk, with
+/// no credential and no tree walk beyond the checksum tree itself.
+///
+/// This is what scrub can do for an image nobody can unlock: the checksum
+/// tree is container metadata and its entries cover what the disk holds, so
+/// rot is detectable — what is lost is attribution, because saying WHICH file
+/// owns a corrupt block takes the volume\'s own trees and therefore its key.
+pub fn scrub_recorded_checksums(dev: &BlockDevice, sb: &Superblock) -> ScrubReport {
+    let mut report = ScrubReport::default();
+    if sb.checksum_tree_root == 0 || sb.checksum_tree_root == BLOCK_ADDR_INVALID {
+        return report;
+    }
+    let tree = BTree::with_root(sb.checksum_tree_root).plain();
+    let mut nodes: Vec<BlockAddress> = Vec::new();
+    let walk = tree.walk_all(dev, &mut nodes, |key, value| {
+        if key.len() < 8 || value.len() < 4 { return Ok(()) }
+        let addr = u64::from_le_bytes(key[..8].try_into().unwrap());
+        let expected = u32::from_le_bytes(value[..4].try_into().unwrap());
+        let mut block = crate::block::zero_block();
+        if dev.read_block_stored(addr, &mut block).is_err() {
+            report.checksum_errors += 1;
+            return Ok(());
+        }
+        report.blocks_verified += 1;
+        report.blocks_checksummed += 1;
+        if crate::checksum::crc32c(&block) != expected {
+            let mut retry = crate::block::zero_block();
+            if dev.read_block_stored(addr, &mut retry).is_ok()
+                && crate::checksum::crc32c(&retry) == expected
+            {
+                report.transient_retries += 1;
+            } else {
+                report.checksum_errors += 1;
+            }
+        }
+        report.blocks_scanned += 1;
+        Ok(())
+    });
+    if walk.is_err() {
+        report.checksum_errors += 1;
+    }
+    report
 }
 
 pub fn scrub_resumable(
@@ -2923,7 +3031,8 @@ pub fn fsck_repair(
         .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
         .filter(|f| matches!(f.category,
             "snapshot" | "container_omap" | "volume_catalog" | "omap"
-            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"))
+            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
+            | "unverified" | "cross_volume"))
         .map(|f| f.category)
         .collect();
     if !incomplete.is_empty() {

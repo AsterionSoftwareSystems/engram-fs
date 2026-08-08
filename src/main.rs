@@ -36,6 +36,7 @@ fn usage() {
     eprintln!("  engram-fs decompress          <image> <path>                  Decompress a file offline");
     eprintln!("  engram-fs scrub               <image> [--passphrase <pass>]   Verify data checksums (sampled)");
     eprintln!("  engram-fs scrub --full        <image> [--passphrase <pass>]   Verify all data checksums");
+    eprintln!("  engram-fs scrub --rebuild-checksums <image> --passphrase <p>  Upgrade pre-8k checksums to cover stored bytes");
     eprintln!("  engram-fs scrub --resume      <image> [--passphrase <pass>]   Resume previous scrub");
     eprintln!("  engram-fs rekey               <image> <old_pass> <new_pass>   Change encryption passphrase");
     eprintln!("  engram-fs trim                <image> [--dry-run] [--force] [--passphrase <p>]  Reclaim backing file space");
@@ -913,12 +914,16 @@ fn main() {
             let mut resume = false;
             let mut image_idx = 2;
 
-            // Check for --full or --resume as first flag
+            let mut rebuild = false;
+            // Check for --full, --resume or --rebuild-checksums as first flag
             if args.len() >= 3 && args[2] == "--full" {
                 full = true;
                 image_idx = 3;
             } else if args.len() >= 3 && args[2] == "--resume" {
                 resume = true;
+                image_idx = 3;
+            } else if args.len() >= 3 && args[2] == "--rebuild-checksums" {
+                rebuild = true;
                 image_idx = 3;
             }
 
@@ -937,6 +942,15 @@ fn main() {
                 None
             };
 
+            if rebuild {
+                match run_rebuild_checksums(&image, passphrase.as_deref()) {
+                    Ok(()) => process::exit(0),
+                    Err(e) => {
+                        eprintln!("rebuild-checksums failed: {}", e);
+                        process::exit(2);
+                    }
+                }
+            }
             match run_scrub(&image, full, resume, passphrase.as_deref()) {
                 Ok(clean) => process::exit(if clean { 0 } else { 1 }),
                 Err(e) => {
@@ -1280,39 +1294,6 @@ fn volume_wide_encryption_mode(image: &str) -> Result<Option<u8>, String> {
 /// orphans. Reading each class with the right key state is a change inside
 /// fsck/scrub, not something the CLI can arrange, so the CLI refuses instead
 /// of printing a verdict nobody should trust.
-/// Offline verification of a volume-wide encrypted image is refused.
-///
-/// This was lifted once H22 gave every block a declared class, and then put
-/// back, because measuring it found the verdict wrong in both directions on
-/// images built entirely from shipping commands:
-///
-/// - `volume create` has no encryption path at all, so a second volume inside
-///   an encrypted container is written in the clear. fsck cannot walk it
-///   (the device key comes from the root volume's keybag), reports its live
-///   blocks as orphans, and `--repair --yes` frees them: 24 blocks in one
-///   measured case, 165 in a three-volume image, after which those volumes
-///   returned EIO on every access. That is the accident this refusal exists
-///   to prevent, reachable today with no injected damage.
-/// - The polarity audit accuses the retained previous checkpoint's own
-///   container roots of leaking, on most ordinary mount/write/unmount cycles,
-///   because they reach the reachable set without reaching the container set.
-///
-/// Both are fixed below and in fsck; the refusal stays until the whole
-/// scenario matrix is re-run clean, because a wrong verdict costs data and
-/// this only costs a capability. `require_passphrase_for_encrypted` stays as
-/// the inner guard so no path can regress to a keyless half-walk.
-fn reject_volume_wide_encryption(image: &str, verb: &str) -> Result<(), String> {
-    if let Some(mode) = volume_wide_encryption_mode(image)? {
-        return Err(format!(
-            "{} cannot verify '{}': it uses volume-wide encryption (encryption_mode={}). \
-             Verification of these images is not yet trustworthy — `volume create` writes \
-             a second volume in the clear, which fsck then reads as orphaned, and \
-             `--repair --yes` would free live blocks. Unencrypted and per-file-encrypted \
-             (encryption_mode=2) images verify normally.",
-            verb, image, mode));
-    }
-    Ok(())
-}
 
 /// The inner guard: even once the refusal lifts, a verdict reached without the
 /// volume key is a verdict about half the image.
@@ -1344,7 +1325,6 @@ fn require_passphrase_for_encrypted(
 }
 
 fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
-    reject_volume_wide_encryption(image, "fsck")?;
     require_passphrase_for_encrypted(image, "fsck", passphrase)?;
     let (mut dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
     let report = engram_fs::fsck::fsck(&mut dev, &alloc, &sb);
@@ -1355,7 +1335,6 @@ fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
 }
 
 fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<bool, String> {
-    reject_volume_wide_encryption(image, "fsck --repair")?;
     require_passphrase_for_encrypted(image, "fsck --repair", passphrase)?;
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
     eprintln!("Image:               {} ({} blocks, {} bytes)",
@@ -1390,12 +1369,123 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
     }
 }
 
+/// Upgrade an image's recorded data checksums to cover stored bytes.
+///
+/// Verify-then-translate, never bless: each entry's old plaintext CRC is
+/// checked against the decrypted block first, so a block that rotted between
+/// then and now is REPORTED rather than having its rot recorded as the new
+/// truth. Requires the passphrase for exactly that reason — a keyless rebuild
+/// could only copy whatever the disk holds.
+fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), String> {
+    use engram_fs::block::zero_block;
+
+    let mode = volume_wide_encryption_mode(image)?;
+    if mode.is_none() {
+        return Err(format!(
+            "'{}' is not volume-wide encrypted; its checksums already cover \
+             stored bytes and need no rebuild", image));
+    }
+    let pass = passphrase.ok_or_else(|| format!(
+        "--rebuild-checksums verifies each block against its old checksum \
+         before rewriting it, which needs the plaintext: supply --passphrase"))?;
+    let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, Some(pass))?;
+    if sb.sub_version >= 11 {
+        eprintln!("Checksums on '{}' already cover stored bytes; nothing to do.", image);
+        return Ok(());
+    }
+
+    // Collect first: the rewrite below mutates the tree being walked.
+    let tree = engram_fs::btree::BTree::with_root(sb.checksum_tree_root).plain();
+    let mut entries: Vec<(u64, u32)> = Vec::new();
+    if sb.checksum_tree_root != 0 && sb.checksum_tree_root != engram_fs::block::BLOCK_ADDR_INVALID {
+        let mut nodes = Vec::new();
+        tree.walk_all(&dev, &mut nodes, |k, v| {
+            if k.len() >= 8 && v.len() >= 4 {
+                entries.push((
+                    u64::from_le_bytes(k[..8].try_into().unwrap()),
+                    u32::from_le_bytes(v[..4].try_into().unwrap()),
+                ));
+            }
+            Ok(())
+        }).map_err(|e| format!("checksum tree walk: {}", e))?;
+    }
+
+    let mut rewritten = 0u64;
+    let mut corrupt = 0u64;
+    let mut already = 0u64;
+    for (addr, old_crc) in entries {
+        let mut stored = zero_block();
+        dev.read_block_raw(addr, &mut stored)
+            .map_err(|e| format!("read block {}: {}", addr, e))?;
+        let stored_crc = engram_fs::checksum::crc32c(&stored);
+        if stored_crc == old_crc {
+            // Already ciphertext-covering (or an unencrypted-range block).
+            already += 1;
+            continue;
+        }
+        let mut plain = stored;
+        // The volume key is installed; the plain reader decrypts.
+        dev.read_block(addr, &mut plain)
+            .map_err(|e| format!("read block {}: {}", addr, e))?;
+        if engram_fs::checksum::crc32c(&plain) == old_crc {
+            alloc.record_checksum(addr, stored_crc);
+            rewritten += 1;
+        } else {
+            corrupt += 1;
+            eprintln!("  block {}: matches neither its old checksum nor the \
+                       stored bytes — real corruption, entry left in place", addr);
+        }
+    }
+
+    alloc.flush(&mut dev).map_err(|e| format!("flush: {}", e))?;
+    sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+    engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+        .map_err(|e| format!("commit: {}", e))?;
+
+    eprintln!("Rebuilt {} checksum(s) ({} already current, {} corrupt) — image is now 8k; \
+               keyless scrub works from here on.", rewritten, already, corrupt);
+    if corrupt > 0 {
+        return Err(format!("{} block(s) failed verification during rebuild", corrupt));
+    }
+    Ok(())
+}
+
 fn run_scrub(image: &str, full: bool, resume: bool, passphrase: Option<&str>) -> Result<bool, String> {
     use engram_fs::fsck::{ScrubState, scrub_resumable};
 
-    reject_volume_wide_encryption(image, "scrub")?;
-    require_passphrase_for_encrypted(image, "scrub", passphrase)?;
-    let (mut dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
+    // Volume-wide encrypted, no credential: scrub still works, against the
+    // recorded checksums alone. They cover the bytes ON DISK — ciphertext —
+    // so rot is detectable with no key; what a keyless pass cannot do is name
+    // which file owns a corrupt block, because attribution takes the volume's
+    // own trees. Images whose checksums predate the ciphertext convention
+    // (sub_version < 11) are reported stale instead of falsely corrupt.
+    if passphrase.is_none() {
+        if let Some(_mode) = volume_wide_encryption_mode(image)? {
+            let (mut dev, _alloc, sb) = open_image_with_passphrase(image, None)?;
+            if sb.sub_version < 11 {
+                eprintln!(
+                    "Scrub cannot verify '{}' without the passphrase: its data \
+                     checksums were recorded by an older build and cover \
+                     plaintext. Run `engram-fs scrub {} --rebuild-checksums \
+                     --passphrase <p>` once; afterwards keyless scrub works.",
+                    image, image);
+                return Err("checksums are stale (pre-8k image)".into());
+            }
+            eprintln!("Scrubbing {} (keyless: recorded checksums vs stored bytes)", image);
+            let report = engram_fs::fsck::scrub_recorded_checksums(&dev, &sb);
+            eprintln!("{}", report);
+            let _ = &mut dev;
+            return Ok(report.checksum_errors == 0);
+        }
+    }
+    let (mut dev, _alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
+    if sb.sub_version < 11 && dev.is_encrypted() {
+        eprintln!("note: data checksums on this image predate the ciphertext \
+                   convention; CRC comparisons are skipped. Run --rebuild-checksums.");
+        // No tree, no comparisons: the walk still verifies structure and
+        // read errors, and nothing intact gets reported as rot.
+        sb.checksum_tree_root = 0;
+    }
     let mode = if full { "full" } else if resume { "resume" } else { "sampled" };
     eprintln!("Scrubbing {} ({} mode, sampling_factor={})",
         image, mode, sb.sampling_factor);

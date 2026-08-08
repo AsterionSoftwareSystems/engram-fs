@@ -119,12 +119,12 @@ pub const KEY_CONTAINER: KeyId = 0;
 pub const KEY_UNDECLARED: KeyId = u16::MAX;
 
 /// What the device does with blocks written under one key slot.
+///
+/// Two policies exist because two are constructed. Stage 5 (per-volume keys
+/// live) adds Clear and PerFile so every volume registers explicitly; until
+/// then an unregistered slot IS the clear/per-file case, and the flush's
+/// `None` arm handles it.
 enum KeyPolicy {
-    /// Unencrypted volume: bytes land verbatim.
-    Clear,
-    /// Per-file volume (mode 2): the Volume layer encrypts file content with
-    /// per-file keys; the device writes what it is handed.
-    PerFile,
     /// Volume-wide (mode 0), unlocked: AES-256-XTS at the I/O boundary, the
     /// block address as the tweak. The cache always holds plaintext.
     Whole(Vek),
@@ -369,6 +369,51 @@ impl BlockDevice {
     /// existed. The per-volume-key format change gates on this being zero.
     pub fn undeclared_writes(&self) -> u64 {
         self.undeclared_writes.load(Ordering::Relaxed)
+    }
+
+    /// Read the STORED form of a block: the bytes on disk, or — for a dirty
+    /// cache entry — the bytes its flush will produce. This is the correct
+    /// comparand for the recorded data checksums, which cover storage, in
+    /// every state: an offline scrub sees the platter, an in-session scrub
+    /// sees what the next sync makes true, and neither direction can report
+    /// an intact block as rot.
+    pub fn read_block_stored(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
+        self.validate_addr(addr)?;
+        {
+            let cache = self.cache.read().unwrap();
+            if let Some(entry) = cache.get(&addr) {
+                if entry.dirty {
+                    let mut data = entry.data;
+                    let ring = self.keys.read().unwrap();
+                    if let Some((KeyPolicy::Whole(vek), _)) = ring.get(entry.key) {
+                        crypto::aes_xts_encrypt_block(vek, addr, &mut data);
+                    }
+                    *buf = data;
+                    return Ok(());
+                }
+            }
+        }
+        let mut file = self.file.lock().unwrap();
+        Self::disk_read_locked(&mut file, addr, buf)
+    }
+
+    /// CRC32C of the bytes that will actually land on disk at `addr` for a
+    /// volume-class write of `data`: the ciphertext when the volume's key is
+    /// installed, the bytes themselves otherwise.
+    ///
+    /// A scratch copy is encrypted — nothing enters the cache, which must
+    /// keep holding plaintext. This is what makes the recorded data checksums
+    /// verifiable with no key: scrub compares them against raw disk bytes,
+    /// so an image can be checked for rot without being unlockable.
+    pub fn stored_crc32c(&self, addr: BlockAddress, data: &Block) -> u32 {
+        let ring = self.keys.read().unwrap();
+        if let Some((KeyPolicy::Whole(vek), _)) = ring.get(1) {
+            let mut scratch = *data;
+            crypto::aes_xts_encrypt_block(vek, addr, &mut scratch);
+            crate::checksum::crc32c(&scratch)
+        } else {
+            crate::checksum::crc32c(data)
+        }
     }
 
     /// Read a block from the disk and decrypt it, touching nothing else — for
@@ -734,7 +779,6 @@ impl BlockDevice {
                         self.undeclared_writes.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                Some((KeyPolicy::Clear, _)) | Some((KeyPolicy::PerFile, _)) => {}
                 Some((KeyPolicy::Whole(vek), _)) => {
                     crypto::aes_xts_encrypt_block(vek, addr, &mut data);
                 }

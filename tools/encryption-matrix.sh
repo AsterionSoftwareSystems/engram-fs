@@ -15,9 +15,10 @@
 #      [0..64), which repair legitimately advances);
 #   3. every file written reads back byte-identical after a remount.
 #
-# Volume-wide (mode 0) rows currently EXPECT the refusal from
-# `reject_volume_wide_encryption` — recorded as XFAIL so the day verification
-# comes back it shows up here as a diff, not silently.
+# Volume-wide (mode 0) rows verify with the passphrase, and additionally get
+# a KEYLESS scrub: recorded checksums cover stored bytes, so rot is
+# detectable with no credential at all. That capability is stage 3 of the
+# per-volume-key plan and this is its regression gate.
 set -u
 
 W="${1:-/tmp/engram-matrix}"
@@ -103,10 +104,13 @@ row() { # name mkfs-cmd... -- mount-args... -- fsck-args...
 
     # fsck clean?
     local out; out="$("$E" fsck "$img" "${fsck_args[@]}" 2>&1)"
-    if echo "$out" | grep -q "cannot verify.*volume-wide encryption"; then
-        xfail "$name"; return
-    fi
     echo "$out" | grep -q "Verdict:.*CLEAN" || { bad "$name" "fsck not clean"; return; }
+
+    # Encrypted rows: scrub must verify WITHOUT the credential.
+    if [ ${#fsck_args[@]} -gt 0 ]; then
+        "$E" scrub "$img" 2>&1 | grep -q "Verdict:.*CLEAN" \
+            || { bad "$name" "keyless scrub not clean"; return; }
+    fi
 
     # repair: bit-exact no-op
     local h0 h1

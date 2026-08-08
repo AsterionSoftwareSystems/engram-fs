@@ -396,7 +396,7 @@ pub fn defrag_file(
         // new address either had no entry, or — worse — still carried one from
         // whatever previously lived at that block, which scrub would report as
         // corruption of a file that is perfectly intact.
-        crate::cow::record_block_checksum(alloc, new_addr, &buf, sampling_factor);
+        crate::cow::record_block_checksum(dev, alloc, new_addr, &buf, sampling_factor);
     }
 
     // Build new extent list from allocated runs.

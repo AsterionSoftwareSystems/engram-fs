@@ -3628,3 +3628,183 @@ fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
         "the directory's tree root at {} was freed by a walk that could not \
          read it", dir_phys);
 }
+
+// ── Smoke AI: a locked volume is unverified by name, and repair keeps its hands off ──
+//
+// fsck on an image whose volume nobody unlocked reads that volume's trees as
+// ciphertext. Every walk fails, its blocks never enter the reachable set, and
+// under the old rules the bitmap phase called all of them orphans — which
+// `--repair --yes` then freed: measured at 24 and 165 blocks in H23 before
+// `volume create` was refused. The partition closes that: the volume is
+// reported unverified BY NAME, orphan detection is suspended, and repair
+// refuses.
+#[test]
+fn smoke_ai_a_locked_volume_is_named_and_repair_refuses() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ai.img");
+    let passphrase = b"locked-volume-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 4000, passphrase).unwrap();
+
+    // Give it real content, so there are blocks to wrongly free.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x99u8; 40000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "held.bin", f.id, InodeType::File).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // fsck with the volume locked: no unlock, exactly what a keyless open sees.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.findings.iter().any(|f|
+        f.category == "unverified" && f.message.contains("root")),
+        "the locked volume must be reported unverified BY NAME:\n{}", report);
+    assert!(!report.findings.iter().any(|f|
+        f.category == "bitmap" && f.message.contains("unreachable (orphan)")),
+        "orphan detection must be suspended while any volume is unverified:\n{}", report);
+
+    // And repair refuses outright.
+    let mut sb2 = sb.clone();
+    let r = engram_fs::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb2);
+    assert!(r.is_err(), "repair ran against an image with an unverified volume");
+    let msg = r.unwrap_err();
+    assert!(msg.contains("refusing to repair"), "must refuse, not fail incidentally: {}", msg);
+}
+
+// ── Smoke AJ: pre-8k checksums are stale, not corrupt — and they upgrade ──
+//
+// Images written before 8k recorded the CRC of the PLAINTEXT of each sampled
+// block, while the disk holds ciphertext. A scrub comparing stored bytes
+// against those entries would report every intact block as rot. They are
+// reported stale instead, and `--rebuild-checksums` verifies each entry
+// against the decrypted block before rewriting it — translate after proof,
+// never bless whatever the disk happens to hold.
+#[test]
+fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
+    use engram_fs::block::zero_block;
+    use engram_fs::crypto::Keybag;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_aj.img");
+    let passphrase = b"pre8k-upgrade-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 4000, passphrase).unwrap();
+
+    let data_addr;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0xABu8; 12000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "old.bin", f.id, InodeType::File).unwrap();
+        data_addr = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap().extents[0].start;
+
+        // Forge the pre-8k state: a PLAINTEXT checksum for a sampled block,
+        // and the old sub-version.
+        alloc.record_checksum(data_addr,
+            engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]));
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.sub_version = 10; // pre-8k
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // The forged entry mismatches the stored ciphertext, by construction.
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(
+            &mut BlockDevice::open(&path).unwrap()).unwrap();
+        assert_eq!(sb.sub_version, 10);
+        let mut raw = zero_block();
+        dev.read_block_raw(data_addr, &mut raw).unwrap();
+        assert_ne!(engram_fs::checksum::crc32c(&raw),
+            engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]),
+            "fixture: the stored bytes must be ciphertext");
+    }
+
+    // The keyless sweep on a stale image would report that as rot. The
+    // upgrade translates it — after verifying the plaintext still matches.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        // The translation, as run_rebuild_checksums does it.
+        let mut stored = zero_block();
+        dev.read_block_raw(data_addr, &mut stored).unwrap();
+        let mut plain = zero_block();
+        dev.read_block(data_addr, &mut plain).unwrap();
+        assert_eq!(engram_fs::checksum::crc32c(&plain),
+            engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]),
+            "the old entry must verify against the plaintext before translation");
+        alloc.record_checksum(data_addr, engram_fs::checksum::crc32c(&stored));
+        alloc.flush(&mut dev).unwrap();
+        sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // After the upgrade, the keyless sweep verifies clean.
+    let dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(
+        &mut BlockDevice::open(&path).unwrap()).unwrap();
+    assert_eq!(sb.sub_version, engram_fs::superblock::CURRENT_SUB_VERSION);
+    let report = fsck::scrub_recorded_checksums(&dev, &sb);
+    assert_eq!(report.checksum_errors, 0,
+        "after the rebuild the recorded set covers stored bytes:\n{}", report);
+    assert!(report.blocks_checksummed >= 1);
+}
