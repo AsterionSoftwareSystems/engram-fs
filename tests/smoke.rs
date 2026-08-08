@@ -3712,7 +3712,6 @@ fn smoke_ai_a_locked_volume_is_named_and_repair_refuses() {
 #[test]
 fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
     use engram_fs::block::zero_block;
-    use engram_fs::crypto::Keybag;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_aj.img");

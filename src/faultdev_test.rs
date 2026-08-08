@@ -60,20 +60,6 @@ fn stage_a_change(dev: &mut BlockDevice, alloc: &mut Allocator, sb: &mut Superbl
     sb.checksum_tree_root = alloc.checksum_tree_root();
 }
 
-/// How many physical writes a full commit takes, measured without any fault.
-/// Every "interrupt it in the middle" test needs this number first.
-fn writes_in_a_commit(name: &str) -> u64 {
-    let fx = fixture(name);
-    let (mut dev, mut alloc, mut sb) = open(&fx.path);
-    stage_a_change(&mut dev, &mut alloc, &mut sb, 1);
-    // Hold the injector across the measurement: the counter is global and the
-    // harness runs tests in parallel.
-    let _measuring = Armed::measuring();
-    reset_counter();
-    checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
-    writes_seen()
-}
-
 // ── The injector itself ─────────────────────────────────────────────
 
 /// If the harness does not actually break anything, every test below is
