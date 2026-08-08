@@ -8,7 +8,6 @@ use tempfile::TempDir;
 use engram_fs::allocator::Allocator;
 use engram_fs::block::BlockDevice;
 use engram_fs::checkpoint::FIRST_DATA_BLOCK;
-use engram_fs::crypto::Keybag;
 use engram_fs::fsck;
 use engram_fs::inode::{InodeType, ROOT_INODE};
 use engram_fs::omap::{ObjectMap, OID_FIRST};
@@ -990,7 +989,6 @@ fn smoke_j_multi_volume_full_lifecycle() {
 
 #[test]
 fn smoke_k_encryption() {
-    use engram_fs::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_k.img");
@@ -1143,15 +1141,24 @@ fn smoke_k_encryption() {
 
         let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
-        // Read and rekey the keybag.
-        let mut kb_block = zero_block();
-        dev.read_block_plain(record.keybag_block, &mut kb_block).unwrap();
-        let keybag = Keybag::from_block(&kb_block).unwrap();
-        let new_keybag = keybag.rekey(passphrase, new_passphrase).unwrap();
+        // Read and rekey the keybag. mkfs --encrypt is on the v2 hierarchy:
+        // refill the slot under the new passphrase and write BOTH copies —
+        // writing only the primary would leave the mirror opening the volume
+        // with the old passphrase.
+        let mut vkb = engram_fs::fuse_fs::read_volume_keybag(
+            &dev, record.keybag_block, record.vkb_mirror).unwrap();
+        let (slot_idx, vek) = vkb.unlock(passphrase).unwrap();
+        vkb.set_generation(vkb.generation() + 1);
+        let uuid = vkb.volume_uuid;
+        vkb.slots_mut()[slot_idx]
+            .fill(&uuid, &vek, new_passphrase,
+                engram_fs::crypto::SLOT_KIND_PASSPHRASE, b"", 0)
+            .unwrap();
 
-        // Write new keybag.
-        let new_kb_data = new_keybag.to_block();
+        // Write new keybag to both blocks.
+        let new_kb_data = vkb.to_block();
         dev.write_block_plain(record.keybag_block, &new_kb_data).unwrap();
+        dev.write_block_plain(record.vkb_mirror, &new_kb_data).unwrap();
 
         // Checkpoint.
         alloc.flush(&mut dev).unwrap();
@@ -2751,6 +2758,30 @@ fn polarity_census(
     out
 }
 
+/// The VEK a census needs, from whichever keybag generation the image
+/// carries: v2 images (`encryption_mode` >= 3) parse the `VolumeKeybag` at
+/// `record.keybag_block` with mirror fallback, v1 images parse the single
+/// `Keybag` there. Either way the keybag lives below `encrypt_start` and is
+/// plaintext by construction, so no key has to be installed to read it —
+/// which is why the census takes its VEK here rather than from
+/// `unlock_volume` (volume-wide mode installs the key on the device and
+/// hands back None).
+fn vek_for_census(
+    dev: &BlockDevice,
+    record: &engram_fs::volume::VolumeRecord,
+    passphrase: &[u8],
+) -> engram_fs::crypto::Vek {
+    if record.encryption_mode >= 3 {
+        engram_fs::fuse_fs::read_volume_keybag(dev, record.keybag_block, record.vkb_mirror)
+            .unwrap()
+            .unlock(passphrase).unwrap().1
+    } else {
+        let mut kb = engram_fs::block::zero_block();
+        dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
+        engram_fs::crypto::Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap()
+    }
+}
+
 /// The census must not invent polarity where there is no encryption: on an
 /// unencrypted image every node is plaintext by definition, so a census that
 /// ever reports Ciphertext there is reporting its own noise.
@@ -2991,11 +3022,8 @@ fn smoke_ac_encrypted_cold_container_read() {
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         // `unlock_volume` installs the key on the device and hands back None
-        // for volume-wide mode, so the census takes the VEK from the keybag —
-        // which lives below encrypt_start and is plaintext by construction.
-        let mut kb = engram_fs::block::zero_block();
-        dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
-        let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
+        // for volume-wide mode, so the census takes the VEK from the keybag.
+        let vek = vek_for_census(&dev, &record, passphrase);
         assert!(!record.encrypted || record.encryption_mode != 2,
             "this fixture needs volume-wide encryption, not per-file");
         (sb.volume_catalog_root, sb.container_omap_root, record.keybag_block + 1, vek)
@@ -3119,7 +3147,6 @@ fn smoke_ad_volume_data_never_lands_plaintext() {
 // baseline lives in another commit, not in this file.
 #[test]
 fn h22_compat_gate_prints_the_class_partition() {
-    use engram_fs::crypto::Keybag;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("gate.img");
@@ -3186,9 +3213,7 @@ fn h22_compat_gate_prints_the_class_partition() {
     let mut dev = BlockDevice::open(&path).unwrap();
     let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-    let mut kb = engram_fs::block::zero_block();
-    dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
-    let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
+    let vek = vek_for_census(&dev, &record, passphrase);
     let encrypt_start = record.keybag_block + 1;
 
     let census = polarity_census(&dev, &vek, encrypt_start, sb.block_count);
@@ -3215,7 +3240,6 @@ fn h22_compat_gate_prints_the_class_partition() {
 #[test]
 fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
     use engram_fs::block::zero_block;
-    use engram_fs::crypto::Keybag;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ae.img");
@@ -3269,9 +3293,7 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let mut kb = zero_block();
-        dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
-        let vek = Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap();
+        let vek = vek_for_census(&dev, &record, passphrase);
 
         let co = engram_fs::fuse_fs::load_container_omap(&sb);
         node_addr = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
@@ -3806,4 +3828,956 @@ fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
     assert_eq!(report.checksum_errors, 0,
         "after the rebuild the recorded set covers stored bytes:\n{}", report);
     assert!(report.blocks_checksummed >= 1);
+}
+
+// ── Smoke AK: the v2 hierarchy round-trips, and every write is declared ──
+//
+// mkfs now emits the v2 per-volume key hierarchy (mode 3): a VolumeKeybag
+// pair located by the volume record, a ContainerKeybag pair located by the
+// superblock, and a CKB entry that receipts the VKB. This is the contract
+// test for that layout: the structures must agree with each other, data
+// must survive a cold reopen, a wrong passphrase must be refused, and no
+// write on the way may go out through a slot nobody declared
+// (`undeclared_writes == 0` — the stage-4 gate).
+#[test]
+fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ak.img");
+    let passphrase = b"v2-hierarchy-round-trip-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+
+    // The mkfs layout contract: mode 3, a CKB locator in the superblock, a
+    // volume UUID on the record — and the CKB entry must agree with the VKB
+    // it points at, on every field either side records.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        assert_eq!(record.encryption_mode, 3, "mkfs must emit a v2 volume");
+        assert_ne!(sb.ckb_block, 0, "the superblock must locate a container keybag");
+        assert_ne!(record.volume_uuid, [0; 16], "a v2 volume must carry a volume UUID");
+
+        let vkb = engram_fs::fuse_fs::read_volume_keybag(
+            &dev, record.keybag_block, record.vkb_mirror).unwrap();
+        let ckb = engram_fs::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
+        let (_, entry) = ckb.find(&record.volume_uuid)
+            .expect("the CKB must carry an entry for the root volume");
+        assert_eq!(entry.vkb_block, record.keybag_block);
+        assert_eq!(entry.vkb_mirror, record.vkb_mirror);
+        assert_eq!(entry.vek_id, vkb.vek_id);
+        assert_eq!(entry.vkb_generation, vkb.generation());
+    }
+
+    // Write a file and commit, recording checksums for its data blocks so
+    // the keyless sweep below has something to verify.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"v2 hierarchy round trip").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "roundtrip.txt", f.id, InodeType::File).unwrap();
+
+        // Recorded checksums cover the STORED bytes (ciphertext here), which
+        // is exactly what lets them verify with no key installed.
+        let inode = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+        for addr in inode.all_block_addrs() {
+            let mut stored = engram_fs::block::zero_block();
+            dev.read_block_stored(addr, &mut stored).unwrap();
+            alloc.record_checksum(addr, engram_fs::checksum::crc32c(&stored));
+        }
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        // The zero census: with a real key slot registered, not one write
+        // went out undeclared.
+        assert_eq!(dev.undeclared_writes(), 0,
+            "every write on an encrypted image must carry a declared owner");
+    }
+
+    // Cold reopen: unlock, read back byte-identical.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let vol = Volume::open(record, 0);
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        let entry = entries.iter().find(|e| e.name == "roundtrip.txt")
+            .expect("roundtrip.txt not found after cold reopen");
+        let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0, 23).unwrap();
+        assert_eq!(&data, b"v2 hierarchy round trip", "file data must survive a cold reopen");
+    }
+
+    // Wrong passphrase refused.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let result = engram_fs::fuse_fs::unlock_volume(&dev, &record, b"wrong-passphrase");
+        assert!(result.is_err(), "wrong passphrase must fail to unlock");
+    }
+
+    // Keyless verification: the recorded-checksum sweep is what scrub can
+    // prove about an image nobody unlocked (smoke_aj's convention — fsck and
+    // the tree-walking scrub refuse a locked mode-3 volume by design).
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(
+            &mut BlockDevice::open(&path).unwrap()).unwrap();
+        let report = fsck::scrub_recorded_checksums(&dev, &sb);
+        assert!(report.is_clean(), "the keyless sweep must be CLEAN:\n{}", report);
+        assert!(report.blocks_checksummed >= 1,
+            "the sweep must have verified the file's recorded blocks");
+    }
+
+    // fsck with the passphrase: CLEAN, CKB audit included (FINDING 5).
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE AK: fsck must be CLEAN with passphrase:\n{}", report);
+    }
+}
+
+// ── Smoke AL: a crash during migrate leaves a valid v1 image (FINDING 1) ──
+//
+// run_migrate's crash safety rests on one rule: the v1 keybag block is never
+// overwritten and never freed before the commit — the v2 hierarchy is
+// written to four FRESH blocks, and the single commit that flips the record
+// and the superblock locator is the only point of no return. A crash after
+// those writes but before that commit must leave a valid v1 image.
+// run_migrate lives in the binary, so this forges a v1 image by hand (mkfs
+// now emits v2 and cannot make one) and replicates migrate's write sequence
+// up to — but not including — the commit.
+#[test]
+fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
+    use engram_fs::block::zero_block;
+    use engram_fs::crypto::{Keybag, VolumeKeybag, ContainerKeybag, CkbEntry,
+                            SLOT_KIND_PASSPHRASE, vek_id};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_al.img");
+    let passphrase = b"crash-during-migrate-42";
+    let blocks = 3000u64;
+
+    // ── Forge the v1 image: what pre-8l mkfs_encrypted wrote, step for
+    // step — a v1 Keybag in one block, the volume record in the v1 shape,
+    // and no CKB locator in the superblock.
+    let keybag_block;
+    {
+        let mut dev = BlockDevice::create(&path, blocks).unwrap();
+        let bitmap_start = FIRST_DATA_BLOCK;
+        let bitmap_blocks = engram_fs::bitmap::bitmap_blocks_needed(blocks);
+        let cib_start = bitmap_start + bitmap_blocks;
+        let cib_blocks = engram_fs::spaceherd::cib_blocks_needed(blocks);
+        let cab_blks = engram_fs::spaceherd::cab_blocks_needed(cib_blocks);
+        let cab_start_addr = if cab_blks > 0 { cib_start + cib_blocks } else { 0 };
+        let refcount_start = cib_start + cib_blocks + cab_blks;
+        let refcount_blocks = engram_fs::allocator::refcount_blocks_needed(blocks);
+        let metadata_blocks =
+            FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + cab_blks + refcount_blocks;
+
+        let mut alloc = Allocator::new(bitmap_start, refcount_start, blocks, cib_start);
+        for addr in 0..metadata_blocks { alloc.reserve(addr).unwrap(); }
+        if cab_blks > 0 { alloc.setup_cab(cab_start_addr, cab_blks); }
+
+        // v1 keybag: one credential, one block, written before the VEK is
+        // installed so it lands in the clear.
+        let (keybag, vek) = Keybag::create(passphrase).unwrap();
+        keybag_block = alloc.alloc().unwrap();
+        dev.write_block_plain(keybag_block, &keybag.to_block()).unwrap();
+        dev.set_encryption_key(vek, keybag_block + 1);
+
+        let mut vol_omap = ObjectMap::new(OID_FIRST);
+        let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut vol_omap,
+            1, "root", 0, 0).unwrap();
+        vol.sync_record();
+        vol_omap.flush(&mut dev, &mut alloc).unwrap();
+        vol.record.omap_root = vol_omap.root();
+        vol.record.next_oid = vol_omap.next_oid();
+        vol.record.encrypted = true;
+        vol.record.keybag_block = keybag_block;
+        // The v1 shape: volume-wide v1, no volume UUID, no keybag mirror.
+        vol.record.encryption_mode = 1;
+        vol.record.volume_uuid = [0; 16];
+        vol.record.vkb_mirror = 0;
+
+        dev.sync().unwrap();
+        let mut container_omap = ObjectMap::new(OID_FIRST).plain();
+        let mut catalog = engram_fs::volume::VolumeCatalog::new();
+        catalog.insert(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+
+        let mut sb = Superblock::new(blocks, bitmap_start, bitmap_blocks,
+            refcount_start, refcount_blocks);
+        sb.volume_root = vol.inode_tree_root();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.used_blocks();
+        sb.omap_root = vol_omap.root();
+        sb.next_oid = vol_omap.next_oid();
+        sb.volume_catalog_root = catalog.root();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.cib_start = cib_start;
+        sb.cib_block_count = cib_blocks;
+        sb.cab_start = cab_start_addr;
+        sb.cab_block_count = cab_blks;
+        // No ckb_*: a v1 superblock has no container keybag locator.
+
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // Give the volume content, then snapshot the v1 keybag's bytes —
+    // FINDING 1 is the claim that migrate never touches this block before
+    // the commit.
+    let v1_keybag_bytes;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        assert_eq!(record.encryption_mode, 1, "fixture: this must be a v1 volume");
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id,
+            b"data written under the v1 keybag").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "migrate-me.txt", f.id, InodeType::File).unwrap();
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        let mut kb = zero_block();
+        dev.read_block_raw(keybag_block, &mut kb).unwrap();
+        v1_keybag_bytes = kb;
+    }
+
+    // ── The crash. run_migrate's write sequence, faithfully: prove the
+    // passphrase against the v1 keybag FIRST, build the v2 hierarchy around
+    // the SAME VEK, write it to four FRESH blocks, sync — and stop, before
+    // the catalog update and checkpoint commit that would flip the image.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+
+        let mut kb_block = zero_block();
+        dev.read_block_plain(keybag_block, &mut kb_block).unwrap();
+        let vek = Keybag::from_block(&kb_block).unwrap().unlock(passphrase).unwrap();
+
+        // A fixed UUID: this hierarchy is abandoned at the crash, so a
+        // random one buys the fixture nothing.
+        let volume_uuid = [0x42u8; 16];
+        let mut vkb = VolumeKeybag::new(volume_uuid);
+        vkb.slots_mut()[0]
+            .fill(&volume_uuid, &vek, passphrase, SLOT_KIND_PASSPHRASE, b"", 0).unwrap();
+        vkb.vek_id = vek_id(&volume_uuid, &vek);
+        vkb.set_generation(1);
+
+        // Four FRESH blocks — the v1 keybag block is never reused.
+        let vkb_block = alloc.alloc().unwrap();
+        let vkb_mirror = alloc.alloc().unwrap();
+        let ckb_block = alloc.alloc().unwrap();
+        let ckb_mirror = alloc.alloc().unwrap();
+        assert!([vkb_block, vkb_mirror, ckb_block, ckb_mirror].iter()
+            .all(|&a| a != keybag_block));
+
+        let vkb_data = vkb.to_block();
+        dev.write_block_plain(vkb_block, &vkb_data).unwrap();
+        dev.write_block_plain(vkb_mirror, &vkb_data).unwrap();
+
+        let mut ckb = ContainerKeybag::new();
+        ckb.set_generation(1);
+        ckb.upsert(CkbEntry {
+            volume_uuid,
+            vkb_block,
+            vkb_mirror,
+            vkb_generation: vkb.generation(),
+            vek_id: vkb.vek_id,
+            flags: 0,
+        });
+        let ckb_data = ckb.to_block();
+        dev.write_block_plain(ckb_block, &ckb_data).unwrap();
+        dev.write_block_plain(ckb_mirror, &ckb_data).unwrap();
+        dev.sync().unwrap();
+        // CRASH HERE: no catalog.update, no checkpoint_commit.
+    }
+
+    // ── The crash state must be a valid v1 image.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    assert_eq!(sb.ckb_block, 0, "the committed superblock must still have no CKB");
+    let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    assert_eq!(record.encryption_mode, 1, "the committed record must still be v1");
+    assert_eq!(record.keybag_block, keybag_block);
+    assert_eq!(record.volume_uuid, [0; 16]);
+    assert_eq!(record.vkb_mirror, 0);
+
+    // FINDING 1 proper: the v1 keybag block is byte-identical.
+    let mut kb = zero_block();
+    dev.read_block_raw(keybag_block, &mut kb).unwrap();
+    assert!(kb == v1_keybag_bytes,
+        "migrate must never touch the v1 keybag block before the commit");
+
+    // It still unlocks with the original passphrase, and the data reads.
+    engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+    let vol = Volume::open(record, 0);
+    let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+    let entry = entries.iter().find(|e| e.name == "migrate-me.txt")
+        .expect("migrate-me.txt must survive the crashed migrate");
+    let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0, 33).unwrap();
+    assert_eq!(&data, b"data written under the v1 keybag");
+
+    // fsck: CLEAN, or at worst reclaimable orphans — the four fresh blocks
+    // were written but never committed, and allocated-but-unreachable is the
+    // designed outcome of this crash. Anything worse (a complaint about the
+    // v1 keybag, or about data) is a regression.
+    let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    if !report.is_clean() {
+        for f in &report.findings {
+            assert!(f.category == "bitmap" && f.message.contains("unreachable (orphan)"),
+                "crash-before-commit may only leave reclaimable orphans, got:\n{}", report);
+        }
+    }
+}
+
+// ── Smoke AM: a torn VKB primary falls back to the mirror (FINDING 2) ────
+//
+// Every v2 consumer reads the keybag through `read_volume_keybag`, which
+// tries the mirror when the primary does not parse — a torn write takes out
+// one copy, not the volume. Wrecking the primary wholesale covers both
+// in-block copies (offsets 0 and 2048) at once.
+#[test]
+fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
+    use engram_fs::block::zero_block;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_am.img");
+    let passphrase = b"torn-vkb-primary-42";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+
+    // A file to read back through the mirror unlock.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id,
+            b"readable through the mirror").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "mirror.txt", f.id, InodeType::File).unwrap();
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // Wreck the primary: garbage over the whole block takes out both
+    // in-block copies at once.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let garbage = [0xA5u8; engram_fs::block::BLOCK_SIZE];
+        dev.write_block_plain(record.keybag_block, &garbage).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // Cold reopen: the primary must not parse, the unlock must succeed
+    // anyway — through the mirror — and the file must read byte-identical.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+
+        let mut primary = zero_block();
+        dev.read_block_raw(record.keybag_block, &mut primary).unwrap();
+        assert!(engram_fs::crypto::VolumeKeybag::from_block(&primary).is_err(),
+            "fixture: the wrecked primary must not parse as a keybag");
+
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase)
+            .expect("unlock must fall back to the VKB mirror");
+
+        let vol = Volume::open(record, 0);
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        let entry = entries.iter().find(|e| e.name == "mirror.txt")
+            .expect("mirror.txt not found");
+        let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0, 27).unwrap();
+        assert_eq!(&data, b"readable through the mirror");
+    }
+}
+
+// ── Smoke AN: rekey revokes the old passphrase on BOTH copies (FINDING 3) ─
+//
+// A v2 rekey refills the slot under the new passphrase and writes BOTH
+// keybag blocks — writing only the primary would leave the stale mirror
+// opening the volume with the revoked passphrase — and advances the CKB
+// entry's vkb_generation watermark so a rolled-back older VKB is
+// recognisable. The VEK itself never changes, so no data block moves.
+// The rekey goes through the REAL ctl path (`key rekey` dispatch): the
+// revocation guarantee lives in ctl::key::write_vkb_pair, and an inline
+// re-implementation would keep passing even if that path regressed.
+#[test]
+fn smoke_an_rekey_revokes_the_old_passphrase_on_both_copies() {
+    use engram_fs::block::zero_block;
+    use engram_fs::crypto::VolumeKeybag;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_an.img");
+    let old_passphrase = b"old-passphrase-42";
+    let new_passphrase = b"new-passphrase-99";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
+
+    // Rekey old → new through the real ctl command (both VKB copies, then
+    // the CKB watermark, barrier, commit — ctl::key::write_vkb_pair).
+    ctl_key_rekey(&dir, &path, old_passphrase, new_passphrase);
+
+    // New passphrase unlocks.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase)
+            .expect("new passphrase must unlock after rekey");
+    }
+
+    // Old passphrase fails: through the front door, and against each VKB
+    // copy parsed separately — the mirror must not keep the old wrap.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        assert!(engram_fs::fuse_fs::unlock_volume(&dev, &record, old_passphrase).is_err(),
+            "old passphrase must fail after rekey");
+
+        for which in [record.keybag_block, record.vkb_mirror] {
+            let mut block = zero_block();
+            dev.read_block_raw(which, &mut block).unwrap();
+            let copy = VolumeKeybag::from_block(&block)
+                .expect("both VKB copies must parse after rekey");
+            assert!(copy.unlock(old_passphrase).is_err(),
+                "old passphrase must fail against the VKB copy at block {}", which);
+        }
+    }
+
+    // The CKB watermark advanced to the VKB's new generation.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let vkb = engram_fs::fuse_fs::read_volume_keybag(
+            &dev, record.keybag_block, record.vkb_mirror).unwrap();
+        assert_eq!(vkb.generation(), 2, "rekey bumps the VKB generation");
+        let ckb = engram_fs::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
+        let entry = ckb.find(&record.volume_uuid).unwrap().1;
+        assert_eq!(entry.vkb_generation, vkb.generation(),
+            "the CKB watermark must track the VKB generation");
+    }
+}
+
+
+// ── shared helper: drive the real `key rekey` ctl path ───────────────
+//
+// smoke_an/ao rekey through ctl::key::dispatch rather than an inline copy of
+// the write sequence: the revocation and watermark guarantees live in
+// ctl::key::write_vkb_pair, and an inline re-implementation would keep
+// passing even if that path regressed.
+fn ctl_key_rekey(dir: &TempDir, path: &std::path::Path, old: &[u8], new: &[u8]) {
+    use engram_fs::ctl::args::{Ctx, Flags, Format, Invocation};
+
+    let old_file = dir.path().join("old.pass");
+    let new_file = dir.path().join("new.pass");
+    std::fs::write(&old_file, old).unwrap();
+    std::fs::write(&new_file, new).unwrap();
+    let mut ctx = Ctx::new("key rekey", Format::Json);
+    ctx.yes = true;
+    let inv = Invocation::new(
+        "key", "rekey",
+        vec![path.to_string_lossy().into_owned()],
+        Flags::from_pairs(vec![
+            ("old-passphrase-file".to_string(),
+             Some(old_file.to_string_lossy().into_owned())),
+            ("passphrase-file".to_string(),
+             Some(new_file.to_string_lossy().into_owned())),
+        ]),
+    ).expect("key rekey is a registered command");
+    engram_fs::ctl::key::dispatch(&ctx, &inv).expect("rekey must succeed");
+}
+
+// ── Smoke AO: a rolled-back VKB is refused by the CKB watermark ──────
+//
+// The CKB entry's vkb_generation is a rollback watermark: a VKB older than
+// it was rolled back (old backup restored, writes lost), and the passphrase
+// it still honours is a revoked one. Roll the VKB blocks back to pre-rekey
+// bytes after a rekey and NEITHER passphrase may open the volume — the old
+// one is revoked, the new one's slot was rewrapped away with the rollback —
+// and the refusal must be the watermark error, not a generic wrong-pass.
+#[test]
+fn smoke_ao_a_rolled_back_keybag_is_refused_by_the_watermark() {
+    use engram_fs::block::zero_block;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ao.img");
+    let old_passphrase = b"old-passphrase-42";
+    let new_passphrase = b"new-passphrase-99";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
+
+    // Snapshot the pre-rekey VKB blocks, raw.
+    let keybag_block;
+    let vkb_mirror;
+    let pre_rekey_primary;
+    let pre_rekey_mirror;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        keybag_block = record.keybag_block;
+        vkb_mirror = record.vkb_mirror;
+        let mut primary = zero_block();
+        let mut mirror = zero_block();
+        dev.read_block_raw(keybag_block, &mut primary).unwrap();
+        dev.read_block_raw(vkb_mirror, &mut mirror).unwrap();
+        pre_rekey_primary = primary;
+        pre_rekey_mirror = mirror;
+    }
+
+    // Rekey gen 1 → 2 through the real ctl path; the watermark advances.
+    ctl_key_rekey(&dir, &path, old_passphrase, new_passphrase);
+
+    // The rollback: write the pre-rekey bytes back over both VKB blocks.
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        dev.write_block_plain(keybag_block, &pre_rekey_primary).unwrap();
+        dev.write_block_plain(vkb_mirror, &pre_rekey_mirror).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // Both passphrases must now fail with the WATERMARK error: the keybag is
+    // generation 1, the CKB records generation 2. The old passphrase would
+    // unwrap this keybag fine — that is exactly what the watermark exists to
+    // refuse — and the new passphrase's wrap went away with the rollback, so
+    // the volume stays closed (fail-closed) until the newer keybag is
+    // restored.
+    for (which, pass) in [("old", old_passphrase), ("new", new_passphrase)] {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let err = engram_fs::fuse_fs::unlock_volume(&dev, &record, pass)
+            .expect_err("a rolled-back keybag must not unlock");
+        assert!(err.contains("rolled back"),
+            "{} passphrase must hit the watermark refusal, got: {}", which, err);
+        assert!(!err.starts_with("unlock keybag"),
+            "the watermark refusal must not masquerade as a wrong passphrase: {}", err);
+    }
+}
+
+// ── Smoke AP: highest generation wins ACROSS keybag blocks ────────────
+//
+// A rekey crash can persist any subset of the keybag blocks, leaving primary
+// and mirror a generation apart. `read_volume_keybag` must return the HIGHER
+// generation when both parse — first-valid-wins would resurrect the older
+// keybag whenever the primary survived. Craft exactly that state: primary at
+// gen 1, mirror at gen 2, watermark at 2.
+#[test]
+fn smoke_ap_read_volume_keybag_picks_the_higher_generation_across_blocks() {
+    use engram_fs::crypto::{SLOT_KIND_PASSPHRASE, vek_id};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_ap.img");
+    let old_passphrase = b"old-passphrase-42";
+    let new_passphrase = b"new-passphrase-99";
+    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
+
+    // The torn state: rekey to gen 2 but write the new keybag to the MIRROR
+    // ONLY; the primary keeps gen 1. The CKB watermark advances to 2, as it
+    // would have before the crash.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+
+        let mut vkb = engram_fs::fuse_fs::read_volume_keybag(
+            &dev, record.keybag_block, record.vkb_mirror).unwrap();
+        assert_eq!(vkb.generation(), 1, "mkfs emits generation 1");
+        let (slot_idx, vek) = vkb.unlock(old_passphrase).unwrap();
+        vkb.set_generation(2);
+        let uuid = vkb.volume_uuid;
+        vkb.slots_mut()[slot_idx]
+            .fill(&uuid, &vek, new_passphrase, SLOT_KIND_PASSPHRASE, b"", 0).unwrap();
+        let vkb_data = vkb.to_block();
+        dev.write_block_plain(record.vkb_mirror, &vkb_data).unwrap();
+
+        let mut ckb = engram_fs::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
+        let mut entry = ckb.find(&record.volume_uuid)
+            .expect("the CKB must carry the root volume's entry").1.clone();
+        entry.vkb_generation = vkb.generation();
+        entry.vek_id = vek_id(&record.volume_uuid, &vek);
+        ckb.upsert(entry);
+        ckb.set_generation(ckb.generation() + 1);
+        let ckb_data = ckb.to_block();
+        dev.write_block_plain(sb.ckb_block, &ckb_data).unwrap();
+        dev.write_block_plain(sb.ckb_mirror, &ckb_data).unwrap();
+        sb.ckb_generation = ckb.generation();
+        sb.ckb_crc32c = engram_fs::checksum::crc32c(&ckb_data);
+
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // Both blocks parse. The reader must pick gen 2: the NEW passphrase
+    // opens the volume, the OLD one — which would unwrap the surviving gen-1
+    // primary fine — is never given the chance.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let vkb = engram_fs::fuse_fs::read_volume_keybag(
+            &dev, record.keybag_block, record.vkb_mirror).unwrap();
+        assert_eq!(vkb.generation(), 2,
+            "the gen-2 mirror must beat the gen-1 primary");
+
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase)
+            .expect("the newer keybag's passphrase must unlock");
+        let err = engram_fs::fuse_fs::unlock_volume(&dev, &record, old_passphrase)
+            .expect_err("the older keybag's passphrase must not be resurrected");
+        assert!(err.starts_with("unlock keybag"),
+            "gen 2 simply does not wrap the old passphrase: {}", err);
+    }
+}
+
+// ── Smoke AQ: a migrated v2 volume writes below its keybag block ──────
+//
+// run_migrate allocates the VKB from the free pool, so the v2 encryption
+// boundary must come from the CONTAINER LAYOUT (`container_data_frontier`),
+// not from `keybag_block + 1`: the old rule moved the boundary above blocks
+// that already hold volume data, and debug builds tripped the
+// fixed-plaintext-region cross-check on ordinary writes. This replicates a
+// FULL migrate on a hand-forged v1 image (smoke_al's technique, but through
+// catalog.update + checkpoint_commit, and freeing the old keybag block like
+// run_migrate does), then unlocks and writes — ideally reusing the freed old
+// keybag block, which sits below the migrated VKB — and reads back
+// byte-identical. Under a debug build the cross-check fires on any
+// mis-bounded write, so reaching fsck CLEAN is the assertion.
+#[test]
+fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
+    use engram_fs::block::zero_block;
+    use engram_fs::crypto::{Keybag, VolumeKeybag, ContainerKeybag, CkbEntry,
+                            SLOT_KIND_PASSPHRASE, vek_id};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_aq.img");
+    let passphrase = b"full-migrate-frontier-42";
+    let blocks = 3000u64;
+
+    // ── Forge the v1 image, exactly as smoke_al does.
+    let keybag_block;
+    let metadata_blocks;
+    {
+        let mut dev = BlockDevice::create(&path, blocks).unwrap();
+        let bitmap_start = FIRST_DATA_BLOCK;
+        let bitmap_blocks = engram_fs::bitmap::bitmap_blocks_needed(blocks);
+        let cib_start = bitmap_start + bitmap_blocks;
+        let cib_blocks = engram_fs::spaceherd::cib_blocks_needed(blocks);
+        let cab_blks = engram_fs::spaceherd::cab_blocks_needed(cib_blocks);
+        let cab_start_addr = if cab_blks > 0 { cib_start + cib_blocks } else { 0 };
+        let refcount_start = cib_start + cib_blocks + cab_blks;
+        let refcount_blocks = engram_fs::allocator::refcount_blocks_needed(blocks);
+        metadata_blocks =
+            FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + cab_blks + refcount_blocks;
+
+        let mut alloc = Allocator::new(bitmap_start, refcount_start, blocks, cib_start);
+        for addr in 0..metadata_blocks { alloc.reserve(addr).unwrap(); }
+        if cab_blks > 0 { alloc.setup_cab(cab_start_addr, cab_blks); }
+
+        let (keybag, vek) = Keybag::create(passphrase).unwrap();
+        keybag_block = alloc.alloc().unwrap();
+        dev.write_block_plain(keybag_block, &keybag.to_block()).unwrap();
+        dev.set_encryption_key(vek, keybag_block + 1);
+
+        let mut vol_omap = ObjectMap::new(OID_FIRST);
+        let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut vol_omap,
+            1, "root", 0, 0).unwrap();
+        vol.sync_record();
+        vol_omap.flush(&mut dev, &mut alloc).unwrap();
+        vol.record.omap_root = vol_omap.root();
+        vol.record.next_oid = vol_omap.next_oid();
+        vol.record.encrypted = true;
+        vol.record.keybag_block = keybag_block;
+        vol.record.encryption_mode = 1;
+        vol.record.volume_uuid = [0; 16];
+        vol.record.vkb_mirror = 0;
+
+        dev.sync().unwrap();
+        let mut container_omap = ObjectMap::new(OID_FIRST).plain();
+        let mut catalog = engram_fs::volume::VolumeCatalog::new();
+        catalog.insert(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+
+        let mut sb = Superblock::new(blocks, bitmap_start, bitmap_blocks,
+            refcount_start, refcount_blocks);
+        sb.volume_root = vol.inode_tree_root();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.used_blocks();
+        sb.omap_root = vol_omap.root();
+        sb.next_oid = vol_omap.next_oid();
+        sb.volume_catalog_root = catalog.root();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.cib_start = cib_start;
+        sb.cib_block_count = cib_blocks;
+        sb.cab_start = cab_start_addr;
+        sb.cab_block_count = cab_blks;
+
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // The frontier contract this test pins: the layout-derived frontier is
+    // exactly the reserved metadata region, and no pool block sits below it.
+    // The identity `keybag_block == metadata_blocks` is stronger and
+    // LAYOUT-DEPENDENT: it holds because this fixture is single-chunk (3000
+    // blocks ≤ 32768), so the v1 keybag is the first pool allocation and
+    // lands exactly AT the frontier; on multi-chunk images `best_chunk` can
+    // place it higher and only the "not below" invariant carries.
+    assert_eq!(engram_fs::fuse_fs::container_data_frontier(blocks), metadata_blocks,
+        "the frontier is the end of the fixed container-metadata region");
+    assert_eq!(keybag_block, metadata_blocks,
+        "single-chunk fixture: the v1 keybag is the first pool block, AT the frontier");
+
+    // ── The FULL migrate: run_migrate's sequence through the commit,
+    // including the release of the old v1 keybag block.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+
+        let mut kb_block = zero_block();
+        dev.read_block_plain(keybag_block, &mut kb_block).unwrap();
+        let vek = Keybag::from_block(&kb_block).unwrap().unlock(passphrase).unwrap();
+
+        let volume_uuid = [0x42u8; 16];
+        let mut vkb = VolumeKeybag::new(volume_uuid);
+        vkb.slots_mut()[0]
+            .fill(&volume_uuid, &vek, passphrase, SLOT_KIND_PASSPHRASE, b"", 0).unwrap();
+        vkb.vek_id = vek_id(&volume_uuid, &vek);
+        vkb.set_generation(1);
+
+        let vkb_block = alloc.alloc().unwrap();
+        let vkb_mirror = alloc.alloc().unwrap();
+        let ckb_block = alloc.alloc().unwrap();
+        let ckb_mirror = alloc.alloc().unwrap();
+        assert!(vkb_block > keybag_block,
+            "the migrated VKB lives ABOVE the freed v1 keybag block — \
+             that gap is what the old boundary rule got wrong");
+
+        let vkb_data = vkb.to_block();
+        dev.write_block_plain(vkb_block, &vkb_data).unwrap();
+        dev.write_block_plain(vkb_mirror, &vkb_data).unwrap();
+
+        let mut ckb = ContainerKeybag::new();
+        ckb.set_generation(1);
+        ckb.upsert(CkbEntry {
+            volume_uuid,
+            vkb_block,
+            vkb_mirror,
+            vkb_generation: vkb.generation(),
+            vek_id: vkb.vek_id,
+            flags: 0,
+        });
+        let ckb_data = ckb.to_block();
+        dev.write_block_plain(ckb_block, &ckb_data).unwrap();
+        dev.write_block_plain(ckb_mirror, &ckb_data).unwrap();
+        dev.sync().unwrap();
+
+        // Point of no return: record flip + superblock locator, one commit.
+        let mut updated = record.clone();
+        updated.encryption_mode = 3;
+        updated.volume_uuid = volume_uuid;
+        updated.keybag_block = vkb_block;
+        updated.vkb_mirror = vkb_mirror;
+
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &updated).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.volume_catalog_root = catalog.root();
+        sb.ckb_block = ckb_block;
+        sb.ckb_mirror = ckb_mirror;
+        sb.ckb_generation = ckb.generation();
+        sb.ckb_crc32c = engram_fs::checksum::crc32c(&ckb_data);
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        // Janitorial: release the old v1 keybag block into the data pool.
+        alloc.unref_block(keybag_block).unwrap();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // ── Unlock the migrated volume and WRITE: a file large enough that the
+    // allocator reuses low pool blocks — the freed old keybag block among
+    // them. Every one of those blocks is below the migrated VKB; the old
+    // `keybag_block + 1` boundary would have debug-asserted on the flush.
+    let payload: Vec<u8> = (0..512 * engram_fs::block::BLOCK_SIZE)
+        .map(|i| (i % 251) as u8).collect();
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        assert_eq!(record.encryption_mode, 3, "the migrate commit flipped the record");
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &payload).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "low-blocks.bin", f.id, InodeType::File).unwrap();
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+
+        // The deterministic form of the same check: the freed old v1 keybag
+        // block is pool-eligible now, so a volume-class write may land on it
+        // at any time. Aim one there directly. It sits BELOW the migrated
+        // VKB, so a boundary derived from `keybag_block + 1` debug-asserts
+        // on this flush; the layout frontier does not (the block is AT it).
+        let mut low = zero_block();
+        low[..16].copy_from_slice(b"low pool block!!");
+        dev.write_block(keybag_block, &low).unwrap();
+        dev.sync().unwrap();
+
+        assert_eq!(dev.undeclared_writes(), 0,
+            "every write on an encrypted image must carry a declared owner");
+    }
+
+    // ── Cold reopen: unlock, read back byte-identical, fsck CLEAN.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+
+        let vol = Volume::open(record, 0);
+        let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
+        let entry = entries.iter().find(|e| e.name == "low-blocks.bin")
+            .expect("low-blocks.bin not found after cold reopen");
+        let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0,
+            payload.len() as u64).unwrap();
+        assert_eq!(data, payload, "file data must read back byte-identical");
+
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert!(report.is_clean(), "SMOKE AQ: fsck must be CLEAN after migrate + writes:\n{}",
+            report);
+    }
 }

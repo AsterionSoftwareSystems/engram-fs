@@ -219,6 +219,11 @@ fn refresh_root_crcs(dev: &mut BlockDevice, sb: &mut Superblock) {
     };
     sb.snapshot_catalog_root_crc32c = crc_of(dev, snap_phys);
     sb.volume_catalog_root_crc32c = crc_of(dev, volcat_phys);
+    // The container keybag gets the same treatment: fsck's CKB audit compares
+    // this against the primary block's bytes on every run (FINDING 5).
+    if sb.ckb_block != 0 {
+        sb.ckb_crc32c = crc_of(dev, sb.ckb_block);
+    }
 }
 
 /// Commit a checkpoint to the next ring slot.
@@ -463,6 +468,91 @@ pub fn checkpoint_rollback(
 }
 
 // ── Orphan Block Recovery ───────────────────────────────────────────
+
+/// Every keybag block the v2 per-volume key hierarchy occupies, collected
+/// from the container keybag (CKB) chain the superblock points at.
+///
+/// Returns the CKB blocks themselves plus every entry's `vkb_block` and
+/// `vkb_mirror`. These blocks are referenced only by the CKB and the volume
+/// records — no B-tree points at them — so any reachability walk that frees
+/// "unreferenced" blocks (orphan recovery, fsck) must pin them explicitly or
+/// it will free the keys to data that is still on disk.
+///
+/// Resilient by construction (FINDING 4): the primary CKB block is read
+/// first; if it does not parse, the mirror is tried. The same fallback
+/// applies to `next_ckb` hops should the chain ever grow past one block —
+/// each hop's mirror is the block allocated right after it. Garbage never
+/// panics and never aborts the walk: an unreadable or unparseable hop just
+/// ends the chain, and out-of-range entry addresses are skipped. The caller
+/// pins the records' own `keybag_block`/`vkb_mirror` too, so pinning never
+/// depends on the CKB parsing at all.
+///
+/// Empty when the image has no CKB (`sb.ckb_block == 0`, every pre-v2 image).
+pub fn collect_keybag_blocks(dev: &BlockDevice, sb: &Superblock) -> Vec<BlockAddress> {
+    /// Most the chain may ever have. No current code writes more than one
+    /// CKB block; the bound exists so a corrupt `next_ckb` cycle cannot
+    /// spin the walk forever.
+    const MAX_CKB_HOPS: usize = 64;
+
+    let mut out: Vec<BlockAddress> = Vec::new();
+    if sb.ckb_block == 0 || sb.ckb_block == crate::block::BLOCK_ADDR_INVALID {
+        return out;
+    }
+
+    let in_range = |addr: u64| addr != 0
+        && addr != crate::block::BLOCK_ADDR_INVALID
+        && addr < sb.block_count;
+
+    let read_ckb = |addr: u64| -> Option<crate::crypto::ContainerKeybag> {
+        if !in_range(addr) {
+            return None;
+        }
+        let mut block = zero_block();
+        if dev.read_block_plain(addr, &mut block).is_err() {
+            return None;
+        }
+        crate::crypto::ContainerKeybag::from_block(&block).ok()
+    };
+
+    let mut primary = sb.ckb_block;
+    let mut mirror = sb.ckb_mirror;
+    for _ in 0..MAX_CKB_HOPS {
+        if !in_range(primary) {
+            break;
+        }
+        out.push(primary);
+        // The mirror is a keybag block too: unpinned, orphan recovery would
+        // free half the redundancy it is supposed to preserve.
+        if in_range(mirror) {
+            out.push(mirror);
+        }
+        let ckb = match read_ckb(primary).or_else(|| read_ckb(mirror)) {
+            Some(c) => c,
+            // The head block not parsing is exactly the case the volume
+            // records still cover: the caller pins each volume's keybag
+            // blocks straight from the records, so nothing is lost here.
+            None => break,
+        };
+        for entry in ckb.entries() {
+            if entry.is_empty() {
+                continue;
+            }
+            if in_range(entry.vkb_block) {
+                out.push(entry.vkb_block);
+            }
+            if in_range(entry.vkb_mirror) {
+                out.push(entry.vkb_mirror);
+            }
+        }
+        if ckb.next_ckb == 0 {
+            break;
+        }
+        // A chained CKB block's mirror is its allocation sibling.
+        primary = ckb.next_ckb;
+        mirror = ckb.next_ckb.saturating_add(1);
+    }
+    out
+}
 
 /// Report from orphan block recovery.
 ///
@@ -763,10 +853,12 @@ pub fn recover_orphans(
                 // the volume record — no tree points at it. Omitting it here
                 // made rollback force_free the key: the volume becomes
                 // permanently undecryptable, with every byte still on disk.
-                if vol_rec.keybag_block != 0
-                    && vol_rec.keybag_block != crate::block::BLOCK_ADDR_INVALID
-                {
-                    reachable.insert(vol_rec.keybag_block);
+                // v2 records add the mirror block; both are pinned straight
+                // from the record, so this never depends on the CKB parsing.
+                for kb in [vol_rec.keybag_block, vol_rec.vkb_mirror] {
+                    if kb != 0 && kb != crate::block::BLOCK_ADDR_INVALID {
+                        reachable.insert(kb);
+                    }
                 }
                 if let Err(e) = walk_volume_reachable(dev, vol_rec.omap_root,
                     vol_rec.next_oid, vol_rec.inode_tree_root, &mut reachable, total_blocks)
@@ -775,6 +867,13 @@ pub fn recover_orphans(
                 }
             },
         }
+    }
+
+    // The CKB chain and every keybag block it locates. Run once per recovery,
+    // independent of the catalog walk above: it pins the same blocks by a
+    // second route, so either structure alone keeps the keys alive.
+    for kb in collect_keybag_blocks(dev, sb) {
+        reachable.insert(kb);
     }
 
     // 2-4. Walk the inode B-tree (volume root)

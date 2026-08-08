@@ -137,6 +137,8 @@ fn record_fixture(quota: u64, used: u64, mode: u8) -> VolumeRecord {
         encrypted: mode != 0,
         keybag_block: 0,
         encryption_mode: mode,
+        volume_uuid: [0; 16],
+        vkb_mirror: 0,
     }
 }
 

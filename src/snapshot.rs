@@ -312,9 +312,9 @@ pub fn snapshot_open_as(
     parent: Option<&crate::volume::VolumeRecord>,
 ) -> (ObjectMap, crate::volume::Volume) {
     let omap = ObjectMap::with_root(record.omap_root, record.next_oid);
-    let (encrypted, keybag_block, encryption_mode) = match parent {
-        Some(p) => (p.encrypted, p.keybag_block, p.encryption_mode),
-        None => (false, 0, 0),
+    let (encrypted, keybag_block, encryption_mode, volume_uuid, vkb_mirror) = match parent {
+        Some(p) => (p.encrypted, p.keybag_block, p.encryption_mode, p.volume_uuid, p.vkb_mirror),
+        None => (false, 0, 0, [0; 16], 0),
     };
     let vol_record = crate::volume::VolumeRecord {
         volume_id: record.volume_id,
@@ -331,6 +331,8 @@ pub fn snapshot_open_as(
         encrypted,
         keybag_block,
         encryption_mode,
+        volume_uuid,
+        vkb_mirror,
     };
     let vol = crate::volume::Volume::open(vol_record, sampling_factor);
     (omap, vol)

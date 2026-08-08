@@ -26,6 +26,8 @@ fn main() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     let mut vol = Volume::open_versioned(record, 0);
     let mut omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);

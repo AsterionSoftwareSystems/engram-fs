@@ -72,6 +72,25 @@ pub fn crc32c(data: &[u8]) -> u32 {
     crc ^ 0xFFFFFFFF
 }
 
+/// Continue a running CRC32C over a second span of bytes.
+///
+/// `crc32c` returns the finalized (XOR'd) value, which cannot be fed back in
+/// directly. This un-finalizes `prev`, folds `data` in, and re-finalizes, so
+/// `crc32c_continue(crc32c(a), b) == crc32c(a || b)` for any split — including
+/// empty spans on either side.
+///
+/// Needed when the bytes being checksummed are not contiguous: the container
+/// keybag's CRC covers its header prefix and its entry array but skips the
+/// CRC field sitting between them.
+pub fn crc32c_continue(prev: u32, data: &[u8]) -> u32 {
+    let mut crc = prev ^ 0xFFFFFFFF;
+    for &byte in data {
+        let index = ((crc ^ byte as u32) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[index];
+    }
+    crc ^ 0xFFFFFFFF
+}
+
 /// Size of a CRC32C checksum in bytes.
 pub const CRC32C_SIZE: usize = 4;
 
@@ -145,6 +164,26 @@ mod tests {
         // Ensure CRC32C and CRC32 produce different results for the same input.
         let data = b"123456789";
         assert_ne!(crc32c(data), crc32(data));
+    }
+
+    #[test]
+    fn crc32c_continue_matches_one_shot_at_every_split() {
+        // crc32c(a‖b) == crc32c_continue(crc32c(a), b) for any split point,
+        // including empty spans on either side.
+        let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        for split in [0, 1, 7, 60, 255, 500, 999, 1000] {
+            let (a, b) = data.split_at(split);
+            assert_eq!(
+                crc32c(&data),
+                crc32c_continue(crc32c(a), b),
+                "split at {} diverged", split,
+            );
+        }
+        // Chained three ways still agrees.
+        let (ab, c) = data.split_at(400);
+        let (a, b) = ab.split_at(133);
+        let chained = crc32c_continue(crc32c_continue(crc32c(a), b), c);
+        assert_eq!(crc32c(&data), chained);
     }
 
     #[test]

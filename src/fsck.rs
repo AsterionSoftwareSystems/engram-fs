@@ -708,6 +708,11 @@ pub(crate) fn fsck_inner_with_retained(
         for addr in co_phys { reachable.insert(addr); }
     }
 
+    // Keybag blocks pinned by the volume records (v1 `keybag_block`; v2 adds
+    // `vkb_mirror`). Filled during the catalog walk, applied right after it
+    // together with the blocks the CKB chain locates.
+    let mut keybag_pins: HashSet<BlockAddress> = HashSet::new();
+
     // Multi-volume mode: walk volume catalog + each volume's omap and inode tree.
     if sb.volume_catalog_root != 0 && sb.volume_catalog_root != BLOCK_ADDR_INVALID {
         use crate::volume::VolumeCatalog;
@@ -738,14 +743,17 @@ pub(crate) fn fsck_inner_with_retained(
                 report.volume_count = volumes.len() as u64;
 
                 // Pre-process: collect keybag blocks and known_volume_ids (serial,
-                // needs &mut reachable/computed_refs which aren't Sync).
+                // needs &mut reachable/computed_refs which aren't Sync). The pins
+                // are applied after the catalog walk, together with the CKB
+                // chain's own blocks.
                 for vol_rec in &volumes {
                     known_volume_ids.insert(vol_rec.volume_id);
-                    if vol_rec.encrypted && vol_rec.keybag_block != 0
-                        && vol_rec.keybag_block != BLOCK_ADDR_INVALID
-                    {
-                        reachable.insert(vol_rec.keybag_block);
-                        *computed_refs.entry(vol_rec.keybag_block).or_insert(0) += 1;
+                    if vol_rec.encrypted {
+                        for kb in [vol_rec.keybag_block, vol_rec.vkb_mirror] {
+                            if kb != 0 && kb != BLOCK_ADDR_INVALID {
+                                keybag_pins.insert(kb);
+                            }
+                        }
                     }
                 }
 
@@ -954,6 +962,20 @@ pub(crate) fn fsck_inner_with_retained(
         }
     }
 
+    // Apply the keybag pins, extended with every block the CKB chain
+    // locates — the second, independent route to the same blocks, so pinning
+    // never depends on either structure alone parsing (FINDING 4).
+    //
+    // A v2 record's keybag_block IS its VKB primary, and the CKB collector
+    // returns it too — hence the set: each block must be counted exactly
+    // once, or a double count reads as a stored-vs-computed refcount
+    // mismatch (rc 1 vs 2).
+    keybag_pins.extend(crate::checkpoint::collect_keybag_blocks(dev, sb));
+    for kb in keybag_pins {
+        reachable.insert(kb);
+        *computed_refs.entry(kb).or_insert(0) += 1;
+    }
+
     // Phase 2b: verify snapshot catalog (if present).
     // Must run after volume walks: needs known_volume_ids + merged refs.
     if sb.snapshot_catalog_root != 0
@@ -967,6 +989,10 @@ pub(crate) fn fsck_inner_with_retained(
     // data that must not be. Which one is a property of the owner, and it used
     // to be decided from ambient key state instead — see H22.
     audit_block_polarity(dev, sb, alloc, &container_nodes, &mut report);
+
+    // The CKB locator in the superblock is how the keybag blocks are found
+    // and pinned; its CRC is refreshed by every commit (FINDING 5).
+    audit_container_keybag(dev, sb, &mut report);
 
     // ── PARALLEL ZONE 2 ─────────────────────────────────────────────
     // Phase 3 (refcounts) and Phase 4 (bitmap, chunked) run in parallel.
@@ -3231,5 +3257,96 @@ pub fn audit_block_polarity(
             "every metadata node above block {} is stored in the class its owner \
              declared (file data is not covered — a data block reads the same \
              either way)", first));
+    }
+}
+
+// ── Container keybag audit ──────────────────────────────────────────
+
+/// Audit the v2 container keybag the superblock points at (FINDING 5).
+///
+/// Three checks, each against the primary block first:
+///
+/// - the primary must be readable at all — a lost primary is redundancy loss
+///   and stays an error even when the mirror is intact, but the message says
+///   which;
+/// - when the checkpoint recorded `ckb_crc32c` (every commit since the field
+///   exists), the primary's bytes must match it. One mismatch is NOT
+///   corruption: a rekey that crashed after its barrier but before the slot
+///   write leaves a durable CKB NEWER than the checkpoint that names it. That
+///   downgrades to a warning — the keybag parses, its generation is ahead of
+///   `sb.ckb_generation`, and any commit re-vouches it. A mismatch at or
+///   behind the checkpoint's generation stays the hard error, reported with
+///   the mirror named as the fallback, which is what it is for;
+/// - at least one of primary or mirror must parse as a `ContainerKeybag`.
+///
+/// The last failure costs the keybag *locators*, not the volumes: every
+/// volume record carries its own `keybag_block`/`vkb_mirror`, so unlock and
+/// reachability pinning keep working — the message says so, because "CKB
+/// unreadable" otherwise sounds like "your data is gone".
+pub fn audit_container_keybag(dev: &BlockDevice, sb: &Superblock, report: &mut FsckReport) {
+    use crate::block::zero_block;
+
+    if sb.ckb_block == 0 || sb.ckb_block == BLOCK_ADDR_INVALID {
+        return;
+    }
+
+    let mut primary = zero_block();
+    if dev.read_block_raw(sb.ckb_block, &mut primary).is_err() {
+        // Redundancy loss either way — but say whether the fallback is
+        // still there, because "check the mirror" and "the locators are
+        // gone" are very different afternoons.
+        let mirror_ok = sb.ckb_mirror != 0 && sb.ckb_mirror != BLOCK_ADDR_INVALID && {
+            let mut mirror = zero_block();
+            dev.read_block_raw(sb.ckb_mirror, &mut mirror).is_ok()
+                && crate::crypto::ContainerKeybag::from_block(&mirror).is_ok()
+        };
+        report.add(Severity::Error, "container_keybag", format!(
+            "container keybag block {} is unreadable; the mirror at block {} {}",
+            sb.ckb_block, sb.ckb_mirror,
+            if mirror_ok {
+                "still parses — the locators survive, the redundancy does not"
+            } else {
+                "is also lost"
+            }));
+        return;
+    }
+
+    if sb.ckb_crc32c != 0 {
+        let actual = crate::checksum::crc32c(&primary);
+        if actual != sb.ckb_crc32c {
+            let newer_than_checkpoint = crate::crypto::ContainerKeybag::from_block(&primary)
+                .ok()
+                .filter(|ckb| ckb.generation() > sb.ckb_generation);
+            match newer_than_checkpoint {
+                Some(ckb) => report.add(Severity::Warning, "container_keybag", format!(
+                    "container keybag at block {} is generation {}, newer than \
+                     the checkpoint's generation {} — a rekey crashed after its \
+                     keybag writes were durable but before the slot write. The \
+                     keybag is intact; any commit re-vouches it",
+                    sb.ckb_block, ckb.generation(), sb.ckb_generation)),
+                None => report.add(Severity::Error, "container_keybag", format!(
+                    "container keybag at block {} does not match the checkpoint \
+                     (recorded {:#010x}, found {:#010x}); the mirror at block {} \
+                     is the fallback",
+                    sb.ckb_block, sb.ckb_crc32c, actual, sb.ckb_mirror)),
+            }
+        }
+    }
+
+    let primary_parses = crate::crypto::ContainerKeybag::from_block(&primary).is_ok();
+    let mut mirror_parses = false;
+    if sb.ckb_mirror != 0 && sb.ckb_mirror != BLOCK_ADDR_INVALID {
+        let mut mirror = zero_block();
+        if dev.read_block_raw(sb.ckb_mirror, &mut mirror).is_ok() {
+            mirror_parses = crate::crypto::ContainerKeybag::from_block(&mirror).is_ok();
+        }
+    }
+    if !primary_parses && !mirror_parses {
+        report.add(Severity::Error, "container_keybag", format!(
+            "neither the container keybag at block {} nor its mirror at block \
+             {} parses — the per-volume keybag locators are lost. The volumes \
+             themselves still open: each volume record carries its own \
+             keybag_block and vkb_mirror",
+            sb.ckb_block, sb.ckb_mirror));
     }
 }

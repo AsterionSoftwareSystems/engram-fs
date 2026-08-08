@@ -31,7 +31,7 @@ pub const SUPERBLOCK_VERSION: u32 = 8;
 /// Sub-version this build writes: 0 = "8", 1 = "8a" ... 9 = "8i".
 /// Bumped whenever the on-disk layout gains a field; readers use it to tell a
 /// newer image apart from a corrupt one.
-pub const CURRENT_SUB_VERSION: u8 = 11;
+pub const CURRENT_SUB_VERSION: u8 = 12;
 const SUPERBLOCK_ADDR: BlockAddress = 0;
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -71,6 +71,13 @@ const SB_OFF_CHECKSUM_TREE: usize = 460;
 /// Fixed byte offset of `bitmap_crc32c`. Pre-8i images read 0, which means
 /// "not recorded" and skips verification.
 const SB_OFF_BITMAP_CRC: usize = 468;
+
+/// Fixed byte offset of the container-keybag locator quad
+/// (`ckb_block`, `ckb_mirror`, `ckb_generation`, `ckb_crc32c` — 28 bytes,
+/// 472..500). Sits right after `bitmap_crc32c`: the label ends at 459 at the
+/// latest, the checksum tree root owns 460..468, the bitmap CRC 468..472, so
+/// 472..500 is the first free span. Pre-8l images read all zeros = no CKB.
+pub const SB_OFF_CKB: usize = 472;
 
 // ── Superblock ──────────────────────────────────────────────────────
 
@@ -145,6 +152,17 @@ pub struct Superblock {
     /// sector used to be accepted at mount and quietly wrecked allocation for
     /// the rest of the session. 0 = not recorded (older image).
     pub bitmap_crc32c: u32,
+    /// Block address of the v2 container keybag (CKB). 0 = no CKB (image
+    /// predates the v2 per-volume key hierarchy, or no volume uses it).
+    pub ckb_block: BlockAddress,
+    /// Mirror block address of the CKB. 0 = no mirror.
+    pub ckb_mirror: BlockAddress,
+    /// Generation of the CKB the superblock points at — the rollback
+    /// watermark: a mounted CKB older than this was rolled back with the
+    /// checkpoint and must not be trusted over the current one.
+    pub ckb_generation: u64,
+    /// CRC32C of the CKB block as written at the last commit. 0 = not recorded.
+    pub ckb_crc32c: u32,
 }
 
 impl Superblock {
@@ -183,6 +201,10 @@ impl Superblock {
             container_label: String::new(),
             checksum_tree_root: 0,
             bitmap_crc32c: 0,
+            ckb_block: 0,
+            ckb_mirror: 0,
+            ckb_generation: 0,
+            ckb_crc32c: 0,
         }
     }
 
@@ -266,6 +288,14 @@ impl Superblock {
             .copy_from_slice(&self.checksum_tree_root.to_le_bytes());
         buf[SB_OFF_BITMAP_CRC..SB_OFF_BITMAP_CRC + 4]
             .copy_from_slice(&self.bitmap_crc32c.to_le_bytes());
+        buf[SB_OFF_CKB..SB_OFF_CKB + 8]
+            .copy_from_slice(&self.ckb_block.to_le_bytes());
+        buf[SB_OFF_CKB + 8..SB_OFF_CKB + 16]
+            .copy_from_slice(&self.ckb_mirror.to_le_bytes());
+        buf[SB_OFF_CKB + 16..SB_OFF_CKB + 24]
+            .copy_from_slice(&self.ckb_generation.to_le_bytes());
+        buf[SB_OFF_CKB + 24..SB_OFF_CKB + 28]
+            .copy_from_slice(&self.ckb_crc32c.to_le_bytes());
 
         buf
     }
@@ -339,6 +369,12 @@ impl Superblock {
         // Fixed offset, past the label. Pre-8h images have zeros here → no tree.
         let checksum_tree_root = read_u64(buf, SB_OFF_CHECKSUM_TREE);
         let bitmap_crc32c = read_u32(buf, SB_OFF_BITMAP_CRC);
+        // Fixed offset, right after the bitmap CRC. Pre-8l images have zeros
+        // here → no container keybag.
+        let ckb_block = read_u64(buf, SB_OFF_CKB);
+        let ckb_mirror = read_u64(buf, SB_OFF_CKB + 8);
+        let ckb_generation = read_u64(buf, SB_OFF_CKB + 16);
+        let ckb_crc32c = read_u32(buf, SB_OFF_CKB + 24);
 
         Ok(Superblock {
             block_size,
@@ -372,6 +408,10 @@ impl Superblock {
             container_label,
             checksum_tree_root,
             bitmap_crc32c,
+            ckb_block,
+            ckb_mirror,
+            ckb_generation,
+            ckb_crc32c,
         })
     }
 

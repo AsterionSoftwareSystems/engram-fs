@@ -149,7 +149,7 @@ fn superblock_integrity_level_backward_compat() {
 #[test]
 fn superblock_sub_version_default() {
     let sb = Superblock::new(100, 1, 1, 2, 1);
-    assert_eq!(sb.sub_version, 11); // 'k' — data checksums cover ciphertext
+    assert_eq!(sb.sub_version, 12); // 'l' — container keybag locator
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn superblock_container_label_roundtrip() {
 
     let loaded = Superblock::read(&mut dev).unwrap();
     assert_eq!(loaded.container_label, "my-container");
-    assert_eq!(loaded.sub_version, 11);
+    assert_eq!(loaded.sub_version, 12);
     // Verify other fields still intact.
     assert_eq!(loaded.block_count, 100);
     assert_eq!(loaded.integrity_level, 0);
@@ -192,8 +192,8 @@ fn superblock_container_label_empty_default() {
 fn superblock_version_display() {
     let mut sb = Superblock::new(100, 1, 1, 2, 1);
 
-    // Default new SB: sub_version = 11 → "8k"
-    assert_eq!(sb.version_display(), "8k");
+    // Default new SB: sub_version = 12 → "8l"
+    assert_eq!(sb.version_display(), "8l");
 
     // Old image: sub_version = 0 → "8"
     sb.sub_version = 0;
@@ -242,4 +242,75 @@ fn validate_rejects_impossible_geometry() {
     let mut bad_sub = good.clone();
     bad_sub.sub_version = 200;
     assert!(bad_sub.validate(1000).is_err(), "sub_version out of a..z");
+}
+
+// ── Container keybag locator (8l) ───────────────────────────────────
+
+#[test]
+fn superblock_ckb_offsets_do_not_collide() {
+    // The label owns at most 203 + 1 + 255 = 459 bytes, the checksum tree
+    // root 460..468, the bitmap CRC 468..472. The CKB quad must start at 472
+    // and fit: 4 fields, 28 bytes, ending at 500 — deep inside the block.
+    assert_eq!(SB_OFF_CKB, 472);
+    assert!(SB_OFF_CKB >= 460 + 8 + 4, "CKB quad overlaps checksum tree / bitmap CRC");
+    assert!(SB_OFF_CKB + 28 <= BLOCK_SIZE);
+    assert_eq!(SB_OFF_CHECKSUM_TREE, 460);
+    assert_eq!(SB_OFF_BITMAP_CRC, 468);
+}
+
+#[test]
+fn superblock_ckb_fields_default_zero() {
+    let sb = Superblock::new(100, 1, 1, 2, 1);
+    assert_eq!(sb.ckb_block, 0);
+    assert_eq!(sb.ckb_mirror, 0);
+    assert_eq!(sb.ckb_generation, 0);
+    assert_eq!(sb.ckb_crc32c, 0);
+}
+
+#[test]
+fn superblock_ckb_fields_roundtrip() {
+    let (_dir, mut dev) = temp_device(100);
+
+    let mut sb = Superblock::new(100, 1, 1, 2, 1);
+    sb.ckb_block = 777;
+    sb.ckb_mirror = 888;
+    sb.ckb_generation = 9;
+    sb.ckb_crc32c = 0xDEADBEEF;
+    // A long label exercises the variable-length region right before the
+    // fixed offsets — the CKB quad must survive it.
+    sb.container_label = "x".repeat(255);
+    sb.write(&mut dev).unwrap();
+
+    let loaded = Superblock::read(&mut dev).unwrap();
+    assert_eq!(loaded.ckb_block, 777);
+    assert_eq!(loaded.ckb_mirror, 888);
+    assert_eq!(loaded.ckb_generation, 9);
+    assert_eq!(loaded.ckb_crc32c, 0xDEADBEEF);
+    assert_eq!(loaded.container_label, "x".repeat(255));
+    assert_eq!(loaded.sub_version, 12);
+}
+
+#[test]
+fn superblock_ckb_fields_backward_compat() {
+    // Pre-8l image: the CKB span was zero padding and must read back as
+    // "no CKB", not garbage.
+    let (_dir, mut dev) = temp_device(100);
+
+    let mut sb = Superblock::new(100, 1, 1, 2, 1);
+    sb.sub_version = 11; // 'k' — predates the CKB fields
+    sb.write(&mut dev).unwrap();
+    // Scrub the CKB span to simulate an image written before it existed.
+    let mut buf = zero_block();
+    dev.read_block(0, &mut buf).unwrap();
+    for b in &mut buf[SB_OFF_CKB..SB_OFF_CKB + 28] {
+        *b = 0;
+    }
+    dev.write_block(0, &buf).unwrap();
+
+    let loaded = Superblock::read(&mut dev).unwrap();
+    assert_eq!(loaded.sub_version, 11);
+    assert_eq!(loaded.ckb_block, 0);
+    assert_eq!(loaded.ckb_mirror, 0);
+    assert_eq!(loaded.ckb_generation, 0);
+    assert_eq!(loaded.ckb_crc32c, 0);
 }

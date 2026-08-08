@@ -1,4 +1,5 @@
 pub mod checksum;
+pub mod keywrap;
 pub mod block;
 pub mod bitmap;
 pub mod allocator;

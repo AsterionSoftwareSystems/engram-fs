@@ -3026,12 +3026,18 @@ fn mkfs_with_sampling(image_path: &str, block_count: u64, sampling_factor: u64) 
 
 /// Format a new encrypted container image with a single "root" volume.
 ///
-/// Same as `mkfs` but generates a VEK, encrypts it with the passphrase,
-/// stores the keybag in a dedicated block, and marks the volume as encrypted.
-/// The VEK is installed into BlockDevice before writing volume data blocks,
-/// so all data blocks are encrypted transparently on disk.
+/// Same as `mkfs` but generates a VEK and a volume UUID, wraps the VEK into
+/// slot 0 of a v2 per-volume keybag (`VolumeKeybag`, `encryption_mode = 3`),
+/// and records the keybag's whereabouts in the container keybag (CKB) the
+/// superblock points at. Four blocks carry the hierarchy: VKB primary +
+/// mirror, CKB primary + mirror — a torn write takes out at most one copy of
+/// either, and the CKB holds no key material, only locators and the VEK
+/// receipt. The VEK is installed into BlockDevice before writing volume data
+/// blocks, so all data blocks are encrypted transparently on disk.
 pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> Result<(), String> {
-    use crate::crypto::Keybag;
+    use crate::crypto::{vek_id, CkbEntry, ContainerKeybag, VolumeKeybag, Vek,
+                        SLOT_KIND_PASSPHRASE};
+    use rand::RngCore;
 
     if block_count < 128 {
         return Err("minimum 128 blocks required for encrypted images".into());
@@ -3066,25 +3072,74 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
         alloc.setup_cab(cab_start_addr, cab_blks);
     }
 
-    // Create keybag: generate VEK, encrypt with passphrase.
-    let (keybag, vek) = Keybag::create(passphrase)
+    // Create the v2 key hierarchy: a fresh VEK and volume UUID, the VEK
+    // wrapped into slot 0 of a VolumeKeybag under the passphrase. The volume
+    // UUID salts every slot's KDF, so key material can never be lifted across
+    // volumes.
+    let vek = Vek::generate();
+    let mut volume_uuid = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut volume_uuid);
+    let mut vkb = VolumeKeybag::new(volume_uuid);
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    vkb.slots_mut()[0]
+        .fill(&volume_uuid, &vek, passphrase, SLOT_KIND_PASSPHRASE, b"", created)
         .map_err(|e| format!("create keybag: {}", e))?;
+    vkb.vek_id = vek_id(&volume_uuid, &vek);
+    vkb.set_generation(1);
 
-    // Allocate a block for the keybag. This is in the data area, so it will
-    // be encrypted when written. We write it BEFORE installing the VEK so
-    // the keybag itself is stored as plaintext on disk (readable without key).
+    // Allocate four blocks: VKB primary + mirror, CKB primary + mirror. They
+    // are in the data area, so they would be encrypted when written through
+    // the volume slot. We write them BEFORE installing the VEK (and via the
+    // container slot) so the keybags are stored as plaintext on disk —
+    // readable without the key, which is the whole point of a keybag.
     let keybag_block = alloc.alloc().map_err(|e| format!("alloc keybag block: {}", e))?;
+    let vkb_mirror = alloc.alloc().map_err(|e| format!("alloc keybag mirror: {}", e))?;
+    let ckb_block = alloc.alloc().map_err(|e| format!("alloc container keybag: {}", e))?;
+    let ckb_mirror = alloc.alloc().map_err(|e| format!("alloc container keybag mirror: {}", e))?;
 
-    // Write keybag block (plaintext — no VEK installed yet).
-    let keybag_data = keybag.to_block();
-    dev.write_block_plain(keybag_block, &keybag_data)
+    // Write both VKB copies (plaintext — no VEK installed yet).
+    let vkb_data = vkb.to_block();
+    dev.write_block_plain(keybag_block, &vkb_data)
         .map_err(|e| format!("write keybag: {}", e))?;
+    dev.write_block_plain(vkb_mirror, &vkb_data)
+        .map_err(|e| format!("write keybag mirror: {}", e))?;
 
-    // Encryption boundary: first block after all container metadata + keybag.
-    // Everything below this is plaintext (superblock, bitmap, CIB, refcount area, keybag).
-    let encrypt_start = keybag_block + 1;
+    // The container keybag: one entry locating this volume's VKB pair plus
+    // the VEK receipt. Written to both of its blocks.
+    let mut ckb = ContainerKeybag::new();
+    ckb.set_generation(1);
+    ckb.upsert(CkbEntry {
+        volume_uuid,
+        vkb_block: keybag_block,
+        vkb_mirror,
+        vkb_generation: vkb.generation(),
+        vek_id: vkb.vek_id,
+        flags: 0,
+    });
+    let ckb_data = ckb.to_block();
+    dev.write_block_plain(ckb_block, &ckb_data)
+        .map_err(|e| format!("write container keybag: {}", e))?;
+    dev.write_block_plain(ckb_mirror, &ckb_data)
+        .map_err(|e| format!("write container keybag mirror: {}", e))?;
 
-    // Install VEK so all subsequent writes at addr >= encrypt_start are encrypted.
+    // Encryption boundary: the container-layout frontier — the first block
+    // past the fixed metadata region. The four keybag blocks live at or above
+    // it (pool allocations) and went out through the container slot
+    // (`write_block_plain`), so neither the cross-check nor the polarity
+    // audit has anything to say about them; everything below the frontier is
+    // container metadata by construction. Deriving it from the keybag block
+    // instead would tie the boundary to wherever the allocator happened to
+    // put the VKB — the migrated-volume bug `container_data_frontier`
+    // documents. The boundary feeds only the transitional cross-check and
+    // the polarity audit — no I/O decision reads it (the key ring decides).
+    let encrypt_start = metadata_blocks;
+    debug_assert_eq!(encrypt_start, container_data_frontier(block_count),
+        "mkfs reserves exactly the fixed region the frontier recomputes");
+
+    // Install VEK so all subsequent volume-class writes are encrypted.
     dev.set_encryption_key(vek, encrypt_start);
 
     // Format single volume (id=1, "root", no quota/reserve, encrypted).
@@ -3102,6 +3157,9 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
     vol.record.next_oid = vol_omap.next_oid();
     vol.record.encrypted = true;
     vol.record.keybag_block = keybag_block;
+    vol.record.encryption_mode = 3;
+    vol.record.volume_uuid = volume_uuid;
+    vol.record.vkb_mirror = vkb_mirror;
 
     dev.sync().map_err(|e| format!("sync encrypted data: {}", e))?;
 
@@ -3134,6 +3192,13 @@ pub fn mkfs_encrypted(image_path: &str, block_count: u64, passphrase: &[u8]) -> 
     sb.cib_block_count = cib_blocks;
     sb.cab_start = cab_start_addr;
     sb.cab_block_count = cab_blks;
+    // The container-keybag locator: where the CKB lives, which generation the
+    // checkpoint vouches for, and the CRC of its bytes — the audit in fsck
+    // checks this on every run.
+    sb.ckb_block = ckb_block;
+    sb.ckb_mirror = ckb_mirror;
+    sb.ckb_generation = ckb.generation();
+    sb.ckb_crc32c = crate::checksum::crc32c(&ckb_data);
 
     // Flush allocator (writes bitmap + CIB + CAB blocks as plaintext).
     alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
@@ -3260,10 +3325,14 @@ pub fn mkfs_per_file_encrypted(image_path: &str, block_count: u64, passphrase: &
 /// Unlock an encrypted volume by reading its keybag and deriving the VEK.
 ///
 /// If the volume is not encrypted, does nothing and returns Ok(None).
-/// If encrypted with volume-wide mode (encryption_mode == 1), installs the VEK
-/// into the BlockDevice for transparent I/O encryption and returns Ok(None).
-/// If encrypted with per-file mode (encryption_mode == 2), returns Ok(Some(vek))
-/// so the caller can install it into the Volume via `set_per_file_vek()`.
+/// If encrypted with volume-wide mode (encryption_mode 1 or 3), installs the
+/// VEK into the BlockDevice for transparent I/O encryption and returns
+/// Ok(None). If encrypted with per-file mode (encryption_mode 2 or 4), returns
+/// Ok(Some(vek)) so the caller can install it into the Volume via
+/// `set_per_file_vek()`.
+///
+/// Modes 0/1/2 read the v1 single-credential keybag; modes 3/4 the v2
+/// per-volume hierarchy (`unlock_v2`).
 pub fn unlock_volume(
     dev: &BlockDevice,
     record: &VolumeRecord,
@@ -3274,6 +3343,10 @@ pub fn unlock_volume(
 
     if !record.encrypted || record.keybag_block == 0 {
         return Ok(None);
+    }
+
+    if record.encryption_mode >= 3 {
+        return unlock_v2(dev, record, passphrase);
     }
 
     // Volume-wide mode encrypts through the device, so the device has to know
@@ -3302,6 +3375,194 @@ pub fn unlock_volume(
         // Volume-wide encryption: install VEK in BlockDevice.
         let encrypt_start = record.keybag_block + 1;
         dev.set_encryption_key(vek, encrypt_start);
+        Ok(None)
+    }
+}
+
+/// Read a v2 volume keybag, mirror-resilient: both blocks are tried, a copy
+/// that does not read or parse is skipped, and when BOTH parse the
+/// HIGHER-generation keybag wins (ties go to the primary). Highest-generation
+/// wins is the same rule `VolumeKeybag::from_block` applies across the
+/// in-block copies, and it has to hold across blocks too: a rekey crash can
+/// persist any subset of the four keybag blocks, and first-valid-wins would
+/// resurrect the older keybag whenever the primary survived. Every v2
+/// consumer (unlock, rekey, `key status`) goes through here so the rule lives
+/// in exactly one place (FINDING 2).
+pub fn read_volume_keybag(
+    dev: &BlockDevice,
+    primary: BlockAddress,
+    mirror: BlockAddress,
+) -> Result<crate::crypto::VolumeKeybag, String> {
+    use crate::block::zero_block;
+    use crate::crypto::VolumeKeybag;
+
+    let mut best: Option<VolumeKeybag> = None;
+    for addr in [primary, mirror] {
+        if addr == 0 || addr == crate::block::BLOCK_ADDR_INVALID {
+            continue;
+        }
+        let mut block = zero_block();
+        if dev.read_block_plain(addr, &mut block).is_err() {
+            continue;
+        }
+        if let Ok(parsed) = VolumeKeybag::from_block(&block) {
+            let replace = match &best {
+                None => true,
+                Some(b) => parsed.generation() > b.generation(),
+            };
+            if replace {
+                best = Some(parsed);
+            }
+        }
+    }
+    best.ok_or_else(|| format!(
+        "parse keybag: no valid copy at primary {} or mirror {}",
+        primary, mirror))
+}
+
+/// Read the container keybag the superblock points at, mirror-resilient with
+/// the same highest-generation-wins rule as `read_volume_keybag`: a rekey
+/// crash can leave `sb.ckb_block` and `sb.ckb_mirror` a generation apart, and
+/// the watermark check in `unlock_v2` is only as strong as the NEWER of them.
+pub fn read_container_keybag(
+    dev: &BlockDevice,
+    sb: &Superblock,
+) -> Result<crate::crypto::ContainerKeybag, String> {
+    use crate::block::zero_block;
+    use crate::crypto::ContainerKeybag;
+
+    let mut best: Option<ContainerKeybag> = None;
+    for addr in [sb.ckb_block, sb.ckb_mirror] {
+        if addr == 0 || addr == crate::block::BLOCK_ADDR_INVALID {
+            continue;
+        }
+        let mut block = zero_block();
+        if dev.read_block_plain(addr, &mut block).is_err() {
+            continue;
+        }
+        if let Ok(parsed) = ContainerKeybag::from_block(&block) {
+            let replace = match &best {
+                None => true,
+                Some(b) => parsed.generation() > b.generation(),
+            };
+            if replace {
+                best = Some(parsed);
+            }
+        }
+    }
+    best.ok_or_else(|| format!(
+        "parse container keybag: no valid copy at primary {} or mirror {}",
+        sb.ckb_block, sb.ckb_mirror))
+}
+
+/// The encryption boundary for a v2 (`encryption_mode >= 3`) volume: the
+/// first block past the fixed container-metadata region
+/// [checkpoint | bitmap | CIB | CAB | refcount] — the same formula mkfs
+/// reserves as `metadata_blocks`.
+///
+/// Mode 3 must derive the boundary from the container LAYOUT, never from the
+/// keybag block: `run_migrate` allocates the VKB from the free pool, so
+/// `keybag_block + 1` lands mid-data-area, above blocks that already hold
+/// volume data (debug builds then trip the fixed-plaintext-region
+/// cross-check on ordinary writes, and the polarity audit scans the wrong
+/// range in every build). The load-bearing invariant is that NO pool block
+/// sits below the frontier: mkfs reserves `0..metadata_blocks`, so every
+/// block a volume can ever own — including the v1 keybag block migrate frees
+/// back into the pool — is at or above it, and the frontier is stable across
+/// migrate because the fixed region never moves. On single-chunk v1-shaped
+/// layouts (up to 32768 blocks) the v1 keybag is in fact the FIRST pool
+/// allocation, making the frontier exactly `keybag_block`, one below v1's
+/// old `keybag_block + 1` boundary; on larger images `best_chunk` may place
+/// it higher, and only the universal invariant carries.
+///
+/// The boundary feeds only the transitional cross-check in
+/// `BlockDevice::flush_dirty_locked` and fsck's polarity audit; no I/O
+/// decision reads it (the key ring decides).
+pub fn container_data_frontier(block_count: u64) -> u64 {
+    let cib_blocks = cib_blocks_needed(block_count);
+    FIRST_DATA_BLOCK
+        + bitmap_blocks_needed(block_count)
+        + cib_blocks
+        + cab_blocks_needed(cib_blocks)
+        + refcount_blocks_needed(block_count)
+}
+
+/// Unlock a v2 (encryption_mode >= 3) volume through its `VolumeKeybag`.
+///
+/// A record whose `volume_uuid` is known and disagrees with the keybag's is
+/// rejected: the locator pointed at another volume's keybag, and silently
+/// deriving a key from it would decrypt to garbage rather than fail.
+///
+/// The CKB entry's `vkb_generation` is a rollback WATERMARK, enforced here:
+/// a VKB older than the watermark was rolled back (an old backup restored,
+/// or writes lost), and the passphrase it still honours is a revoked one.
+/// The check is skipped when the CKB cannot be read or carries no entry for
+/// this volume — by design a volume still opens through its record when the
+/// container keybag is lost, and fsck reports that loss.
+///
+/// The wrong-passphrase error starts with "unlock keybag" so ctl maps it to
+/// ENG-E-0803 exactly like the v1 path; the rollback refusal deliberately
+/// does NOT — a rolled-back keybag is not a wrong passphrase.
+fn unlock_v2(
+    dev: &BlockDevice,
+    record: &VolumeRecord,
+    passphrase: &[u8],
+) -> Result<Option<crate::crypto::Vek>, String> {
+    // The committed superblock, recovered once: it carries the CKB locator
+    // the watermark check needs, and its `block_count` — not the device's —
+    // sizes the layout frontier, so a device/image size disagreement cannot
+    // silently shift the boundary. Recovery failure falls back to the
+    // device's count; the frontier is advisory (the key ring decides I/O).
+    let sb = crate::checkpoint::checkpoint_recover(dev).ok();
+    let frontier = container_data_frontier(match &sb {
+        Some(sb) => sb.block_count,
+        None => dev.block_count(),
+    });
+
+    // Same rule as the v1 path: the device must learn the volume is locked
+    // whether or not the unlock succeeds.
+    if record.encryption_mode != 4 {
+        dev.register_volume_locked(&record.name, frontier);
+    }
+
+    let vkb = read_volume_keybag(dev, record.keybag_block, record.vkb_mirror)?;
+
+    if record.volume_uuid != [0; 16] && vkb.volume_uuid != record.volume_uuid {
+        return Err(format!(
+            "parse keybag: keybag at {} belongs to a different volume",
+            record.keybag_block));
+    }
+
+    // The watermark.
+    if record.volume_uuid != [0; 16] {
+        let watermark = sb.as_ref()
+            .and_then(|sb| read_container_keybag(dev, sb).ok())
+            .and_then(|ckb| ckb.find(&record.volume_uuid)
+                .map(|(_, e)| e.vkb_generation));
+        if let Some(watermark) = watermark {
+            if vkb.generation() < watermark {
+                return Err(format!(
+                    "keybag at block {} is generation {} but the container \
+                     keybag records generation {} for this volume: the keybag \
+                     was rolled back (an old backup or lost writes) and the \
+                     passphrase it still honours is revoked. Restore the \
+                     newer keybag; the volume stays closed until then",
+                    record.keybag_block, vkb.generation(), watermark));
+            }
+        }
+    }
+
+    let (_slot, vek) = vkb.unlock(passphrase)
+        .map_err(|e| format!("unlock keybag: {}", e))?;
+
+    if record.encryption_mode == 4 {
+        // Per-file v2: return the VEK for the Volume layer, as in mode 2.
+        Ok(Some(vek))
+    } else {
+        // Volume-wide v2: install in the BlockDevice. The frontier feeds only
+        // the transitional cross-check and the polarity audit; encryption
+        // itself is decided by the key ring.
+        dev.set_encryption_key(vek, frontier);
         Ok(None)
     }
 }
@@ -3367,8 +3628,27 @@ pub fn load_volume(
         // the new volume's omap and directory nodes unencrypted: it takes no
         // passphrase, so nothing ever called unlock_volume.
         if let Ok(all) = catalog.list(dev, &container_omap) {
-            if let Some(enc) = all.iter().find(|r| r.encrypted && r.encryption_mode != 2) {
-                dev.register_volume_locked(&enc.name, enc.keybag_block + 1);
+            // Per-file modes (v1 mode 2, v2 mode 4) are excluded like
+            // `volume_wide_encryption_mode` in main.rs: their VEK is handed
+            // to the Volume layer and never installed in the device
+            // (`unlock_v2` calls no `set_encryption_key` for mode 4), so a
+            // device slot registered Locked here would stay Locked forever.
+            // Mode 4 has no producer yet — the predicate must agree anyway.
+            if let Some(enc) = all.iter().find(|r| r.encrypted
+                && r.encryption_mode != 2 && r.encryption_mode != 4)
+            {
+                // v2 volumes bound the fixed region by the container layout
+                // (`container_data_frontier`, sized from the superblock's
+                // block_count — the value the layout was actually built
+                // from) — their keybag block sits in the data pool and says
+                // nothing about the boundary. v1 keeps its historical
+                // `keybag_block + 1`.
+                let boundary = if enc.encryption_mode >= 3 {
+                    container_data_frontier(sb.block_count)
+                } else {
+                    enc.keybag_block + 1
+                };
+                dev.register_volume_locked(&enc.name, boundary);
             }
         }
 
@@ -3395,6 +3675,8 @@ pub fn load_volume(
         encrypted: false,
         keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
         };
         let omap = if sb.omap_root != 0 {
             ObjectMap::with_root(sb.omap_root, sb.next_oid)

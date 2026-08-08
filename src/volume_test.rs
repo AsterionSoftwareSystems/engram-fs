@@ -164,6 +164,8 @@ fn volume_record_roundtrip() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     let bytes = rec.to_bytes();
     let restored = VolumeRecord::from_bytes(&bytes).unwrap();
@@ -1035,6 +1037,8 @@ fn nlink_persists_after_checkpoint() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     let vol2 = Volume::open_versioned(record, 0);
 
@@ -1118,9 +1122,11 @@ fn volume_record_roundtrip_with_omap_fields() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     let bytes = rec.to_bytes();
-    assert_eq!(bytes.len(), 82 + "data".len() + 10); // 82 + name_len + 10 (encrypted + keybag_block + encryption_mode)
+    assert_eq!(bytes.len(), 82 + "data".len() + 10 + 24); // 82 + name_len + 10 (encrypted + keybag_block + encryption_mode) + 24 (volume_uuid + vkb_mirror)
 
     let restored = VolumeRecord::from_bytes(&bytes).unwrap();
     assert_eq!(restored.volume_id, 7);
@@ -1149,17 +1155,46 @@ fn volume_record_backward_compat() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     // Manually build old-format bytes: strip omap_root, next_oid, encrypted,
-    // keybag_block, and encryption_mode (26 bytes) to simulate pre-omap format.
+    // keybag_block, encryption_mode, volume_uuid, and vkb_mirror (50 bytes)
+    // to simulate pre-omap format.
     let full = rec.to_bytes();
-    let old_bytes = &full[..full.len() - 26]; // strip omap + encryption fields
+    let old_bytes = &full[..full.len() - 50]; // strip omap + encryption + v2 key fields
 
     let restored = VolumeRecord::from_bytes(old_bytes).unwrap();
     assert_eq!(restored.volume_id, 1);
     assert_eq!(restored.name, "root");
     assert_eq!(restored.omap_root, 0); // defaulted
     assert_eq!(restored.next_oid, 0);  // defaulted
+}
+
+#[test]
+fn volume_record_v2_key_fields_roundtrip() {
+    let mut rec = make_record(9, "v2vol");
+    rec.volume_uuid = [0x5A; 16];
+    rec.vkb_mirror = 12345;
+    let bytes = rec.to_bytes();
+    let restored = VolumeRecord::from_bytes(&bytes).unwrap();
+    assert_eq!(restored.volume_uuid, [0x5A; 16]);
+    assert_eq!(restored.vkb_mirror, 12345);
+}
+
+#[test]
+fn volume_record_v2_key_fields_legacy_default() {
+    // A record serialized without the v8l tail (volume_uuid + vkb_mirror)
+    // must still parse: uuid defaults to all-zero, mirror to 0.
+    let rec = make_record(1, "legacy");
+    let full = rec.to_bytes();
+    let old_bytes = &full[..full.len() - 24]; // strip only the v8l tail
+
+    let restored = VolumeRecord::from_bytes(old_bytes).unwrap();
+    assert_eq!(restored.volume_id, 1);
+    assert_eq!(restored.encryption_mode, 0); // still parsed
+    assert_eq!(restored.volume_uuid, [0u8; 16]);
+    assert_eq!(restored.vkb_mirror, 0);
 }
 
 // ── VolumeCatalog ───────────────────────────────────────────────────
@@ -1180,6 +1215,8 @@ fn make_record(id: u64, name: &str) -> VolumeRecord {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     }
 }
 

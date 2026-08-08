@@ -147,6 +147,9 @@ fn status_reports_kdf_parameters_but_no_key_material() {
     let first = rows.first().expect("one volume");
     assert_eq!(field(first, "encryption_mode"), &JsonValue::s("volume"));
     assert_eq!(field(first, "keybag_readable"), &JsonValue::b(true));
+    // mkfs --encrypt is on the v2 per-volume key hierarchy: version 2, and
+    // the KDF parameters come from the first active slot of the VKB.
+    assert_eq!(field(first, "keybag_version"), &JsonValue::u(2));
     assert!(matches!(field(first, "argon2_time"), JsonValue::UInt(n) if *n > 0));
     assert!(matches!(field(first, "argon2_memory_kib"), JsonValue::UInt(n) if *n > 0));
     // The rendered document must not carry salt, hash or wrapped key.

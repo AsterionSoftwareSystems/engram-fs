@@ -900,6 +900,8 @@ fn setup_multi_volume(total_blocks: u64) -> (
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
 
     // Volume 2: "data"
@@ -922,6 +924,8 @@ fn setup_multi_volume(total_blocks: u64) -> (
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
 
     let mut container_omap = ObjectMap::new(OID_FIRST);
@@ -982,6 +986,8 @@ fn fsck_multi_volume_all_volumes_walked() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
 
     // Volume 2 with files
@@ -1001,6 +1007,8 @@ fn fsck_multi_volume_all_volumes_walked() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
 
     let mut container_omap = ObjectMap::new(OID_FIRST);
@@ -1065,6 +1073,8 @@ fn recover_orphans_multi_volume() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
 
     let mut container_omap = ObjectMap::new(OID_FIRST);
@@ -1114,6 +1124,8 @@ fn fsck_multi_volume_detects_orphan() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
 
     let mut container_omap = ObjectMap::new(OID_FIRST);
@@ -1160,6 +1172,8 @@ fn fsck_snapshot_invalid_volume_id_warns() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     let mut container_omap = ObjectMap::new(OID_FIRST);
     let mut vol_catalog = VolumeCatalog::new();
@@ -1215,6 +1229,8 @@ fn fsck_snapshot_valid_volume_id_clean() {
     encrypted: false,
     keybag_block: 0,
     encryption_mode: 0,
+    volume_uuid: [0; 16],
+    vkb_mirror: 0,
     };
     let mut container_omap = ObjectMap::new(OID_FIRST);
     let mut vol_catalog = VolumeCatalog::new();
@@ -1933,6 +1949,7 @@ fn parallel_fsck_multi_volume_clean() {
         created: 0, modified: 0,
         omap_root: omap1.root(), next_oid: omap1.next_oid(),
         encrypted: false, keybag_block: 0, encryption_mode: 0,
+        volume_uuid: [0; 16], vkb_mirror: 0,
     };
 
     // Volume 2
@@ -1950,6 +1967,7 @@ fn parallel_fsck_multi_volume_clean() {
         created: 0, modified: 0,
         omap_root: omap2.root(), next_oid: omap2.next_oid(),
         encrypted: false, keybag_block: 0, encryption_mode: 0,
+        volume_uuid: [0; 16], vkb_mirror: 0,
     };
 
     // Volume 3
@@ -1967,6 +1985,7 @@ fn parallel_fsck_multi_volume_clean() {
         created: 0, modified: 0,
         omap_root: omap3.root(), next_oid: omap3.next_oid(),
         encrypted: false, keybag_block: 0, encryption_mode: 0,
+        volume_uuid: [0; 16], vkb_mirror: 0,
     };
 
     // Build catalog
@@ -2081,6 +2100,7 @@ fn parallel_phases_independent() {
         created: 0, modified: 0,
         omap_root: omap1.root(), next_oid: omap1.next_oid(),
         encrypted: false, keybag_block: 0, encryption_mode: 0,
+        volume_uuid: [0; 16], vkb_mirror: 0,
     };
 
     // Volume 2
@@ -2098,6 +2118,7 @@ fn parallel_phases_independent() {
         created: 0, modified: 0,
         omap_root: omap2.root(), next_oid: omap2.next_oid(),
         encrypted: false, keybag_block: 0, encryption_mode: 0,
+        volume_uuid: [0; 16], vkb_mirror: 0,
     };
 
     let mut container_omap = ObjectMap::new(OID_FIRST);
@@ -2220,6 +2241,8 @@ fn fsck_per_file_encrypted_clean() {
         encrypted: true,
         keybag_block: 0, // No actual keybag in unit test — fsck checks structure only.
         encryption_mode: 2,
+        volume_uuid: [0; 16],
+        vkb_mirror: 0,
     };
 
     let mut container_omap = ObjectMap::new(OID_FIRST);
@@ -2612,4 +2635,112 @@ fn a_drifted_usage_counter_is_reported_and_repaired() {
     let fixed = fsck_repair(&mut dev, &mut alloc, &mut sb).unwrap();
     assert_eq!(fixed.usage_corrected, 1);
     assert!(fixed.post_repair_clean, "repairing the counter left the image dirty");
+}
+
+// ── Container keybag audit (MED-2 / L6) ─────────────────────────────
+//
+// The audit's one soft case: a rekey that crashed after its barrier but
+// before the slot write leaves a durable CKB NEWER than the checkpoint that
+// names it — the CRC mismatches and the keybag is intact. That is a warning,
+// not an error; anything else that mismatches stays the hard error.
+
+/// A device with a CKB pair written at fixed blocks, and a superblock that
+/// points at them. Returns the device, the superblock, and the block the
+/// primary CKB occupies.
+fn setup_ckb_audit(
+    ckb_gen: u64, recorded_gen: u64, recorded_crc_of_gen: u64,
+) -> (TempDir, BlockDevice, Superblock, u64) {
+    use crate::crypto::ContainerKeybag;
+
+    let (dir, dev, _alloc) = setup(500);
+    let ckb_block = 100u64;
+    let ckb_mirror = 101u64;
+
+    // The block as it stands on disk.
+    let mut ckb = ContainerKeybag::new();
+    ckb.set_generation(ckb_gen);
+    dev.write_block_plain(ckb_block, &ckb.to_block()).unwrap();
+    dev.write_block_plain(ckb_mirror, &ckb.to_block()).unwrap();
+
+    // What the checkpoint vouches for (possibly an older generation).
+    let mut recorded = ContainerKeybag::new();
+    recorded.set_generation(recorded_crc_of_gen);
+
+    let mut sb = Superblock::new(500, FIRST_DATA_BLOCK, 1, FIRST_DATA_BLOCK + 1, 1);
+    sb.ckb_block = ckb_block;
+    sb.ckb_mirror = ckb_mirror;
+    sb.ckb_generation = recorded_gen;
+    sb.ckb_crc32c = crate::checksum::crc32c(&recorded.to_block());
+    dev.sync().unwrap();
+    (dir, dev, sb, ckb_block)
+}
+
+#[test]
+fn ckb_audit_clean_when_the_checkpoint_vouches_for_these_bytes() {
+    let (_dir, dev, sb, _) = setup_ckb_audit(3, 3, 3);
+    let mut report = FsckReport::default();
+    audit_container_keybag(&dev, &sb, &mut report);
+    assert!(report.findings.is_empty(),
+        "a vouched-for CKB must produce no findings: {:?}", report.findings);
+}
+
+#[test]
+fn ckb_audit_a_torn_rekey_is_a_warning_not_an_error() {
+    // On disk gen 5; the recovered checkpoint vouches for gen 4's bytes.
+    let (_dir, dev, sb, _) = setup_ckb_audit(5, 4, 4);
+    let mut report = FsckReport::default();
+    audit_container_keybag(&dev, &sb, &mut report);
+    assert_eq!(report.count(Severity::Error), 0,
+        "a newer-than-checkpoint CKB is a torn rekey, not corruption: {:?}",
+        report.findings);
+    assert_eq!(report.count(Severity::Warning), 1);
+    assert!(report.findings[0].message.contains("newer than the checkpoint"),
+        "the warning must say what happened: {}", report.findings[0].message);
+    assert!(report.is_clean(), "a torn rekey must not fail fsck");
+}
+
+#[test]
+fn ckb_audit_a_stale_or_equal_mismatch_stays_an_error() {
+    // Same CRC mismatch, but the on-disk generation is NOT ahead of the
+    // checkpoint's — that is not a torn rekey, that is wrong bytes.
+    let (_dir, dev, sb, _) = setup_ckb_audit(4, 4, 3);
+    let mut report = FsckReport::default();
+    audit_container_keybag(&dev, &sb, &mut report);
+    assert_eq!(report.count(Severity::Error), 1,
+        "a mismatch at or behind the checkpoint generation stays an error: {:?}",
+        report.findings);
+    assert!(report.findings[0].message.contains("does not match the checkpoint"));
+}
+
+#[test]
+fn ckb_audit_an_unreadable_primary_reports_the_mirrors_condition() {
+    use crate::crypto::ContainerKeybag;
+
+    let (dir, dev, _alloc) = setup(500);
+    let mut sb = Superblock::new(500, FIRST_DATA_BLOCK, 1, FIRST_DATA_BLOCK + 1, 1);
+    // Out-of-bounds "primary": read_block_raw refuses it. A valid mirror.
+    sb.ckb_block = 499 + 1;
+    sb.ckb_mirror = 101;
+    let mut ckb = ContainerKeybag::new();
+    ckb.set_generation(1);
+    dev.write_block_plain(101, &ckb.to_block()).unwrap();
+    dev.sync().unwrap();
+
+    let mut report = FsckReport::default();
+    audit_container_keybag(&dev, &sb, &mut report);
+    assert_eq!(report.count(Severity::Error), 1,
+        "a lost primary is redundancy loss and stays an error");
+    assert!(report.findings[0].message.contains("still parses"),
+        "the message must say the mirror survives: {}", report.findings[0].message);
+
+    // Mirror lost too: the message must say so.
+    let mut sb2 = sb;
+    sb2.ckb_mirror = 499 + 2;
+    let mut report2 = FsckReport::default();
+    audit_container_keybag(&dev, &sb2, &mut report2);
+    assert_eq!(report2.count(Severity::Error), 1);
+    assert!(report2.findings[0].message.contains("is also lost"),
+        "the message must say the mirror is gone too: {}",
+        report2.findings[0].message);
+    drop(dir);
 }

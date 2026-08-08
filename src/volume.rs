@@ -140,6 +140,13 @@ pub const MAX_VOLUME_NAME: usize = 255;
 ///   used_blocks:      u64
 ///   created:          u64  (timestamp ns)
 ///   modified:         u64  (timestamp ns)
+///   omap_root:        u64  (v7+)
+///   next_oid:         u64  (v7+)
+///   encrypted:        u8   (v8+)
+///   keybag_block:     u64  (v8+)
+///   encryption_mode:  u8   (v8b+)
+///   volume_uuid:      [u8; 16]  (v8l+)
+///   vkb_mirror:       u64  (v8l+)
 #[derive(Debug, Clone)]
 pub struct VolumeRecord {
     pub volume_id: u64,
@@ -159,16 +166,26 @@ pub struct VolumeRecord {
     pub encrypted: bool,
     /// Block address of the keybag for this volume (0 = no keybag / not encrypted).
     pub keybag_block: BlockAddress,
-    /// Encryption mode: 0=none, 1=volume-wide (all blocks via BlockDevice),
-    /// 2=per-file (FEK derived from VEK + per-file encryption_id).
+    /// Encryption mode: 0=none, 1=volume-wide v1 (all blocks via BlockDevice),
+    /// 2=per-file v1 (FEK derived from VEK + per-file encryption_id),
+    /// 3=volume-wide v2 (per-volume key hierarchy, keybag located via CKB),
+    /// 4=per-file v2. Modes 0/1/2 keep their existing meanings and code paths.
     pub encryption_mode: u8,
+    /// Stable volume identity for the v2 key hierarchy. Mixed into every
+    /// keybag slot's KDF salt, so key material can never be lifted across
+    /// volumes. All-zero on legacy records (pre-8l) = not a v2 volume.
+    pub volume_uuid: [u8; 16],
+    /// Mirror block of this volume's v2 keybag (0 = no mirror / not v2).
+    /// The primary lives at `keybag_block`; the CKB also records both.
+    pub vkb_mirror: BlockAddress,
 }
 
 impl VolumeRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
         let name_bytes = self.name.as_bytes();
         // 82 + name_len + 9 (1 encrypted bool + 8 keybag_block) + 1 (encryption_mode)
-        let total = 8 + 2 + name_bytes.len() + 8 * 9 + 1 + 8 + 1;
+        // + 16 (volume_uuid) + 8 (vkb_mirror)
+        let total = 8 + 2 + name_bytes.len() + 8 * 9 + 1 + 8 + 1 + 16 + 8;
         let mut buf = vec![0u8; total];
         let mut pos = 0;
 
@@ -186,7 +203,9 @@ impl VolumeRecord {
         buf[pos..pos+8].copy_from_slice(&self.next_oid.to_le_bytes()); pos += 8;
         buf[pos] = if self.encrypted { 1 } else { 0 }; pos += 1;
         buf[pos..pos+8].copy_from_slice(&self.keybag_block.to_le_bytes()); pos += 8;
-        buf[pos] = self.encryption_mode;
+        buf[pos] = self.encryption_mode; pos += 1;
+        buf[pos..pos+16].copy_from_slice(&self.volume_uuid); pos += 16;
+        buf[pos..pos+8].copy_from_slice(&self.vkb_mirror.to_le_bytes());
         buf
     }
 
@@ -239,17 +258,30 @@ impl VolumeRecord {
         // New field (v8b+): encryption_mode.
         // Backward compat: default based on encrypted flag.
         let encryption_mode = if pos < data.len() {
-            data[pos]
+            let mode = data[pos]; pos += 1;
+            mode
         } else if encrypted {
             1 // Legacy volume-wide encryption
         } else {
             0 // No encryption
         };
 
+        // New fields (v8l+): volume_uuid and vkb_mirror.
+        // Backward compat: legacy shorter records get a zero uuid and no mirror.
+        let (volume_uuid, vkb_mirror) = if pos + 24 <= data.len() {
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&data[pos..pos + 16]); pos += 16;
+            let mirror = read_u64(data, pos);
+            (uuid, mirror)
+        } else {
+            ([0u8; 16], 0)
+        };
+
         Ok(VolumeRecord {
             volume_id, name, inode_tree_root, next_inode_id,
             quota_blocks, reserve_blocks, used_blocks, created, modified,
             omap_root, next_oid, encrypted, keybag_block, encryption_mode,
+            volume_uuid, vkb_mirror,
         })
     }
 }
@@ -341,6 +373,8 @@ impl Volume {
         encrypted: false,
         keybag_block: 0,
         encryption_mode: 0,
+        volume_uuid: [0; 16],
+        vkb_mirror: 0,
         };
 
         Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None })
@@ -390,6 +424,8 @@ impl Volume {
         encrypted: false,
         keybag_block: 0,
         encryption_mode: 0,
+        volume_uuid: [0; 16],
+        vkb_mirror: 0,
         };
 
         Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None })

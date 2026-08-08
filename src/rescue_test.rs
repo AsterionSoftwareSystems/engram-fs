@@ -299,6 +299,8 @@ fn forged_catalog_leaf(volume_id: u64, omap_root: BlockAddress) -> [u8; BLOCK_SI
         encrypted: false,
         keybag_block: 0,
         encryption_mode: 0,
+        volume_uuid: [0; 16],
+        vkb_mirror: 0,
     };
     let node = BTreeNode {
         is_leaf: true,
