@@ -604,7 +604,14 @@ pub struct BTree {
     /// is, so the tree carries it and every node it writes inherits it. It
     /// used to be inferred at flush time from whether a key happened to be
     /// installed, which is H22.
-    plain: bool,
+    /// Which key this tree's nodes are written under. `KEY_CONTAINER` is the
+    /// clear-stored container class; a volume slot means that volume's key.
+    ///
+    /// A KeyId rather than the old bool because a container can now hold
+    /// several independently-keyed volumes, and "which key" stopped being
+    /// answerable by one bit. `.plain()` still reads as before at the ~30 call
+    /// sites that only ever meant "container".
+    key: crate::block::KeyId,
     /// Whether to fall back to the other polarity when a node will not parse.
     /// See `tolerate_legacy_polarity`.
     probe_legacy: bool,
@@ -617,22 +624,22 @@ pub struct BTree {
 impl BTree {
     /// Create a new empty B-tree (no root yet). Normal CoW mode.
     pub fn new() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, key: crate::block::KEY_VOLUME_DEFAULT, probe_legacy: false }
     }
 
     /// Create a B-tree with a known root address. Normal CoW mode.
     pub fn with_root(root: BlockAddress) -> Self {
-        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
+        BTree { root, always_cow: false, stale_blocks: Vec::new(), node_type: NodeType::Unknown, key: crate::block::KEY_VOLUME_DEFAULT, probe_legacy: false }
     }
 
     /// Create a new empty B-tree with always-CoW mode enabled.
     pub fn new_versioned() -> Self {
-        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
+        BTree { root: BLOCK_ADDR_INVALID, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, key: crate::block::KEY_VOLUME_DEFAULT, probe_legacy: false }
     }
 
     /// Create a B-tree with a known root and always-CoW mode enabled.
     pub fn with_root_versioned(root: BlockAddress) -> Self {
-        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, plain: false, probe_legacy: false }
+        BTree { root, always_cow: true, stale_blocks: Vec::new(), node_type: NodeType::Unknown, key: crate::block::KEY_VOLUME_DEFAULT, probe_legacy: false }
     }
 
     /// Declare what this tree is, so its nodes carry a type a reader can check.
@@ -645,8 +652,26 @@ impl BTree {
 
     /// Declare this tree's nodes as container metadata, stored in the clear.
     pub fn plain(mut self) -> Self {
-        self.plain = true;
+        self.key = crate::block::KEY_CONTAINER;
         self
+    }
+
+    /// Bind this tree to a specific volume's key slot.
+    pub fn keyed(mut self, key: crate::block::KeyId) -> Self {
+        self.key = key;
+        self
+    }
+
+    /// Rebind an existing tree in place — for a volume told its slot after its
+    /// tree was already built (the mount learns the slot only after the
+    /// catalog is read).
+    pub fn set_key_id(&mut self, key: crate::block::KeyId) {
+        self.key = key;
+    }
+
+    /// The slot this tree's nodes are written under.
+    pub fn key_id(&self) -> crate::block::KeyId {
+        self.key
     }
 
     /// Tolerate nodes written in the other polarity by an older build.
@@ -670,17 +695,17 @@ impl BTree {
 
     /// True if this tree's nodes are stored in the clear.
     pub fn is_plain(&self) -> bool {
-        self.plain
+        self.key == crate::block::KEY_CONTAINER
     }
 
     /// The two class-aware I/O primitives every node read and write goes
     /// through, so the class is decided in one place instead of ten.
     fn rd(&self, dev: &BlockDevice, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
-        if self.plain { dev.read_block_plain(addr, buf) } else { dev.read_block(addr, buf) }
+        dev.read_block_keyed(addr, buf, self.key)
     }
 
     fn wr(&self, dev: &BlockDevice, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
-        if self.plain { dev.write_block_plain(addr, buf) } else { dev.write_block(addr, buf) }
+        dev.write_block_keyed(addr, buf, self.key)
     }
 
     /// What this tree stamps its nodes as.
@@ -716,7 +741,7 @@ impl BTree {
             Ok(node) => return Ok(node),
             Err(e) => e,
         };
-        if !(self.probe_legacy && self.plain && dev.is_encrypted()) {
+        if !(self.probe_legacy && self.is_plain() && dev.is_encrypted()) {
             return Err(first);
         }
         let mut alt = zero_block();

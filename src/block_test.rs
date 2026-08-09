@@ -655,12 +655,12 @@ fn stored_crc_covers_ciphertext_when_the_key_is_installed() {
     let data = [0x42u8; BLOCK_SIZE];
 
     // No key: stored form is the bytes themselves.
-    assert_eq!(dev.stored_crc32c(150, &data), crate::checksum::crc32c(&data));
+    assert_eq!(dev.stored_crc32c(150, &data, KEY_VOLUME_DEFAULT), crate::checksum::crc32c(&data));
 
     let (_kb, vek) = Keybag::create(b"stored-form").unwrap();
     dev.set_encryption_key(vek, 100);
 
-    let crc = dev.stored_crc32c(150, &data);
+    let crc = dev.stored_crc32c(150, &data, KEY_VOLUME_DEFAULT);
     assert_ne!(crc, crate::checksum::crc32c(&data),
         "with a key installed the stored form is ciphertext");
 

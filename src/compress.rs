@@ -653,10 +653,10 @@ pub fn compress_file_offline(
             block[..block_end - block_start].copy_from_slice(&compressed[block_start..block_end]);
 
             let addr = if b == 0 {
-                crate::cow::alloc_and_write(dev, alloc, &block, sampling)
+                crate::cow::alloc_and_write(dev, alloc, &block, sampling, vol.key_id())
             } else {
                 // Prefer the block right after the previous one.
-                crate::cow::alloc_and_write_near(dev, alloc, &block, sampling, written[b as usize - 1])
+                crate::cow::alloc_and_write_near(dev, alloc, &block, sampling, written[b as usize - 1], vol.key_id())
             }.map_err(|e| CompressError::Io(format!("alloc_and_write: {}", e)))?;
 
             if b == 0 {
@@ -808,7 +808,7 @@ pub fn decompress_file_offline(
             let end = std::cmp::min(start + BLOCK_SIZE, uncompressed.len());
             let mut block = crate::block::zero_block();
             block[..end - start].copy_from_slice(&uncompressed[start..end]);
-            let addr = crate::cow::alloc_and_write(dev, alloc, &block, sampling)
+            let addr = crate::cow::alloc_and_write(dev, alloc, &block, sampling, vol.key_id())
                 .map_err(|e| CompressError::Io(format!("alloc_and_write: {}", e)))?;
             block_addrs.push(addr);
         }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::allocator::Allocator;
-use crate::block::{BlockDevice, BLOCK_SIZE, zero_block};
+use crate::block::{BlockDevice, BLOCK_SIZE, zero_block, KEY_VOLUME_DEFAULT};
 use tempfile::TempDir;
 
 /// Helper: create device + allocator, reserve first `reserved` blocks for metadata.
@@ -31,7 +31,7 @@ fn read_back(dev: &mut BlockDevice, addr: u64) -> Block {
 fn alloc_and_write_basic() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
     let data = make_data(0xAA);
-    let addr = alloc_and_write(&mut dev, &mut alloc, &data, 0).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &data, 0, KEY_VOLUME_DEFAULT).unwrap();
 
     assert_eq!(alloc.refcount(addr).unwrap(), 1);
     assert_eq!(read_back(&mut dev, addr), data);
@@ -44,11 +44,11 @@ fn cow_write_sole_owner_in_place() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
 
     let original = make_data(0xBB);
-    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0, KEY_VOLUME_DEFAULT).unwrap();
     let free_before = alloc.free_count();
 
     let updated = make_data(0xCC);
-    let new_addr = cow_write(&mut dev, &mut alloc, addr, &updated, 0).unwrap();
+    let new_addr = cow_write(&mut dev, &mut alloc, addr, &updated, 0, KEY_VOLUME_DEFAULT).unwrap();
 
     // Same address — no new block allocated.
     assert_eq!(new_addr, addr);
@@ -64,12 +64,12 @@ fn cow_write_shared_block_copies() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
 
     let original = make_data(0xDD);
-    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0, KEY_VOLUME_DEFAULT).unwrap();
     clone_block(&mut alloc, addr).unwrap(); // refcount = 2
     let free_before = alloc.free_count();
 
     let updated = make_data(0xEE);
-    let new_addr = cow_write(&mut dev, &mut alloc, addr, &updated, 0).unwrap();
+    let new_addr = cow_write(&mut dev, &mut alloc, addr, &updated, 0, KEY_VOLUME_DEFAULT).unwrap();
 
     // New address — CoW happened.
     assert_ne!(new_addr, addr);
@@ -93,11 +93,11 @@ fn cow_modify_sole_owner() {
     let mut original = zero_block();
     original[0] = 0x01;
     original[1] = 0x02;
-    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0, KEY_VOLUME_DEFAULT).unwrap();
 
     let new_addr = cow_modify(&mut dev, &mut alloc, addr, |block| {
         block[0] = 0xFF;
-    }, 0).unwrap();
+    }, 0, KEY_VOLUME_DEFAULT).unwrap();
 
     assert_eq!(new_addr, addr); // In-place.
     let data = read_back(&mut dev, addr);
@@ -111,12 +111,12 @@ fn cow_modify_shared_block() {
 
     let mut original = zero_block();
     original[0] = 0x42;
-    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 0, KEY_VOLUME_DEFAULT).unwrap();
     clone_block(&mut alloc, addr).unwrap(); // refcount = 2
 
     let new_addr = cow_modify(&mut dev, &mut alloc, addr, |block| {
         block[0] = 0x99;
-    }, 0).unwrap();
+    }, 0, KEY_VOLUME_DEFAULT).unwrap();
 
     assert_ne!(new_addr, addr);
     // Original untouched.
@@ -157,14 +157,14 @@ fn cow_write_unallocated_fails() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
     let data = make_data(0x00);
     // Block 50 was never allocated (refcount 0).
-    let result = cow_write(&mut dev, &mut alloc, 50, &data, 0);
+    let result = cow_write(&mut dev, &mut alloc, 50, &data, 0, KEY_VOLUME_DEFAULT);
     assert!(result.is_err());
 }
 
 #[test]
 fn cow_modify_unallocated_fails() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
-    let result = cow_modify(&mut dev, &mut alloc, 50, |_| {}, 0);
+    let result = cow_modify(&mut dev, &mut alloc, 50, |_| {}, 0, KEY_VOLUME_DEFAULT);
     assert!(result.is_err());
 }
 
@@ -179,7 +179,7 @@ fn alloc_and_write_never_alters_data() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
     let data = make_data(0xAA);
     // sampling_factor=1 used to mean "stamp every block".
-    let addr = alloc_and_write(&mut dev, &mut alloc, &data, 1).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &data, 1, KEY_VOLUME_DEFAULT).unwrap();
     assert_eq!(read_back(&mut dev, addr), data, "block must be byte-identical");
 }
 
@@ -187,7 +187,7 @@ fn alloc_and_write_never_alters_data() {
 fn cow_write_skips_unsampled() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
     let data = make_data(0xBB);
-    let addr = alloc_and_write(&mut dev, &mut alloc, &data, 0).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &data, 0, KEY_VOLUME_DEFAULT).unwrap();
     assert_eq!(read_back(&mut dev, addr), data);
 }
 
@@ -195,11 +195,11 @@ fn cow_write_skips_unsampled() {
 fn cow_modify_never_alters_untouched_bytes() {
     let (_dir, mut dev, mut alloc) = setup(100, 4);
     let original = make_data(0xCC);
-    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 1).unwrap();
+    let addr = alloc_and_write(&mut dev, &mut alloc, &original, 1, KEY_VOLUME_DEFAULT).unwrap();
 
     let new_addr = cow_modify(&mut dev, &mut alloc, addr, |block| {
         block[0] = 0x42;
-    }, 1).unwrap();
+    }, 1, KEY_VOLUME_DEFAULT).unwrap();
 
     let block = read_back(&mut dev, new_addr);
     assert_eq!(block[0], 0x42);

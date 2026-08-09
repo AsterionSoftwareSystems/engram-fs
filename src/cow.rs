@@ -14,7 +14,7 @@
 /// The caller MUST use the returned address to update pointers.
 
 use crate::allocator::{Allocator, AllocatorError};
-use crate::block::{Block, BlockAddress, BlockDevice, BlockError, zero_block};
+use crate::block::{Block, BlockAddress, BlockDevice, BlockError, KeyId, zero_block};
 // A CRC32C footer cannot live inside a data block: bytes [4092..4096] are the
 // user's, and stamping them destroyed 4 bytes of every sampled block. Data
 // blocks are written verbatim and their checksum is recorded out-of-band, in
@@ -31,9 +31,9 @@ use crate::integrity::is_sampled;
 /// could not verify those entries without the passphrase, and worse, they
 /// doubled as a 32-bit plaintext-confirmation oracle readable with no
 /// credential. `stored_crc32c` asks the device what the bytes will become.
-pub(crate) fn record_block_checksum(dev: &BlockDevice, alloc: &mut Allocator, addr: BlockAddress, data: &Block, sampling_factor: u64) {
+pub(crate) fn record_block_checksum(dev: &BlockDevice, alloc: &mut Allocator, addr: BlockAddress, data: &Block, sampling_factor: u64, key: KeyId) {
     if is_sampled(addr, sampling_factor) {
-        alloc.record_checksum(addr, dev.stored_crc32c(addr, data));
+        alloc.record_checksum(addr, dev.stored_crc32c(addr, data, key));
     } else {
         // The block content just changed; any checksum recorded under an
         // earlier (finer) sampling factor is now a false-corruption report.
@@ -91,6 +91,7 @@ pub fn cow_write(
     addr: BlockAddress,
     data: &Block,
     sampling_factor: u64,
+    key: KeyId,
 ) -> Result<BlockAddress, CowError> {
     let rc = alloc.refcount(addr)?;
     if rc == 0 {
@@ -103,15 +104,15 @@ pub fn cow_write(
         // block from a committed checkpoint must relocate: overwriting it
         // would put NEW content behind the OLD checkpoint's extents, so a
         // crash could not roll file content back.
-        dev.write_block(addr, data)?;
-        record_block_checksum(dev, alloc, addr, data, sampling_factor);
+        dev.write_block_keyed(addr, data, key)?;
+        record_block_checksum(dev, alloc, addr, data, sampling_factor, key);
         Ok(addr)
     } else {
         // Shared — full CoW sequence. Use alloc_near for locality:
         // the new block should land in the same chunk as the old one.
         let new_addr = alloc.alloc_near(addr)?;
-        dev.write_block(new_addr, data)?;
-        record_block_checksum(dev, alloc, new_addr, data, sampling_factor);
+        dev.write_block_keyed(new_addr, data, key)?;
+        record_block_checksum(dev, alloc, new_addr, data, sampling_factor, key);
         alloc.unref_block(addr)?;
         Ok(new_addr)
     }
@@ -132,6 +133,7 @@ pub fn cow_modify<F>(
     addr: BlockAddress,
     modifier: F,
     sampling_factor: u64,
+    key: KeyId,
 ) -> Result<BlockAddress, CowError>
 where
     F: FnOnce(&mut Block),
@@ -143,12 +145,12 @@ where
 
     // Read current data.
     let mut data = zero_block();
-    dev.read_block(addr, &mut data)?;
+    dev.read_block_keyed(addr, &mut data, key)?;
 
     // Apply modification.
     modifier(&mut data);
 
-    cow_write(dev, alloc, addr, &data, sampling_factor)
+    cow_write(dev, alloc, addr, &data, sampling_factor, key)
 }
 
 /// Allocate a new block and write initial data to it.
@@ -161,10 +163,11 @@ pub fn alloc_and_write(
     alloc: &mut Allocator,
     data: &Block,
     sampling_factor: u64,
+    key: KeyId,
 ) -> Result<BlockAddress, CowError> {
     let addr = alloc.alloc()?;
-    dev.write_block(addr, data)?;
-    record_block_checksum(dev, alloc, addr, data, sampling_factor);
+    dev.write_block_keyed(addr, data, key)?;
+    record_block_checksum(dev, alloc, addr, data, sampling_factor, key);
     Ok(addr)
 }
 
@@ -179,10 +182,11 @@ pub fn alloc_and_write_near(
     data: &Block,
     sampling_factor: u64,
     hint: BlockAddress,
+    key: KeyId,
 ) -> Result<BlockAddress, CowError> {
     let addr = alloc.alloc_near(hint)?;
-    dev.write_block(addr, data)?;
-    record_block_checksum(dev, alloc, addr, data, sampling_factor);
+    dev.write_block_keyed(addr, data, key)?;
+    record_block_checksum(dev, alloc, addr, data, sampling_factor, key);
     Ok(addr)
 }
 
@@ -203,12 +207,13 @@ pub fn alloc_and_write_encrypted(
     plaintext: &Block,
     sampling_factor: u64,
     fek: &crate::crypto::Vek,
+    key: KeyId,
 ) -> Result<BlockAddress, CowError> {
     let addr = alloc.alloc()?;
     let mut data = *plaintext;
     crate::crypto::aes_xts_encrypt_block(fek, addr, &mut data);
-    dev.write_block(addr, &data)?;
-    record_block_checksum(dev, alloc, addr, &data, sampling_factor);
+    dev.write_block_keyed(addr, &data, key)?;
+    record_block_checksum(dev, alloc, addr, &data, sampling_factor, key);
     Ok(addr)
 }
 
@@ -222,6 +227,7 @@ pub fn cow_modify_encrypted<F>(
     fek: &crate::crypto::Vek,
     modifier: F,
     sampling_factor: u64,
+    key: KeyId,
 ) -> Result<BlockAddress, CowError>
 where
     F: FnOnce(&mut Block),
@@ -232,7 +238,7 @@ where
     }
 
     let mut data = zero_block();
-    dev.read_block(addr, &mut data)?;
+    dev.read_block_keyed(addr, &mut data, key)?;
     crate::crypto::aes_xts_decrypt_block(fek, addr, &mut data);
     modifier(&mut data);
 
@@ -242,8 +248,8 @@ where
         alloc.alloc_near(addr)?
     };
     crate::crypto::aes_xts_encrypt_block(fek, target, &mut data);
-    dev.write_block(target, &data)?;
-    record_block_checksum(dev, alloc, target, &data, sampling_factor);
+    dev.write_block_keyed(target, &data, key)?;
+    record_block_checksum(dev, alloc, target, &data, sampling_factor, key);
     if target != addr {
         alloc.unref_block(addr)?;
     }

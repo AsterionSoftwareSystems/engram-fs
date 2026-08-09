@@ -302,6 +302,13 @@ pub struct Volume {
     /// Per-file encryption VEK (set when volume with encryption_mode=2 is unlocked).
     /// Used to derive per-file FEKs via `derive_fek(vek, encryption_id)`.
     pub per_file_vek: Option<crate::crypto::Vek>,
+    /// Which device key slot this volume's blocks are written under.
+    ///
+    /// One container can now hold several independently-keyed volumes, so
+    /// "the volume key" stopped being a property of the device and became a
+    /// property of the volume. Defaults to the single-tenant slot; a
+    /// multi-volume mount assigns each volume its own.
+    key: crate::block::KeyId,
 }
 
 impl Volume {
@@ -377,7 +384,7 @@ impl Volume {
         vkb_mirror: 0,
         };
 
-        Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None })
+        Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT })
     }
 
     fn format_inner(
@@ -428,7 +435,7 @@ impl Volume {
         vkb_mirror: 0,
         };
 
-        Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None })
+        Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT })
     }
 
     /// Open an existing volume from its persisted record.
@@ -443,7 +450,7 @@ impl Volume {
     /// error. Use 0 only where there is genuinely no superblock in reach.
     pub fn open(record: VolumeRecord, sampling_factor: u64) -> Self {
         let inode_tree = BTree::with_root(record.inode_tree_root);
-        Volume { record, inode_tree, sampling_factor, per_file_vek: None }
+        Volume { record, inode_tree, sampling_factor, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT }
     }
 
     /// Open an existing volume with always-CoW B-tree (for omap-backed
@@ -451,7 +458,7 @@ impl Volume {
     pub fn open_versioned(record: VolumeRecord, sampling_factor: u64) -> Self {
         let inode_tree = BTree::with_root_versioned(record.inode_tree_root)
             .typed(crate::btree::NodeType::InodeTree);
-        Volume { record, inode_tree, sampling_factor, per_file_vek: None }
+        Volume { record, inode_tree, sampling_factor, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT }
     }
 
     /// Sync the in-memory state back to the record (for persistence).
@@ -1073,7 +1080,7 @@ impl Volume {
                 let end = std::cmp::min(start + BLOCK_SIZE, uncompressed.len());
                 let mut block = crate::block::zero_block();
                 block[..end - start].copy_from_slice(&uncompressed[start..end]);
-                let addr = cow::alloc_and_write(dev, alloc, &block, self.sampling_factor)?;
+                let addr = cow::alloc_and_write(dev, alloc, &block, self.sampling_factor, self.key)?;
                 block_addrs.push(addr);
             }
 
@@ -1159,7 +1166,7 @@ impl Volume {
                 let end = std::cmp::min(start + BLOCK_SIZE, uncompressed.len());
                 let mut block = crate::block::zero_block();
                 block[..end - start].copy_from_slice(&uncompressed[start..end]);
-                let addr = cow::alloc_and_write(dev, alloc, &block, self.sampling_factor)?;
+                let addr = cow::alloc_and_write(dev, alloc, &block, self.sampling_factor, self.key)?;
                 block_addrs.push(addr);
             }
 
@@ -1278,6 +1285,7 @@ impl Volume {
         data: &[u8],
         sampling_factor: u64,
         file_fek: Option<&crate::crypto::Vek>,
+        key: crate::block::KeyId,
     ) -> Result<u64, VolumeError> {
         if data.is_empty() {
             return Ok(0);
@@ -1321,8 +1329,8 @@ impl Volume {
                     // before anything touches the device.
                     let new_addr = match file_fek {
                         Some(fek) => cow::alloc_and_write_encrypted(
-                            dev, alloc, &block, sampling_factor, fek)?,
-                        None => cow::alloc_and_write(dev, alloc, &block, sampling_factor)?,
+                            dev, alloc, &block, sampling_factor, fek, key)?,
+                        None => cow::alloc_and_write(dev, alloc, &block, sampling_factor, key)?,
                     };
                     replacements.push((logical, new_addr));
                     holes_filled += 1;
@@ -1338,9 +1346,9 @@ impl Volume {
                     };
                     let new_addr = match file_fek {
                         Some(fek) => cow::cow_modify_encrypted(
-                            dev, alloc, old_addr, fek, splice, sampling_factor)?,
+                            dev, alloc, old_addr, fek, splice, sampling_factor, key)?,
                         None => cow::cow_modify(
-                            dev, alloc, old_addr, splice, sampling_factor)?,
+                            dev, alloc, old_addr, splice, sampling_factor, key)?,
                     };
 
                     // Only record if address actually changed (rc>1 CoW).
@@ -1430,7 +1438,7 @@ impl Volume {
         // Bulk CoW write: single extent resolution + batch replacement.
         // Holes within the write range are filled with freshly allocated blocks.
         let holes_filled = Self::write_data_bulk(dev, alloc, &mut inode, offset, data,
-            self.sampling_factor, fek.as_ref())?;
+            self.sampling_factor, fek.as_ref(), self.key)?;
         self.record.used_blocks += holes_filled;
 
         if end > inode.size {
@@ -1510,7 +1518,7 @@ impl Volume {
                     if let Some(old_addr) = inode.resolve_block(last_logical) {
                         let new_addr = cow::cow_modify(dev, alloc, old_addr, |block| {
                             block[tail_off..].fill(0);
-                        }, self.sampling_factor)?;
+                        }, self.sampling_factor, self.key)?;
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
                     }
@@ -1585,6 +1593,17 @@ impl Volume {
     // ── Per-file encryption ─────────────────────────────────────────
 
     /// Install the volume VEK for per-file encryption (mode=2).
+    /// The device key slot this volume's blocks belong to.
+    pub fn key_id(&self) -> crate::block::KeyId {
+        self.key
+    }
+
+    /// Bind this volume to a key slot, and its inode tree with it.
+    pub fn set_key_id(&mut self, key: crate::block::KeyId) {
+        self.key = key;
+        self.inode_tree.set_key_id(key);
+    }
+
     pub fn set_per_file_vek(&mut self, vek: crate::crypto::Vek) {
         self.per_file_vek = Some(vek);
     }
@@ -2127,7 +2146,7 @@ impl Volume {
         // Bulk CoW write: single extent resolution + batch replacement.
         // Holes within the write range are filled with freshly allocated blocks.
         let holes_filled = Self::write_data_bulk(dev, alloc, &mut inode, offset, data,
-            self.sampling_factor, fek.as_ref())?;
+            self.sampling_factor, fek.as_ref(), self.key)?;
         self.record.used_blocks += holes_filled;
 
         if end > inode.size {
@@ -2222,9 +2241,9 @@ impl Volume {
                         };
                         let new_addr = match fek.as_ref() {
                             Some(fek) => cow::cow_modify_encrypted(
-                                dev, alloc, old_addr, fek, zero_tail, self.sampling_factor)?,
+                                dev, alloc, old_addr, fek, zero_tail, self.sampling_factor, self.key)?,
                             None => cow::cow_modify(
-                                dev, alloc, old_addr, zero_tail, self.sampling_factor)?,
+                                dev, alloc, old_addr, zero_tail, self.sampling_factor, self.key)?,
                         };
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;

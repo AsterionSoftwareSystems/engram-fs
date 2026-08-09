@@ -381,13 +381,18 @@ pub fn defrag_file(
 
     // Copy data from old blocks to new blocks.
     // Copy each block verbatim — data blocks carry no checksum footer.
+    // Both ends of the copy are this volume's blocks, so both use its key.
+    // Reading through another slot would decrypt with the wrong key and write
+    // the garbage back under the right one — a defragmenter that destroys the
+    // file it is tidying.
+    let key = vol.key_id();
     for (i, &old_addr) in old_addrs.iter().enumerate() {
         let mut buf = zero_block();
-        dev.read_block(old_addr, &mut buf)
+        dev.read_block_keyed(old_addr, &mut buf, key)
             .map_err(|e| format!("read block {}: {}", old_addr, e))?;
 
         let new_addr = new_addrs[i];
-        dev.write_block(new_addr, &buf)
+        dev.write_block_keyed(new_addr, &buf, key)
             .map_err(|e| format!("write block {}: {}", new_addr, e))?;
 
         // Data checksums are recorded out-of-band, keyed by address, so moving
@@ -396,7 +401,7 @@ pub fn defrag_file(
         // new address either had no entry, or — worse — still carried one from
         // whatever previously lived at that block, which scrub would report as
         // corruption of a file that is perfectly intact.
-        crate::cow::record_block_checksum(dev, alloc, new_addr, &buf, sampling_factor);
+        crate::cow::record_block_checksum(dev, alloc, new_addr, &buf, sampling_factor, key);
     }
 
     // Build new extent list from allocated runs.

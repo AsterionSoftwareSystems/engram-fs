@@ -118,6 +118,11 @@ pub const KEY_CONTAINER: KeyId = 0;
 /// is known" is a number a gate can check instead of a claim.
 pub const KEY_UNDECLARED: KeyId = u16::MAX;
 
+/// The slot a single-volume session uses. Multi-volume mounts register each
+/// volume and get its own id; everything that predates that lands here, which
+/// is why it is 1 and not something clever.
+pub const KEY_VOLUME_DEFAULT: KeyId = 1;
+
 /// What the device does with blocks written under one key slot.
 ///
 /// Two policies exist because two are constructed. Stage 5 (per-volume keys
@@ -405,9 +410,9 @@ impl BlockDevice {
     /// keep holding plaintext. This is what makes the recorded data checksums
     /// verifiable with no key: scrub compares them against raw disk bytes,
     /// so an image can be checked for rot without being unlockable.
-    pub fn stored_crc32c(&self, addr: BlockAddress, data: &Block) -> u32 {
+    pub fn stored_crc32c(&self, addr: BlockAddress, data: &Block, key: KeyId) -> u32 {
         let ring = self.keys.read().unwrap();
-        if let Some((KeyPolicy::Whole(vek), _)) = ring.get(1) {
+        if let Some((KeyPolicy::Whole(vek), _)) = ring.get(key) {
             let mut scratch = *data;
             crypto::aes_xts_encrypt_block(vek, addr, &mut scratch);
             crate::checksum::crc32c(&scratch)
@@ -538,7 +543,7 @@ impl BlockDevice {
 
     pub fn read_block(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
         // Slot 1: this session's volume. Single-tenant until stage 5.
-        self.read_inner(addr, buf, 1)
+        self.read_inner(addr, buf, KEY_VOLUME_DEFAULT)
     }
 
     /// Read a block belonging to a structure stored in the clear.
@@ -550,6 +555,19 @@ impl BlockDevice {
     /// worst possible way to find out.
     pub fn read_block_plain(&self, addr: BlockAddress, buf: &mut Block) -> Result<(), BlockError> {
         self.read_inner(addr, buf, KEY_CONTAINER)
+    }
+
+    /// Read a block under a named key slot. The slot decides whether the disk
+    /// bytes are decrypted and with which key — never ambient device state,
+    /// which is what let two volumes with two keys share one `&BlockDevice`
+    /// across rayon threads without a lock either of them can see.
+    pub fn read_block_keyed(&self, addr: BlockAddress, buf: &mut Block, key: KeyId) -> Result<(), BlockError> {
+        self.read_inner(addr, buf, key)
+    }
+
+    /// Write a block under a named key slot. See `read_block_keyed`.
+    pub fn write_block_keyed(&self, addr: BlockAddress, buf: &Block, key: KeyId) -> Result<(), BlockError> {
+        self.write_inner(addr, buf, key)
     }
 
     fn read_inner(&self, addr: BlockAddress, buf: &mut Block, key: KeyId) -> Result<(), BlockError> {
@@ -632,7 +650,7 @@ impl BlockDevice {
     /// The block is NOT written to disk here. It is marked dirty and
     /// will be flushed to disk on the next `sync()` call.
     pub fn write_block(&self, addr: BlockAddress, buf: &Block) -> Result<(), BlockError> {
-        self.write_inner(addr, buf, 1)
+        self.write_inner(addr, buf, KEY_VOLUME_DEFAULT)
     }
 
     /// Write a block belonging to a structure stored in the clear — container
