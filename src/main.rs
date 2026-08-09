@@ -1692,8 +1692,13 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
     for (slot, seq) in &checkpoints {
         let state = match engram_fs::checkpoint::checkpoint_rollback(&mut dev, *seq) {
             Ok(target) => {
-                let missing = engram_fs::fsck::checkpoint_missing_blocks(&dev, &target, &alloc);
-                if missing.is_empty() {
+                let (missing, unwalked) =
+                    engram_fs::fsck::checkpoint_missing_blocks(&dev, &target, &alloc);
+                if !unwalked.is_empty() {
+                    // The set of referenced blocks is known-short: "nothing
+                    // missing" cannot be claimed, and "yes" would be a lie.
+                    format!("unknown — {} structure(s) unreadable", unwalked.len())
+                } else if missing.is_empty() {
                     "yes".to_string()
                 } else {
                     format!("no — {} block(s) reused", missing.len())
@@ -1756,7 +1761,19 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
     // those does not restore the old filesystem, it fabricates one over live
     // data — and the orphan sweep below would then free everything the
     // fabricated tree fails to reach. Refuse before writing anything.
-    let missing = engram_fs::fsck::checkpoint_missing_blocks(&dev, &sb, &alloc);
+    let (missing, unwalked) = engram_fs::fsck::checkpoint_missing_blocks(&dev, &sb, &alloc);
+    if !unwalked.is_empty() {
+        // A generation whose trees will not read has an unknown reference
+        // set: nothing it points at can be proved still allocated, so the
+        // gate cannot distinguish "recoverable" from "fabricates a
+        // filesystem over live data". Refuse, as for the missing case.
+        return Err(format!(
+            "checkpoint seq {} cannot be proved recoverable: {} structure(s) it \
+             references could not be walked ({}). Rolling back against a reference \
+             set known to be short would risk building a filesystem over other \
+             files' data. Repair the image first, or roll back to a newer slot.",
+            target_seq, unwalked.len(), unwalked.join("; ")));
+    }
     if !missing.is_empty() {
         let sample: Vec<String> = missing.iter().take(5).map(|b| b.to_string()).collect();
         return Err(format!(

@@ -2477,14 +2477,72 @@ fn missing_blocks_marks_a_released_generation_unrecoverable() {
     }
 
     // The newest checkpoint is always a legal target.
-    assert!(checkpoint_missing_blocks(&dev, &sb, &alloc).is_empty(),
+    let (missing, unwalked) = checkpoint_missing_blocks(&dev, &sb, &alloc);
+    assert!(unwalked.is_empty(), "a healthy generation walks clean: {:?}", unwalked);
+    assert!(missing.is_empty(),
         "the current checkpoint must be recoverable");
 
     // The first one is not: its blocks went back to the free pool generations
     // ago and now belong to other files.
     let oldest = crate::checkpoint::checkpoint_rollback(&mut dev, seqs[0]).unwrap();
-    assert!(!checkpoint_missing_blocks(&dev, &oldest, &alloc).is_empty(),
+    let (missing, unwalked) = checkpoint_missing_blocks(&dev, &oldest, &alloc);
+    assert!(unwalked.is_empty(), "a healthy generation walks clean: {:?}", unwalked);
+    assert!(!missing.is_empty(),
         "a released generation must be reported as unrecoverable");
+}
+
+/// A retained generation whose trees will not read holds blocks that are
+/// still allocated. A discarded walk failure reports those blocks as
+/// orphans — the set --repair frees. The failure must be named, and the
+/// orphan direction of the bitmap check must suspend instead.
+#[test]
+fn unwalkable_retained_generation_is_named_and_frees_nothing() {
+    let (_dir, mut dev, mut alloc) = setup(400);
+    reserve_meta(&mut alloc);
+
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 1, "t", 0, 0).unwrap();
+    let mut sb = make_sb(400, vol.inode_tree_root());
+
+    let commit = |dev: &mut BlockDevice, alloc: &mut Allocator,
+                      vol: &Volume, omap: &mut ObjectMap, sb: &mut Superblock| {
+        omap.flush(dev, alloc).unwrap();
+        alloc.flush(dev).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        crate::checkpoint::checkpoint_commit(dev, sb, alloc).unwrap();
+    };
+
+    // Two commits, so the first becomes the retained generation — with a
+    // checksum tree the second commit's CoW relocated, i.e. retained blocks
+    // that ONLY the retained walk can account for.
+    for i in 0..2u8 {
+        let f = vol.create_inode_with_omap(&mut dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, f.id,
+            &vec![i; 2 * BLOCK_SIZE]).unwrap();
+        commit(&mut dev, &mut alloc, &vol, &mut omap, &mut sb);
+    }
+    assert!(fsck(&mut dev, &mut alloc, &sb).is_clean(),
+        "the image starts clean");
+
+    // Break the retained generation's checksum tree: retarget its root past
+    // the end of the device, so the walk fails before it reaches a node.
+    let mut prev = crate::checkpoint::previous_checkpoint(&dev, sb.checkpoint_seq)
+        .expect("a retained generation exists after two commits");
+    prev.checksum_tree_root = sb.block_count + 100;
+
+    let (report, _refs, _reach) = fsck_inner_with_retained(&dev, &alloc, &sb, Some(&prev));
+
+    assert!(report.findings.iter().any(|f|
+            f.category == "retained" && f.severity == Severity::Error),
+        "the unwalkable retained generation must be named:\n{}", report);
+    assert!(!report.findings.iter().any(|f|
+            f.category == "bitmap" && f.message.contains("orphan")),
+        "a short reachable set must not produce orphan findings:\n{}", report);
 }
 
 /// A directory that is its own ancestor makes a path that never ends —

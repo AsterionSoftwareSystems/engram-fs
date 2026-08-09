@@ -445,25 +445,37 @@ pub fn fsck(
 /// storage has been handed to other files. Rolling back to one of those does
 /// not restore old data — it builds a tree over whatever lives there now.
 /// This is the evidence a rollback needs before it is allowed to run.
+///
+/// The second half of the pair names every walk that failed while the set
+/// was being built. An empty `missing` means recoverable ONLY when the
+/// second half is also empty: a walk that failed contributes no referenced
+/// blocks at all, so "nothing is missing" would otherwise be asserted of a
+/// generation nobody looked at — and rollback would proceed over reused
+/// storage with the gate's blessing.
 pub fn checkpoint_missing_blocks(
     dev: &BlockDevice,
     sb: &Superblock,
     alloc: &Allocator,
-) -> Vec<BlockAddress> {
+) -> (Vec<BlockAddress>, Vec<String>) {
     let mut blocks: HashSet<BlockAddress> = HashSet::new();
-    collect_checkpoint_blocks_split(dev, sb, &mut blocks, None);
+    let unwalked = collect_checkpoint_blocks_split(dev, sb, &mut blocks, None);
     let mut missing: Vec<BlockAddress> = blocks
         .into_iter()
         .filter(|&b| !alloc.is_used(b).unwrap_or(true))
         .collect();
     missing.sort_unstable();
-    missing
+    (missing, unwalked)
 }
 
 /// Every block a checkpoint's trees reference: omap nodes, the physical blocks
 /// those map to, the inode tree, and the raw refcount/checksum trees.
-/// Best-effort — a retained generation that no longer parses simply
-/// contributes nothing.
+///
+/// Returns the names of every walk that failed. This set feeds retain/free
+/// decisions (fsck's retained generation, the rollback gate), and a walk that
+/// fails and is discarded does not contribute fewer blocks — it contributes
+/// none, which both callers read as "nothing holds these". Each failure is
+/// named so the caller can refuse the decision the short set would have fed;
+/// a failed walk's partial nodes are dropped, as in recover_orphans.
 /// `container_out`, when given, receives only the CONTAINER half of what this
 /// collects. The retained generation holds both halves — the allocator's trees
 /// and the catalogs, which are stored in the clear, and the volume's own omap
@@ -476,22 +488,26 @@ fn collect_checkpoint_blocks_split(
     sb: &Superblock,
     out: &mut HashSet<BlockAddress>,
     mut container_out: Option<&mut HashSet<BlockAddress>>,
-) {
+) -> Vec<String> {
+    let mut unwalked: Vec<String> = Vec::new();
     macro_rules! container {
         ($nodes:expr) => {
             if let Some(c) = container_out.as_deref_mut() { c.extend($nodes.iter().copied()); }
         };
     }
-    for (root, _) in [
+    for (root, name) in [
         (sb.refcount_tree_root, "refcount"),
         (sb.checksum_tree_root, "checksum"),
     ] {
         if root != 0 && root != BLOCK_ADDR_INVALID {
             let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
-            if tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
-                container!(nodes);
-                out.extend(nodes);
+            match tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())) {
+                Ok(()) => {
+                    container!(nodes);
+                    out.extend(nodes);
+                }
+                Err(e) => unwalked.push(format!("{} tree at {}: {}", name, root, e)),
             }
         }
     }
@@ -502,13 +518,20 @@ fn collect_checkpoint_blocks_split(
     if sb.container_omap_root != 0 && sb.container_omap_root != BLOCK_ADDR_INVALID {
         let cont_tree = BTree::with_root(sb.container_omap_root).plain();
         let mut nodes: Vec<BlockAddress> = Vec::new();
-        if cont_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
-            container!(nodes);
-            out.extend(nodes);
+        match cont_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())) {
+            Ok(()) => {
+                container!(nodes);
+                out.extend(nodes);
+            }
+            Err(e) => unwalked.push(format!(
+                "container omap tree at {}: {}", sb.container_omap_root, e)),
         }
         let cont = ObjectMap::with_root(sb.container_omap_root, sb.container_omap_next_oid).plain();
         let mut mapped: Vec<BlockAddress> = Vec::new();
-        let _ = cont.for_each(dev, |_oid, phys| { mapped.push(phys); true });
+        if let Err(e) = cont.for_each(dev, |_oid, phys| { mapped.push(phys); true }) {
+            unwalked.push(format!(
+                "container omap entries at {}: {}", sb.container_omap_root, e));
+        }
         container!(mapped);
         out.extend(mapped.iter().copied());
 
@@ -519,7 +542,9 @@ fn collect_checkpoint_blocks_split(
             }
             let tree = BTree::with_root(root).plain();
             let mut nodes: Vec<BlockAddress> = Vec::new();
-            let _ = tree.walk_all_with_omap(dev, &cont, &mut nodes, |_k, _v| Ok(()));
+            if let Err(e) = tree.walk_all_with_omap(dev, &cont, &mut nodes, |_k, _v| Ok(())) {
+                unwalked.push(format!("catalog tree at {}: {}", root, e));
+            }
             container!(nodes);
             out.extend(nodes);
         }
@@ -528,17 +553,20 @@ fn collect_checkpoint_blocks_split(
     if sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID {
         let omap_tree = BTree::with_root(sb.omap_root);
         let mut nodes: Vec<BlockAddress> = Vec::new();
-        if omap_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok() {
-            out.extend(nodes);
+        match omap_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())) {
+            Ok(()) => out.extend(nodes),
+            Err(e) => unwalked.push(format!("omap tree at {}: {}", sb.omap_root, e)),
         }
         let om = ObjectMap::with_root(sb.omap_root, sb.next_oid);
-        let _ = om.for_each(dev, |_oid, phys| { out.insert(phys); true });
+        if let Err(e) = om.for_each(dev, |_oid, phys| { out.insert(phys); true }) {
+            unwalked.push(format!("omap entries at {}: {}", sb.omap_root, e));
+        }
 
         // Data blocks of every inode in that generation.
         if sb.volume_root != BLOCK_ADDR_INVALID {
             let inode_tree = BTree::with_root(sb.volume_root);
             let mut nodes: Vec<BlockAddress> = Vec::new();
-            let _ = inode_tree.walk_all_with_omap(dev, &om, &mut nodes, |_k, value| {
+            if let Err(e) = inode_tree.walk_all_with_omap(dev, &om, &mut nodes, |_k, value| {
                 if let Ok((inode, _ov)) = crate::inode::Inode::from_bytes_ext(value) {
                     if !inode.is_dir() {
                         for ext in &inode.extents {
@@ -553,10 +581,13 @@ fn collect_checkpoint_blocks_split(
                     }
                 }
                 Ok(())
-            });
+            }) {
+                unwalked.push(format!("inode tree at {}: {}", sb.volume_root, e));
+            }
             out.extend(nodes);
         }
     }
+    unwalked
 }
 
 /// `retained` is the previous checkpoint the allocator deliberately keeps
@@ -573,6 +604,11 @@ pub(crate) fn fsck_inner_with_retained(
     // orphan direction of the bitmap check: their blocks never entered the
     // reachable set, so "used but unreachable" stops meaning anything.
     let mut unverified_volumes: u32 = 0;
+    // Same meaning for walks outside the per-volume machinery (the retained
+    // generation, the container omap, the legacy volume omap): a walk that
+    // failed leaves `reachable` short, and "used but unreachable" stops
+    // meaning orphan for every block behind it.
+    let mut reachable_incomplete = false;
 
     // Phase 1: validate superblock fields
     check_superblock(sb, &mut report);
@@ -610,7 +646,20 @@ pub(crate) fn fsck_inner_with_retained(
     if let Some(prev) = retained {
         let mut prev_blocks: HashSet<BlockAddress> = HashSet::new();
         let mut prev_container: HashSet<BlockAddress> = HashSet::new();
-        collect_checkpoint_blocks_split(dev, prev, &mut prev_blocks, Some(&mut prev_container));
+        let unwalked =
+            collect_checkpoint_blocks_split(dev, prev, &mut prev_blocks, Some(&mut prev_container));
+        // A retained generation that could not be walked in full contributes
+        // a short reachable set, and every block it still holds reads as an
+        // orphan — the exact set --repair then frees. Name the failure; the
+        // finding's category is one the repair gate refuses on, and the flag
+        // suppresses the orphan direction of the bitmap check, whose premise
+        // (reachable is complete) no longer holds.
+        if !unwalked.is_empty() {
+            report.add(Severity::Error, "retained", format!(
+                "retained checkpoint could not be walked in full ({}); the blocks \
+                 it holds cannot be told from orphans", unwalked.join("; ")));
+            reachable_incomplete = true;
+        }
         // Retention is best-effort: a one-shot CLI command commits with the
         // releasing variant, which frees the previous generation on purpose
         // (nothing would ever release it otherwise). Counting a deliberately
@@ -704,7 +753,14 @@ pub(crate) fn fsck_inner_with_retained(
         }
         // Also mark physical targets of container omap entries.
         let mut co_phys: Vec<BlockAddress> = Vec::new();
-        let _ = container_omap.for_each(dev, |_oid, phys| { co_phys.push(phys); true });
+        if let Err(e) = container_omap.for_each(dev, |_oid, phys| { co_phys.push(phys); true }) {
+            // The catalogs live behind these mappings; targets the walk never
+            // reached look unreferenced, and "unreachable" is what the orphan
+            // direction frees. The category is one the repair gate refuses on.
+            report.add(Severity::Error, "container_omap",
+                format!("container omap entry walk failed: {}", e));
+            reachable_incomplete = true;
+        }
         for addr in co_phys { reachable.insert(addr); }
     }
 
@@ -822,9 +878,18 @@ pub(crate) fn fsck_inner_with_retained(
                             let om = ObjectMap::with_root(
                                 vol_rec.omap_root, vol_rec.next_oid);
                             let mut omap_phys: Vec<BlockAddress> = Vec::new();
-                            let _ = om.for_each(dev, |_oid, phys| {
+                            // An Error finding here also marks the volume
+                            // unverified below (vr.walked), which suspends the
+                            // orphan direction for the whole image — the
+                            // mappings this walk missed are exactly the blocks
+                            // that would read as orphans.
+                            if let Err(e) = om.for_each(dev, |_oid, phys| {
                                 omap_phys.push(phys); true
-                            });
+                            }) {
+                                vr.report.add(Severity::Error, "omap",
+                                    format!("omap entry walk for volume '{}' failed: {}",
+                                        vol_rec.name, e));
+                            }
                             for addr in omap_phys { vr.reachable.insert(addr); }
                             Some(om)
                         } else {
@@ -935,7 +1000,15 @@ pub(crate) fn fsck_inner_with_retained(
             omap = Some(ObjectMap::with_root(sb.omap_root, sb.next_oid));
             let omap_ref = omap.as_ref().unwrap();
             let mut omap_phys_addrs: Vec<BlockAddress> = Vec::new();
-            let _ = omap_ref.for_each(dev, |_oid, phys| { omap_phys_addrs.push(phys); true });
+            // The legacy branch has no per-volume walked tracking, so the
+            // suppression the multi-volume merge gets from vr.walked is done
+            // by hand: a failed entry walk leaves reachable short, and every
+            // block behind it would read as an orphan.
+            if let Err(e) = omap_ref.for_each(dev, |_oid, phys| { omap_phys_addrs.push(phys); true }) {
+                report.add(Severity::Error, "omap",
+                    format!("omap entry walk failed: {}", e));
+                reachable_incomplete = true;
+            }
             for addr in omap_phys_addrs { reachable.insert(addr); }
         }
 
@@ -1002,7 +1075,8 @@ pub(crate) fn fsck_inner_with_retained(
             check_refcounts(alloc, sb, &computed_refs, &mut r);
             r
         },
-        || check_bitmap_parallel(alloc, sb, &reachable, unverified_volumes > 0),
+        || check_bitmap_parallel(alloc, sb, &reachable,
+            unverified_volumes > 0 || reachable_incomplete),
     );
     report.merge(refcount_report);
     report.merge(bitmap_report);
@@ -2086,10 +2160,17 @@ fn check_snapshot_catalog(
         // Walk snapshot's omap entries
         let snap_omap = ObjectMap::with_root(rec.omap_root, rec.next_oid);
         let mut snap_phys: Vec<BlockAddress> = Vec::new();
-        let _ = snap_omap.for_each(dev, |_oid, phys| {
+        // Same rule as the inode walk below: a discarded failure does not
+        // report fewer held blocks, it reports none — and "snapshot" is a
+        // category the repair gate refuses to free against.
+        if let Err(e) = snap_omap.for_each(dev, |_oid, phys| {
             snap_phys.push(phys);
             true
-        });
+        }) {
+            report.add(Severity::Error, "snapshot", format!(
+                "snapshot '{}' omap entry walk failed, so the blocks it maps \
+                 cannot be counted: {}", rec.name, e));
+        }
         for addr in &snap_phys {
             reachable.insert(*addr);
             // NOT added to computed_refs: same blocks as snap inode tree walk.
@@ -2159,7 +2240,11 @@ fn check_snapshot_catalog(
             for dir_root in snap_dir_roots {
                 let dir_tree = BTree::with_root(dir_root);
                 let mut dir_nodes: Vec<BlockAddress> = Vec::new();
-                let _ = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(()));
+                if let Err(e) = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(())) {
+                    report.add(Severity::Error, "snapshot", format!(
+                        "snapshot '{}' directory tree at {} could not be walked, so \
+                         the blocks it holds cannot be counted: {}", rec.name, dir_root, e));
+                }
                 for addr in dir_nodes {
                     reachable.insert(addr);
                     *computed_refs.entry(addr).or_insert(0) += 1;
@@ -2169,7 +2254,11 @@ fn check_snapshot_catalog(
             for xattr_root in snap_xattr_roots {
                 let xattr_tree = BTree::with_root(xattr_root);
                 let mut xattr_nodes: Vec<BlockAddress> = Vec::new();
-                let _ = xattr_tree.walk_all_with_omap(dev, &snap_omap, &mut xattr_nodes, |_k, _v| Ok(()));
+                if let Err(e) = xattr_tree.walk_all_with_omap(dev, &snap_omap, &mut xattr_nodes, |_k, _v| Ok(())) {
+                    report.add(Severity::Error, "snapshot", format!(
+                        "snapshot '{}' xattr tree at {} could not be walked, so \
+                         the blocks it holds cannot be counted: {}", rec.name, xattr_root, e));
+                }
                 for addr in xattr_nodes {
                     reachable.insert(addr);
                     *computed_refs.entry(addr).or_insert(0) += 1;
@@ -3058,7 +3147,7 @@ pub fn fsck_repair(
         .filter(|f| matches!(f.category,
             "snapshot" | "container_omap" | "volume_catalog" | "omap"
             | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
-            | "unverified" | "cross_volume"))
+            | "unverified" | "cross_volume" | "retained"))
         .map(|f| f.category)
         .collect();
     if !incomplete.is_empty() {

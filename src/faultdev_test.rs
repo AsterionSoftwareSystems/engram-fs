@@ -345,7 +345,8 @@ fn a_block_freed_this_transaction_outlives_the_next_commit() {
     // And that previous checkpoint is genuinely reachable.
     let prev = previous_checkpoint(&dev, sb.checkpoint_seq);
     assert!(prev.is_some(), "the retained generation is not in the ring");
-    let missing = crate::fsck::checkpoint_missing_blocks(&dev, &prev.unwrap(), &alloc);
+    let (missing, unwalked) = crate::fsck::checkpoint_missing_blocks(&dev, &prev.unwrap(), &alloc);
+    assert!(unwalked.is_empty(), "a healthy generation walks clean: {:?}", unwalked);
     assert!(missing.is_empty(),
         "the retained checkpoint is missing {} block(s) — retention is not working",
         missing.len());
