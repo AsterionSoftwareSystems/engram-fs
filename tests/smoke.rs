@@ -119,7 +119,7 @@ fn smoke_b_symlink_snapshot_fsck() {
         "link_to_tool", sym.id, InodeType::Symlink).unwrap();
 
     // readlink: read back target.
-    let readback = vol.read_at_with_omap(&mut dev, &omap, sym.id, 0, sym.size + target.len() as u64).unwrap();
+    let readback = vol.read_at_with_omap(&mut dev, &alloc, &omap, sym.id, 0, sym.size + target.len() as u64).unwrap();
     assert_eq!(&readback, target);
 
     // Snapshot.
@@ -174,7 +174,7 @@ fn smoke_c_hardlink_unlink_read_fsck() {
     vol.update_inode_with_omap(&mut dev, &mut alloc, &mut omap, &inode).unwrap();
 
     // Read via remaining link — data intact.
-    let data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, 19).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, 19).unwrap();
     assert_eq!(&data, b"hardlink smoke data");
 
     // Verify "original" is gone.
@@ -385,11 +385,11 @@ fn smoke_e_integrity_sampling_fsck() {
         "small.txt", file2.id, InodeType::File).unwrap();
 
     // Read back and verify data is correct (implicit CRC32C verification on read).
-    let readback = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, 2000).unwrap();
+    let readback = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, 2000).unwrap();
     assert_eq!(readback.len(), 2000);
     assert!(readback.iter().all(|&b| b == 0xAB));
 
-    let readback2 = vol.read_at_with_omap(&mut dev, &omap, file2.id, 0, 10).unwrap();
+    let readback2 = vol.read_at_with_omap(&mut dev, &alloc, &omap, file2.id, 0, 10).unwrap();
     assert_eq!(&readback2, b"short data");
 
     // Snapshot.
@@ -570,14 +570,14 @@ fn smoke_i_compression() {
     assert!(stats_multi.blocks_after < stats_multi.blocks_before, "multi-chunk file should compress");
 
     // --- Phase 3: Transparent read ---
-    let readback_small = vol.read_at_with_omap(&dev, &omap, small.id, 0, 8000).unwrap();
+    let readback_small = vol.read_at_with_omap(&dev, &alloc, &omap, small.id, 0, 8000).unwrap();
     assert_eq!(readback_small, small_data, "compressed read must return original data");
 
-    let readback_multi = vol.read_at_with_omap(&dev, &omap, multi.id, 0, 150_000).unwrap();
+    let readback_multi = vol.read_at_with_omap(&dev, &alloc, &omap, multi.id, 0, 150_000).unwrap();
     assert_eq!(readback_multi, multi_data, "multi-chunk compressed read must match");
 
     // Cross-chunk read: read spanning chunk boundary
-    let cross_read = vol.read_at_with_omap(&dev, &omap, multi.id, 65500, 200).unwrap();
+    let cross_read = vol.read_at_with_omap(&dev, &alloc, &omap, multi.id, 65500, 200).unwrap();
     assert_eq!(cross_read, &multi_data[65500..65700]);
 
     // --- Phase 4: Snapshot with compressed files ---
@@ -600,7 +600,7 @@ fn smoke_i_compression() {
     let inode_small_after = vol.get_inode_with_omap(&dev, &omap, small.id).unwrap();
     assert!(!inode_small_after.is_compressed(), "write should decompress the file");
     assert_eq!(inode_small_after.size, 8000);
-    let patched = vol.read_at_with_omap(&dev, &omap, small.id, 0, 8000).unwrap();
+    let patched = vol.read_at_with_omap(&dev, &alloc, &omap, small.id, 0, 8000).unwrap();
     assert_eq!(&patched[..7], b"PATCHED");
     assert_eq!(&patched[7..], &small_data[7..]);
 
@@ -608,7 +608,7 @@ fn smoke_i_compression() {
     decompress_file_offline(&dev, &mut alloc, &mut vol, &mut omap, multi.id).unwrap();
     let inode_multi_after = vol.get_inode_with_omap(&dev, &omap, multi.id).unwrap();
     assert!(!inode_multi_after.is_compressed(), "should be decompressed");
-    let readback_multi2 = vol.read_at_with_omap(&dev, &omap, multi.id, 0, 150_000).unwrap();
+    let readback_multi2 = vol.read_at_with_omap(&dev, &alloc, &omap, multi.id, 0, 150_000).unwrap();
     assert_eq!(readback_multi2, multi_data, "decompressed data must match original");
 
     // --- Phase 7: fsck must be CLEAN ---
@@ -878,7 +878,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         assert!(new_id > 0);
 
         // Verify file is in data volume.
-        let data = vol_data.read_at_with_omap(&dev, &omap_data, new_id, 0, 14).unwrap();
+        let data = vol_data.read_at_with_omap(&dev, &alloc, &omap_data, new_id, 0, 14).unwrap();
         assert_eq!(&data, b"root file data");
 
         // Verify file is gone from root.
@@ -1074,6 +1074,8 @@ fn smoke_k_encryption() {
     {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
@@ -1085,10 +1087,10 @@ fn smoke_k_encryption() {
         let secret_entry = entries.iter().find(|e| e.name == "secret.txt").expect("secret.txt not found");
         let private_entry = entries.iter().find(|e| e.name == "private.dat").expect("private.dat not found");
 
-        let data1 = vol.read_at_with_omap(&dev, &omap, secret_entry.inode_id, 0, 23).unwrap();
+        let data1 = vol.read_at_with_omap(&dev, &alloc, &omap, secret_entry.inode_id, 0, 23).unwrap();
         assert_eq!(&data1, b"encrypted file data one", "file 1 data mismatch");
 
-        let data2 = vol.read_at_with_omap(&dev, &omap, private_entry.inode_id, 0, 22).unwrap();
+        let data2 = vol.read_at_with_omap(&dev, &alloc, &omap, private_entry.inode_id, 0, 22).unwrap();
         assert_eq!(&data2, b"another encrypted file", "file 2 data mismatch");
     }
 
@@ -1179,6 +1181,8 @@ fn smoke_k_encryption() {
     {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
 
@@ -1186,7 +1190,7 @@ fn smoke_k_encryption() {
         // Find secret.txt inode and verify data.
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
         let secret_entry = entries.iter().find(|e| e.name == "secret.txt").expect("secret.txt must survive rekey");
-        let data1 = vol.read_at_with_omap(&dev, &omap, secret_entry.inode_id, 0, 23).unwrap();
+        let data1 = vol.read_at_with_omap(&dev, &alloc, &omap, secret_entry.inode_id, 0, 23).unwrap();
         assert_eq!(&data1, b"encrypted file data one", "file 1 data must survive rekey");
     }
 
@@ -1633,7 +1637,7 @@ fn smoke_n_partial_clone() {
 
     // ── Step 5: Verify dest data matches source blocks 5..15 ──
     for block in 0..10usize {
-        let data = vol.read_at_with_omap(&mut dev, &omap, dest.id, (block as u64) * bs, bs).unwrap();
+        let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, (block as u64) * bs, bs).unwrap();
         let expected = (block + 5) as u8 + 0x30;
         assert!(data.iter().all(|&b| b == expected),
             "SMOKE N: dest block {} should be 0x{:02x}, got 0x{:02x}", block, expected, data[0]);
@@ -1653,7 +1657,7 @@ fn smoke_n_partial_clone() {
     assert_eq!(cloned2, unaligned_len, "should clone exact byte count");
 
     // Verify first byte: source offset 100 is in block 0 (data = 0x30).
-    let head = vol.read_at_with_omap(&mut dev, &omap, dest2.id, 0, 1).unwrap();
+    let head = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest2.id, 0, 1).unwrap();
     assert_eq!(head[0], 0x30, "SMOKE N: unaligned head byte should be 0x30");
 
     // ── Step 7: Flush and fsck → CLEAN ──
@@ -1810,7 +1814,7 @@ fn smoke_p_snapshot_restore() {
     vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, &modified_data).unwrap();
 
     // Live file should now have different data in first 2 blocks.
-    let live_data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    let live_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
     assert!(live_data.iter().all(|&b| b == 0xFF),
         "SMOKE P: live file should have modified data");
 
@@ -1823,7 +1827,7 @@ fn smoke_p_snapshot_restore() {
 
     // ── Part 4: Verify restored file matches original data ──
     let restored_data = vol.read_at_with_omap(
-        &mut dev, &omap, restored.id, 0, (BLOCK_SIZE * 4) as u64,
+        &mut dev, &alloc, &omap, restored.id, 0, (BLOCK_SIZE * 4) as u64,
     ).unwrap();
     assert_eq!(restored_data, original_data,
         "SMOKE P: restored file data must match original snapshot data");
@@ -1849,7 +1853,7 @@ fn smoke_p_snapshot_restore() {
     let dir_entries = vol.list_dir_entries_with_omap(&mut dev, &omap, restored_dir.id).unwrap();
     assert_eq!(dir_entries.len(), 1, "SMOKE P: restored dir should have 1 entry");
     assert_eq!(dir_entries[0].name, "inner.txt");
-    let inner_data = vol.read_at_with_omap(&mut dev, &omap, dir_entries[0].inode_id, 0, 16).unwrap();
+    let inner_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dir_entries[0].inode_id, 0, 16).unwrap();
     assert_eq!(&inner_data, b"dir file content",
         "SMOKE P: restored dir file should have original content");
 
@@ -2193,13 +2197,13 @@ fn smoke_s_auto_snapshot_history() {
     // ── Part 5: Verify file data in each snapshot ──
     let (snap_omap1, snap_vol1) = snapshot_open(&rec1, 0);
     let snap_inode1 = snap_vol1.resolve_path_with_omap(&dev, &snap_omap1, "/data.txt").unwrap();
-    let data1 = snap_vol1.read_at_with_omap(&dev, &snap_omap1, snap_inode1, 0, 64).unwrap();
+    let data1 = snap_vol1.read_at_with_omap(&dev, &alloc, &snap_omap1, snap_inode1, 0, 64).unwrap();
     assert_eq!(&data1, b"version-one",
         "SMOKE S: snapshot 1 should see version-one");
 
     let (snap_omap2, snap_vol2) = snapshot_open(&rec2, 0);
     let snap_inode2 = snap_vol2.resolve_path_with_omap(&dev, &snap_omap2, "/data.txt").unwrap();
-    let data2 = snap_vol2.read_at_with_omap(&dev, &snap_omap2, snap_inode2, 0, 64).unwrap();
+    let data2 = snap_vol2.read_at_with_omap(&dev, &alloc, &snap_omap2, snap_inode2, 0, 64).unwrap();
     assert_eq!(&data2, b"version-two-longer",
         "SMOKE S: snapshot 2 should see version-two-longer");
 
@@ -2537,7 +2541,7 @@ fn smoke_x_full_block_roundtrip() {
     ).unwrap();
     vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &payload).unwrap();
 
-    let read = vol.read_at_with_omap(&dev, &omap, f.id, 0, payload.len() as u64).unwrap();
+    let read = vol.read_at_with_omap(&dev, &alloc, &omap, f.id, 0, payload.len() as u64).unwrap();
     assert_eq!(read.len(), payload.len());
     let first_diff = read.iter().zip(&payload).position(|(a, b)| a != b);
     assert!(first_diff.is_none(),
@@ -2547,7 +2551,7 @@ fn smoke_x_full_block_roundtrip() {
     // Overwrite in place (CoW path) and re-verify.
     let second: Vec<u8> = (0..64 * 4096).map(|i| ((i * 7) % 251) as u8).collect();
     vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, f.id, 0, &second).unwrap();
-    let read2 = vol.read_at_with_omap(&dev, &omap, f.id, 0, second.len() as u64).unwrap();
+    let read2 = vol.read_at_with_omap(&dev, &alloc, &omap, f.id, 0, second.len() as u64).unwrap();
     assert_eq!(read2, second, "SMOKE X: rewritten data must round-trip exactly");
 }
 
@@ -3922,6 +3926,8 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
@@ -3929,7 +3935,7 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
         let entry = entries.iter().find(|e| e.name == "roundtrip.txt")
             .expect("roundtrip.txt not found after cold reopen");
-        let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0, 23).unwrap();
+        let data = vol.read_at_with_omap(&dev, &alloc, &omap, entry.inode_id, 0, 23).unwrap();
         assert_eq!(&data, b"v2 hierarchy round trip", "file data must survive a cold reopen");
     }
 
@@ -4161,6 +4167,8 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
     // ── The crash state must be a valid v1 image.
     let mut dev = BlockDevice::open(&path).unwrap();
     let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     assert_eq!(sb.ckb_block, 0, "the committed superblock must still have no CKB");
     let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
     assert_eq!(record.encryption_mode, 1, "the committed record must still be v1");
@@ -4180,7 +4188,7 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
     let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
     let entry = entries.iter().find(|e| e.name == "migrate-me.txt")
         .expect("migrate-me.txt must survive the crashed migrate");
-    let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0, 33).unwrap();
+    let data = vol.read_at_with_omap(&dev, &alloc, &omap, entry.inode_id, 0, 33).unwrap();
     assert_eq!(&data, b"data written under the v1 keybag");
 
     // fsck: CLEAN, or at worst reclaimable orphans — the four fresh blocks
@@ -4265,6 +4273,8 @@ fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
     {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
         let mut primary = zero_block();
@@ -4279,7 +4289,7 @@ fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
         let entry = entries.iter().find(|e| e.name == "mirror.txt")
             .expect("mirror.txt not found");
-        let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0, 27).unwrap();
+        let data = vol.read_at_with_omap(&dev, &alloc, &omap, entry.inode_id, 0, 27).unwrap();
         assert_eq!(&data, b"readable through the mirror");
     }
 }
@@ -4762,6 +4772,8 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
     {
         let mut dev = BlockDevice::open(&path).unwrap();
         let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
@@ -4769,12 +4781,10 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
         let entry = entries.iter().find(|e| e.name == "low-blocks.bin")
             .expect("low-blocks.bin not found after cold reopen");
-        let data = vol.read_at_with_omap(&dev, &omap, entry.inode_id, 0,
+        let data = vol.read_at_with_omap(&dev, &alloc, &omap, entry.inode_id, 0,
             payload.len() as u64).unwrap();
         assert_eq!(data, payload, "file data must read back byte-identical");
 
-        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
-            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         alloc.set_checksum_tree_root(sb.checksum_tree_root);
         let report = fsck::fsck(&mut dev, &alloc, &sb);
         assert!(report.is_clean(), "SMOKE AQ: fsck must be CLEAN after migrate + writes:\n{}",
