@@ -34,6 +34,12 @@ pub fn dispatch(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         "status" => status(ctx, inv),
         "verify" => verify(ctx, inv),
         "rekey" => rekey(ctx, inv),
+        "slots" => slots(ctx, inv),
+        "slot-add" => slot_add(ctx, inv),
+        "slot-remove" => slot_remove(ctx, inv),
+        "recovery" => recovery(ctx, inv),
+        "export-header" => export_header(ctx, inv),
+        "import-header" => import_header(ctx, inv),
         other => Err(
             CtlError::usage("ENG-E-0003", format!("unknown action 'key {}'", other))
                 .ctx("action", JsonValue::s(other)),
@@ -97,6 +103,70 @@ pub fn schema(action: &str) -> Option<JsonValue> {
                 ]),
             ),
             ("note", JsonValue::s("string")),
+        ])),
+        "slots" => Some(JsonValue::obj(vec![
+            ("image", JsonValue::s("string")),
+            ("volume", JsonValue::s("string")),
+            ("generation", JsonValue::s("u64")),
+            ("active", JsonValue::s("u64")),
+            ("capacity", JsonValue::s("u64")),
+            (
+                "slots",
+                JsonValue::arr(vec![JsonValue::obj(vec![
+                    ("slot", JsonValue::s("u64")),
+                    ("state", JsonValue::s("enum:active|empty")),
+                    ("kind", JsonValue::s("enum:passphrase|recovery|keyfile|-")),
+                    ("label", JsonValue::s("string")),
+                    ("created", JsonValue::s("string")),
+                ])]),
+            ),
+        ])),
+        "slot-add" => Some(JsonValue::obj(vec![
+            ("image", JsonValue::s("string")),
+            ("volume", JsonValue::s("string")),
+            ("slot", JsonValue::s("u64")),
+            ("kind", JsonValue::s("enum:passphrase")),
+            ("generation", JsonValue::s("u64")),
+            ("dry_run", JsonValue::s("bool")),
+            ("added", JsonValue::s("bool")),
+            ("note", JsonValue::s("string")),
+        ])),
+        "slot-remove" => Some(JsonValue::obj(vec![
+            ("image", JsonValue::s("string")),
+            ("volume", JsonValue::s("string")),
+            ("slot", JsonValue::s("u64")),
+            ("kind", JsonValue::s("enum:passphrase|recovery|keyfile|unknown")),
+            ("label", JsonValue::s("string")),
+            ("removed_own_slot", JsonValue::s("bool")),
+            ("remaining_active", JsonValue::s("u64")),
+            ("dry_run", JsonValue::s("bool")),
+            ("removed", JsonValue::s("bool")),
+        ])),
+        "recovery" => Some(JsonValue::obj(vec![
+            ("image", JsonValue::s("string")),
+            ("volume", JsonValue::s("string")),
+            ("slot", JsonValue::s("u64")),
+            ("kind", JsonValue::s("enum:recovery")),
+            ("generation", JsonValue::s("u64")),
+            ("dry_run", JsonValue::s("bool")),
+            ("added", JsonValue::s("bool")),
+            ("recovery_key", JsonValue::s("string (present only when added)")),
+        ])),
+        "export-header" => Some(JsonValue::obj(vec![
+            ("image", JsonValue::s("string")),
+            ("volume", JsonValue::s("string")),
+            ("output", JsonValue::s("string")),
+            ("generation", JsonValue::s("u64")),
+            ("bytes", JsonValue::s("u64")),
+        ])),
+        "import-header" => Some(JsonValue::obj(vec![
+            ("image", JsonValue::s("string")),
+            ("volume", JsonValue::s("string")),
+            ("input", JsonValue::s("string")),
+            ("generation", JsonValue::s("u64")),
+            ("rolled_back_watermark", JsonValue::s("bool")),
+            ("dry_run", JsonValue::s("bool")),
+            ("imported", JsonValue::s("bool")),
         ])),
         _ => None,
     }
@@ -601,3 +671,512 @@ fn dash_zero(value: u64) -> String {
 #[cfg(test)]
 #[path = "key_test.rs"]
 mod tests;
+
+// ── Key slots (§2.9, stage 6) ───────────────────────────────────────
+
+/// Gate: slot operations exist only in the v2 hierarchy. v1 keybags hold one
+/// wrapped VEK per block with no slot table — there is nothing to add to or
+/// revoke from, and pretending otherwise would invent semantics the on-disk
+/// format cannot keep.
+fn require_v2(record: &VolumeRecord) -> Result<(), CtlError> {
+    require_encrypted(record)?;
+    if record.encryption_mode < 3 {
+        return Err(CtlError::new("ENG-E-0806", format!(
+            "volume '{}' uses the v1 key hierarchy (mode {}); run \
+             `engram-fs migrate` first", record.name, record.encryption_mode))
+            .ctx("volume", JsonValue::s(record.name.clone())));
+    }
+    Ok(())
+}
+
+/// Read the volume's v2 keybag with the same two checks every mutating path
+/// performs: coherent copy out of the pair (highest generation wins), and the
+/// record's UUID agreeing with the keybag's — a disagreement means the
+/// locator points at ANOTHER volume's keybag, and any write through it would
+/// operate on that volume's credentials.
+fn open_vkb(dev: &BlockDevice, record: &VolumeRecord) -> Result<VolumeKeybag, CtlError> {
+    let vkb = fuse_fs::read_volume_keybag(dev, record.keybag_block, record.vkb_mirror)
+        .map_err(|e| {
+            lib("ENG-E-0801", "parse keybag", e)
+                .ctx("keybag_block", JsonValue::u(record.keybag_block))
+        })?;
+    if record.volume_uuid != [0; 16] && vkb.volume_uuid != record.volume_uuid {
+        return Err(CtlError::new("ENG-E-0801", format!(
+            "keybag at block {} belongs to a different volume",
+            record.keybag_block))
+            .ctx("keybag_block", JsonValue::u(record.keybag_block)));
+    }
+    Ok(vkb)
+}
+
+fn slot_kind_name(kind: u8) -> &'static str {
+    match kind {
+        crate::crypto::SLOT_KIND_PASSPHRASE => "passphrase",
+        crate::crypto::SLOT_KIND_RECOVERY => "recovery",
+        crate::crypto::SLOT_KIND_KEYFILE => "keyfile",
+        _ => "unknown",
+    }
+}
+
+fn slot_label(slot: &crate::crypto::KeySlot) -> String {
+    let len = slot.label.iter().position(|&b| b == 0).unwrap_or(slot.label.len());
+    String::from_utf8_lossy(&slot.label[..len]).into_owned()
+}
+
+/// `key slots` — the slot table, metadata only. No salt, no wrapped key, no
+/// KDF output ever reaches a row.
+fn slots(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
+    use super::table::rfc3339_from_ns;
+
+    let path = inv.target(0)?;
+    let image = image::open_ro(ctx, path)?;
+    let name = volume_name(inv);
+    let (record, _omap) = image.volume(name)?;
+    require_v2(&record)?;
+    let vkb = open_vkb(&image.dev, &record)?;
+
+    let mut rows: Vec<JsonValue> = Vec::new();
+    let mut table = Table::columns(
+        Some(&format!("Key slots: {} (volume '{}')", path, record.name)),
+        vec![
+            Column::right("SLOT"),
+            Column::left("STATE"),
+            Column::left("KIND"),
+            Column::left("LABEL"),
+            Column::left("CREATED"),
+        ],
+    );
+
+    let mut active = 0u64;
+    for (i, slot) in vkb.slots().iter().enumerate() {
+        let is_active = slot.state == SLOT_STATE_ACTIVE;
+        if is_active { active += 1 }
+        let (state, kind, label, created) = if is_active {
+            (
+                "active",
+                slot_kind_name(slot.kind),
+                slot_label(slot),
+                rfc3339_from_ns(slot.created),
+            )
+        } else {
+            ("empty", "-", String::new(), "-".to_string())
+        };
+        table.row(vec![
+            i.to_string(), state.to_string(), kind.to_string(),
+            label.clone(), created.clone(),
+        ]);
+        rows.push(JsonValue::obj(vec![
+            ("slot", JsonValue::u(i as u64)),
+            ("state", JsonValue::s(state)),
+            ("kind", JsonValue::s(kind)),
+            ("label", JsonValue::s(&label)),
+            ("created", JsonValue::s(&created)),
+        ]));
+    }
+    table.note(format!("{} of {} slots active; generation {}",
+        active, crate::crypto::MAX_SLOTS as u64, vkb.generation()));
+
+    let data = JsonValue::obj(vec![
+        ("image", JsonValue::s(path)),
+        ("volume", JsonValue::s(record.name.clone())),
+        ("generation", JsonValue::u(vkb.generation())),
+        ("active", JsonValue::u(active)),
+        ("capacity", JsonValue::u(crate::crypto::MAX_SLOTS as u64)),
+        ("slots", JsonValue::Array(rows)),
+    ]);
+    Ok(CmdOutput::new(data, table))
+}
+
+/// Validate and copy a `--label` into a fresh buffer. 48 bytes on disk; a
+/// longer label is refused rather than silently truncated to a different
+/// string than the operator asked for.
+fn parse_label(inv: &Invocation) -> Result<Vec<u8>, CtlError> {
+    match inv.flags.value("label") {
+        None => Ok(Vec::new()),
+        Some(l) => {
+            if l.len() > 48 {
+                return Err(CtlError::usage("ENG-E-0806", format!(
+                    "label is {} bytes; the slot stores at most 48", l.len())));
+            }
+            Ok(l.as_bytes().to_vec())
+        }
+    }
+}
+
+/// The shared body of `slot-add` and `recovery`: prove an existing credential
+/// unwraps the VEK, fill a FREE slot with the new credential, advance the
+/// generation, write both keybag copies and the watermark, commit.
+fn add_slot_with(
+    ctx: &Ctx,
+    inv: &Invocation,
+    existing: &Passphrase,
+    new_credential: &[u8],
+    kind: u8,
+    label: &[u8],
+) -> Result<(VolumeRecord, usize, u64), CtlError> {
+    let path = inv.target(0)?;
+    let mut image = image::open_rw(ctx, path)?;
+    let name = volume_name(inv);
+    let (record, _omap) = image.volume(name)?;
+    require_v2(&record)?;
+    let mut vkb = open_vkb(&image.dev, &record)?;
+
+    let (_idx, vek) = vkb.unlock(existing.as_bytes()).map_err(|e| match e {
+        CryptoError::InvalidPassphrase => {
+            CtlError::new("ENG-E-0803", "the existing passphrase was rejected")
+        }
+        other => lib("ENG-E-0804", "unlock keybag", other),
+    })?;
+
+    let free = vkb.slots().iter().position(|s| s.state != SLOT_STATE_ACTIVE)
+        .ok_or_else(|| CtlError::new("ENG-E-0806", format!(
+            "no free key slot: all {} are active; revoke one first",
+            crate::crypto::MAX_SLOTS)))?;
+
+    if ctx.dry_run {
+        return Ok((record, free, vkb.generation() + 1));
+    }
+
+    let uuid = vkb.volume_uuid;
+    let created = crate::inode::now_ns();
+    vkb.slots_mut()[free]
+        .fill(&uuid, &vek, new_credential, kind, label, created)
+        .map_err(|e| lib("ENG-E-0804", "fill key slot", e))?;
+    vkb.set_generation(vkb.generation() + 1);
+    let generation = vkb.generation();
+
+    write_vkb_pair(&mut image, &record, &vkb)?;
+    commit_rekey(&mut image)?;
+    Ok((record, free, generation))
+}
+
+/// `key slot-add` — a second passphrase for the same VEK. Sharing the VOLUME
+/// is not sharing the CREDENTIAL: each slot wraps the VEK under its own KEK
+/// under its own salt, so revoking one later says nothing about the others.
+fn slot_add(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
+    let path = inv.target(0)?.to_string();
+    let existing = secret::resolve_required(ctx, &inv.flags, "old-", "Existing passphrase")?;
+    let new = secret::resolve_required(ctx, &inv.flags, "", "New passphrase")?;
+    let label = parse_label(inv)?;
+
+    let (record, slot, generation) = add_slot_with(
+        ctx, inv, &existing, new.as_bytes(),
+        crate::crypto::SLOT_KIND_PASSPHRASE, &label)?;
+    drop(existing);
+    drop(new);
+
+    let data = JsonValue::obj(vec![
+        ("image", JsonValue::s(&path)),
+        ("volume", JsonValue::s(record.name.clone())),
+        ("slot", JsonValue::u(slot as u64)),
+        ("kind", JsonValue::s("passphrase")),
+        ("generation", JsonValue::u(generation)),
+        ("dry_run", JsonValue::b(ctx.dry_run)),
+        ("added", JsonValue::b(!ctx.dry_run)),
+        ("note", JsonValue::s(NOTE_SAME_VEK)),
+    ]);
+    let mut table = Table::kv(Some(&format!("Key slot add: {}", path)));
+    table.pair("volume", record.name);
+    table.pair("slot", slot.to_string());
+    table.pair("added", if ctx.dry_run { "no (dry run)" } else { "yes" });
+    table.note(NOTE_SAME_VEK);
+    if !ctx.dry_run {
+        ctx.info("ENG-I-0801", "data unchanged by slot add; same VEK");
+    }
+    Ok(CmdOutput::new(data, table))
+}
+
+/// `key recovery` — a generated credential nobody chose and nobody reuses.
+/// 32 bytes from the OS RNG, printed exactly once; the KDF for recovery
+/// slots is a single SHA-256 because the entropy is already in the key, not
+/// in a human's memory.
+fn recovery(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
+    use rand::RngCore;
+
+    let path = inv.target(0)?.to_string();
+    let existing = secret::resolve_required(ctx, &inv.flags, "", "Existing passphrase")?;
+    let label_flag = parse_label(inv)?;
+    let label: &[u8] = if label_flag.is_empty() { b"recovery" } else { &label_flag };
+
+    // The key is generated AFTER the dry-run gate inside add_slot_with never
+    // runs for real: a dry run must not print a key that was never written —
+    // an operator would file it and trust it.
+    let mut raw = [0u8; 32];
+    if !ctx.dry_run {
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+    }
+    // 8 groups of 8 uppercase hex, dash-separated. The printed string IS the
+    // credential, verbatim, dashes included — no normalization anywhere, so
+    // what unlocks the volume is exactly what was written down.
+    let recovery_key = raw.chunks(4)
+        .map(|c| c.iter().map(|b| format!("{:02X}", b)).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-");
+
+    let (record, slot, generation) = add_slot_with(
+        ctx, inv, &existing, recovery_key.as_bytes(),
+        crate::crypto::SLOT_KIND_RECOVERY, label)?;
+    drop(existing);
+
+    let mut pairs = vec![
+        ("image".to_string(), JsonValue::s(&path)),
+        ("volume".to_string(), JsonValue::s(record.name.clone())),
+        ("slot".to_string(), JsonValue::u(slot as u64)),
+        ("kind".to_string(), JsonValue::s("recovery")),
+        ("generation".to_string(), JsonValue::u(generation)),
+        ("dry_run".to_string(), JsonValue::b(ctx.dry_run)),
+        ("added".to_string(), JsonValue::b(!ctx.dry_run)),
+    ];
+    let mut table = Table::kv(Some(&format!("Recovery key: {}", path)));
+    table.pair("volume", record.name);
+    table.pair("slot", slot.to_string());
+    if ctx.dry_run {
+        table.pair("added", "no (dry run)");
+        table.note("dry run: no key was generated and nothing was written");
+    } else {
+        pairs.push(("recovery_key".to_string(), JsonValue::s(&recovery_key)));
+        table.pair("recovery_key", recovery_key.clone());
+        ctx.warn("ENG-W-0803",
+            "recovery key shown once; it is not stored anywhere",
+            Some("write it down now — losing it and every passphrase seals \
+                  the volume".to_string()));
+    }
+    // Best-effort scrub of the raw key bytes; the formatted string went to
+    // the operator, which is the whole point.
+    for b in raw.iter_mut() { *b = 0 }
+    Ok(CmdOutput::new(JsonValue::Object(pairs), table))
+}
+
+/// `key slot-remove` — revocation. The proof requirement is deliberate: the
+/// caller must present a credential that STILL unwraps the VEK, or an
+/// attacker with image access could quietly thin the slot table down to the
+/// one credential they control... which they can already do with dd — the
+/// real reason is the operator-facing one: you cannot revoke your way into a
+/// volume nobody can open without noticing, because removing the LAST active
+/// slot is refused outright, and removing the slot your own credential opened
+/// is called out by name.
+fn slot_remove(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
+    let path = inv.target(0)?.to_string();
+    let slot_str = inv.flags.value_required("slot")?;
+    let slot_idx: usize = slot_str.parse().map_err(|_| {
+        CtlError::usage("ENG-E-0806", format!("'--slot {}' is not a slot index", slot_str))
+    })?;
+    if slot_idx >= crate::crypto::MAX_SLOTS {
+        return Err(CtlError::usage("ENG-E-0806", format!(
+            "slot {} does not exist: indices run 0..{}",
+            slot_idx, crate::crypto::MAX_SLOTS - 1)));
+    }
+
+    let cred = secret::resolve_required(ctx, &inv.flags, "", "Passphrase")?;
+
+    let mut image = image::open_rw(ctx, &path)?;
+    let name = volume_name(inv);
+    let (record, _omap) = image.volume(name)?;
+    require_v2(&record)?;
+    let mut vkb = open_vkb(&image.dev, &record)?;
+
+    let (opened_idx, _vek) = vkb.unlock(cred.as_bytes()).map_err(|e| match e {
+        CryptoError::InvalidPassphrase => {
+            CtlError::new("ENG-E-0803", "the passphrase was rejected")
+        }
+        other => lib("ENG-E-0804", "unlock keybag", other),
+    })?;
+    drop(cred);
+
+    if vkb.slots()[slot_idx].state != SLOT_STATE_ACTIVE {
+        return Err(CtlError::new("ENG-E-0806", format!(
+            "slot {} is already empty", slot_idx)));
+    }
+    let active = vkb.slots().iter().filter(|s| s.state == SLOT_STATE_ACTIVE).count();
+    if active == 1 {
+        return Err(CtlError::new("ENG-E-0806", format!(
+            "slot {} is the last active slot: removing it seals the volume \
+             forever. Add another credential first", slot_idx)));
+    }
+    let removes_own = slot_idx == opened_idx;
+
+    let kind = slot_kind_name(vkb.slots()[slot_idx].kind).to_string();
+    let label = slot_label(&vkb.slots()[slot_idx]);
+
+    if !ctx.dry_run {
+        vkb.slots_mut()[slot_idx] = crate::crypto::KeySlot::empty();
+        vkb.set_generation(vkb.generation() + 1);
+        // The watermark move is the revocation: without it, a keybag copy
+        // from before this write still opens the volume with the removed
+        // credential, and nothing on disk says it should not.
+        write_vkb_pair(&mut image, &record, &vkb)?;
+        commit_rekey(&mut image)?;
+        if removes_own {
+            ctx.warn("ENG-W-0803",
+                format!("slot {} was the slot your credential opened — that \
+                         credential no longer opens '{}'", slot_idx, record.name),
+                Some("keep the remaining credential safe".to_string()));
+        }
+    }
+
+    let data = JsonValue::obj(vec![
+        ("image", JsonValue::s(&path)),
+        ("volume", JsonValue::s(record.name.clone())),
+        ("slot", JsonValue::u(slot_idx as u64)),
+        ("kind", JsonValue::s(&kind)),
+        ("label", JsonValue::s(&label)),
+        ("removed_own_slot", JsonValue::b(removes_own)),
+        ("remaining_active", JsonValue::u((active - 1) as u64)),
+        ("dry_run", JsonValue::b(ctx.dry_run)),
+        ("removed", JsonValue::b(!ctx.dry_run)),
+    ]);
+    let mut table = Table::kv(Some(&format!("Key slot remove: {}", path)));
+    table.pair("volume", record.name);
+    table.pair("slot", slot_idx.to_string());
+    table.pair("kind", kind);
+    table.pair("removed", if ctx.dry_run { "no (dry run)" } else { "yes" });
+    table.pair("remaining_active", (active - 1).to_string());
+    Ok(CmdOutput::new(data, table))
+}
+
+/// `key export-header` — the keybag pair, re-serialized from the COHERENT
+/// parse rather than copied raw: an export taken while one copy is torn
+/// still backs up a keybag that imports cleanly.
+fn export_header(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
+    let path = inv.target(0)?;
+    let out_path = inv.flags.value_required("output")?;
+    let image = image::open_ro(ctx, path)?;
+    let name = volume_name(inv);
+    let (record, _omap) = image.volume(name)?;
+    require_v2(&record)?;
+    let vkb = open_vkb(&image.dev, &record)?;
+
+    if std::path::Path::new(out_path).exists() && !inv.flags.present("force") {
+        return Err(CtlError::new("ENG-E-0807", format!(
+            "'{}' already exists; pass --force to replace it", out_path)));
+    }
+    let block = vkb.to_block();
+    std::fs::write(out_path, &block[..]).map_err(|e| {
+        CtlError::new("ENG-E-0807", format!("write '{}': {}", out_path, e))
+    })?;
+
+    let data = JsonValue::obj(vec![
+        ("image", JsonValue::s(path)),
+        ("volume", JsonValue::s(record.name.clone())),
+        ("output", JsonValue::s(out_path)),
+        ("generation", JsonValue::u(vkb.generation())),
+        ("bytes", JsonValue::u(block.len() as u64)),
+    ]);
+    let mut table = Table::kv(Some(&format!("Keybag export: {}", path)));
+    table.pair("volume", record.name);
+    table.pair("output", out_path.to_string());
+    table.pair("generation", vkb.generation().to_string());
+    table.note("the backup contains wrapped keys only; it opens nothing \
+                without a credential, but guard it like the image itself");
+    Ok(CmdOutput::new(data, table))
+}
+
+/// `key import-header` — restore the pair from a backup, with the three
+/// refusals that keep this from being a bypass: wrong volume (UUID), wrong
+/// key (vek_id receipt vs the container keybag), and rollback (generation
+/// below the watermark — that one yields to `--force`, because when both
+/// on-disk copies are gone an old backup is the only door left, and a
+/// warned-about door beats a sealed volume).
+fn import_header(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
+    let path = inv.target(0)?.to_string();
+    let in_path = inv.flags.value_required("input")?.to_string();
+    let mut image = image::open_rw(ctx, &path)?;
+    let name = volume_name(inv);
+    let (record, _omap) = image.volume(name)?;
+    require_v2(&record)?;
+
+    let bytes = std::fs::read(&in_path).map_err(|e| {
+        CtlError::new("ENG-E-0807", format!("read '{}': {}", in_path, e))
+    })?;
+    if bytes.len() != crate::block::BLOCK_SIZE {
+        return Err(CtlError::new("ENG-E-0807", format!(
+            "'{}' is {} bytes; a keybag backup is exactly one {}-byte block",
+            in_path, bytes.len(), crate::block::BLOCK_SIZE)));
+    }
+    let mut block = zero_block();
+    block.copy_from_slice(&bytes);
+    let vkb = VolumeKeybag::from_block(&block).map_err(|e| {
+        lib("ENG-E-0807", "parse keybag backup", e)
+    })?;
+
+    if record.volume_uuid != [0; 16] && vkb.volume_uuid != record.volume_uuid {
+        return Err(CtlError::new("ENG-E-0807", format!(
+            "the backup belongs to a different volume (UUID mismatch with '{}')",
+            record.name)));
+    }
+
+    // The receipt check. An imported keybag whose slots wrap a DIFFERENT VEK
+    // would parse, verify, and turn every read of the volume into AES noise
+    // the moment it is trusted — the receipt refuses it without unwrapping
+    // anything.
+    let watermark = fuse_fs::read_container_keybag(&image.dev, &image.sb).ok()
+        .and_then(|ckb| ckb.find(&vkb.volume_uuid).map(|(_, e)| e.clone()));
+    match &watermark {
+        Some(entry) => {
+            if entry.vek_id != vkb.vek_id {
+                return Err(CtlError::new("ENG-E-0807", format!(
+                    "the backup wraps a different volume key than the container \
+                     records for '{}' — importing it would make every block of \
+                     the volume unreadable", record.name)));
+            }
+            if vkb.generation() < entry.vkb_generation && !inv.flags.present("force") {
+                return Err(CtlError::new("ENG-E-0807", format!(
+                    "the backup is generation {} but the container watermark is \
+                     {}: credentials were changed or revoked after it was taken. \
+                     Pass --force only if the on-disk keybag pair is lost",
+                    vkb.generation(), entry.vkb_generation)));
+            }
+        }
+        None => {
+            ctx.warn("ENG-W-0804",
+                "no container keybag entry for this volume: the backup's key \
+                 and generation cannot be cross-checked",
+                None);
+        }
+    }
+
+    if ctx.dry_run {
+        let data = JsonValue::obj(vec![
+            ("image", JsonValue::s(&path)),
+            ("volume", JsonValue::s(record.name.clone())),
+            ("input", JsonValue::s(&in_path)),
+            ("generation", JsonValue::u(vkb.generation())),
+            ("dry_run", JsonValue::b(true)),
+            ("imported", JsonValue::b(false)),
+        ]);
+        let mut table = Table::kv(Some(&format!("Keybag import: {}", path)));
+        table.pair("volume", record.name);
+        table.pair("imported", "no (dry run)");
+        return Ok(CmdOutput::new(data, table));
+    }
+
+    let rolled_back = watermark.as_ref()
+        .map(|e| vkb.generation() < e.vkb_generation)
+        .unwrap_or(false);
+    // write_vkb_pair moves the watermark to the imported generation — for a
+    // --force restore that LOWERS it, which is the point: the restored
+    // credentials must actually open the volume afterwards.
+    write_vkb_pair(&mut image, &record, &vkb)?;
+    commit_rekey(&mut image)?;
+    if rolled_back {
+        ctx.warn("ENG-W-0804",
+            "keybag older than the container watermark was imported",
+            Some("credentials revoked after the backup open the volume again; \
+                  rekey now".to_string()));
+    }
+
+    let data = JsonValue::obj(vec![
+        ("image", JsonValue::s(&path)),
+        ("volume", JsonValue::s(record.name.clone())),
+        ("input", JsonValue::s(&in_path)),
+        ("generation", JsonValue::u(vkb.generation())),
+        ("rolled_back_watermark", JsonValue::b(rolled_back)),
+        ("dry_run", JsonValue::b(false)),
+        ("imported", JsonValue::b(true)),
+    ]);
+    let mut table = Table::kv(Some(&format!("Keybag import: {}", path)));
+    table.pair("volume", record.name);
+    table.pair("generation", vkb.generation().to_string());
+    table.pair("imported", "yes");
+    Ok(CmdOutput::new(data, table))
+}

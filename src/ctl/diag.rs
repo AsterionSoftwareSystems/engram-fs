@@ -799,7 +799,7 @@ pub const REGISTRY: &[CodeEntry] = &[
         severity: Severity::Error,
         subsystem: "key",
         title: "passphrase rejected",
-        hint: "verify the passphrase; there is no recovery key",
+        hint: "verify the passphrase, or use a recovery key if one was added",
     },
     CodeEntry {
         code: "ENG-E-0804",
@@ -814,6 +814,20 @@ pub const REGISTRY: &[CodeEntry] = &[
         subsystem: "key",
         title: "passphrase source unreadable",
         hint: "check the file path, fd or variable name",
+    },
+    CodeEntry {
+        code: "ENG-E-0806",
+        severity: Severity::Error,
+        subsystem: "key",
+        title: "key slot operation refused",
+        hint: "run `key slots` to see slot states and indices",
+    },
+    CodeEntry {
+        code: "ENG-E-0807",
+        severity: Severity::Error,
+        subsystem: "key",
+        title: "keybag header rejected",
+        hint: "the on-disk keybag pair is unchanged",
     },
     // ── Session (0900–0999) ──
     CodeEntry {
@@ -1147,6 +1161,20 @@ pub const REGISTRY: &[CodeEntry] = &[
         subsystem: "key",
         title: "terminal echo could not be disabled",
         hint: "run non-interactively with `--passphrase-file`",
+    },
+    CodeEntry {
+        code: "ENG-W-0803",
+        severity: Severity::Warning,
+        subsystem: "key",
+        title: "recovery key shown once; it is not stored anywhere",
+        hint: "write it down now; losing it and every passphrase seals the volume",
+    },
+    CodeEntry {
+        code: "ENG-W-0804",
+        severity: Severity::Warning,
+        subsystem: "key",
+        title: "keybag older than the container watermark was imported",
+        hint: "credentials revoked after the backup open the volume again; rekey now",
     },
     CodeEntry {
         code: "ENG-W-0901",

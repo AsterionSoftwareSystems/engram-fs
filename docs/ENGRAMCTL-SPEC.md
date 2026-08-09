@@ -144,8 +144,9 @@ error `ENG-E-0008`, class *usage*, exit **3**, hint naming the exact flag.
 `--dry-run` overrides the requirement (planning is never destructive).
 Destructive set: `container create` (overwrites an existing path),
 `volume delete`, `snapshot delete`, `health repair`, `checkpoint rollback`,
-`key rekey`, `replication receive`, `file decompress`, `space defrag`
-(non-`--analyze`), `space trim` (non-dry-run), `session unmount`.
+`key rekey`, `key slot-remove`, `key import-header`, `replication receive`,
+`file decompress`, `space defrag` (non-`--analyze`), `space trim`
+(non-dry-run), `session unmount`.
 
 ### 1.7 Passphrases
 
@@ -342,6 +343,12 @@ internal use (`_fsck-*`, auto-snapshots) — `snapshot create` refuses them with
 | `key status` | `<IMAGE>` | — | RO |
 | `key verify` | `<IMAGE>` | VOL, PASS | RO |
 | `key rekey` | `<IMAGE>` | VOL, `--old-passphrase-file <p>`, `--old-passphrase-fd <n>`, `--old-passphrase-env <V>`, `--old-passphrase <v>`, PASS (= new) | M, D |
+| `key slots` | `<IMAGE>` | VOL | RO |
+| `key slot-add` | `<IMAGE>` | VOL, OLD_PASS (= existing), PASS (= new), `--label <TEXT>` | M |
+| `key slot-remove` | `<IMAGE>` | VOL, PASS (= any unlocking credential), `--slot <N>` | M, D |
+| `key recovery` | `<IMAGE>` | VOL, PASS (= existing), `--label <TEXT>` | M |
+| `key export-header` | `<IMAGE>` | VOL, `--output <PATH>`, `--force` | RO |
+| `key import-header` | `<IMAGE>` | VOL, `--input <PATH>`, `--force` | M, D |
 
 * `key status` reports, per volume: `encrypted`, `encryption_mode`
   (`none|volume|per-file`), `keybag_block`, and the keybag's KDF parameters
@@ -351,6 +358,28 @@ internal use (`_fsck-*`, auto-snapshots) — `snapshot create` refuses them with
 * `key rekey` follows `main.rs::run_rekey` (`Keybag::from_block` → `rekey` →
   write block → commit) and states in `data.note` that the VEK and therefore
   all data are unchanged.
+* The slot family (`slots`, `slot-add`, `slot-remove`, `recovery`) exists only
+  in the v2 hierarchy (`encryption_mode >= 3`); a v1 volume is refused with
+  `ENG-E-0806` and pointed at `engram-fs migrate`. Every mutation proves an
+  existing credential first, advances the keybag generation, rewrites BOTH
+  keybag copies, and moves the CKB watermark — a removal that skipped the
+  watermark would not be a revocation.
+* `key slots` lists metadata only: index, state, kind, label, created. Never
+  a salt, never a wrapped key.
+* `key slot-remove` refuses the last active slot (`ENG-E-0806` — it would
+  seal the volume forever) and warns when the removed slot is the one the
+  supplied credential opened.
+* `key recovery` generates 32 bytes from the OS RNG, formatted as 8 dash-
+  separated groups of 8 uppercase hex. The printed string IS the credential,
+  verbatim; it is shown exactly once (`ENG-W-0803`) and never stored. A dry
+  run generates nothing and prints nothing.
+* `key export-header` writes the coherent parse of the keybag pair (one
+  block) to a file; `key import-header` restores it after three checks:
+  volume UUID, `vek_id` receipt against the container keybag (a backup
+  wrapping a different VEK would make the volume unreadable), and the
+  generation watermark. Only the watermark check yields to `--force`
+  (`ENG-W-0804`) — it is the disaster path for a destroyed keybag pair, and
+  the warning says revoked credentials open the volume again.
 
 ### 2.10 `session` — live mounted filesystem
 
@@ -1555,11 +1584,15 @@ its title. The number space is partitioned by subsystem:
 | ENG-E-0800 | error | volume is not encrypted | nothing to do |
 | ENG-E-0801 | error | keybag unreadable | the keybag block is corrupt; restore from backup |
 | ENG-E-0802 | error | passphrase required | supply `--passphrase-file`, `--passphrase-fd` or `--passphrase-env` |
-| ENG-E-0803 | error | passphrase rejected | verify the passphrase; there is no recovery key |
+| ENG-E-0803 | error | passphrase rejected | verify the passphrase, or use a recovery key if one was added |
 | ENG-E-0804 | error | rekey failed | the old keybag is intact; retry |
 | ENG-E-0805 | error | passphrase source unreadable | check the file path, fd or variable name |
+| ENG-E-0806 | error | key slot operation refused | run `key slots` to see slot states and indices |
+| ENG-E-0807 | error | keybag header rejected | the on-disk keybag pair is unchanged |
 | ENG-W-0801 | warning | passphrase given on the command line | use `--passphrase-file` or `--passphrase-fd` instead |
 | ENG-W-0802 | warning | terminal echo could not be disabled | run non-interactively with `--passphrase-file` |
+| ENG-W-0803 | warning | recovery key shown once; it is not stored anywhere | write it down now; losing it and every passphrase seals the volume |
+| ENG-W-0804 | warning | keybag older than the container watermark was imported | credentials revoked after the backup open the volume again; rekey now |
 | ENG-I-0801 | info | data unchanged by rekey; same VEK | — |
 
 **Session (0900–0999)**
