@@ -1226,6 +1226,20 @@ impl ContainerKeybag {
         None
     }
 
+    /// Remove the entry for `volume_uuid`. Returns whether one was there.
+    ///
+    /// The slot goes back to `empty()`, which `upsert` treats as free — a
+    /// deleted volume's seat is reusable, the table does not ratchet shut.
+    pub fn remove(&mut self, volume_uuid: &[u8; 16]) -> bool {
+        match self.find(volume_uuid) {
+            Some((i, _)) => {
+                self.entries[i] = CkbEntry::empty();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// CRC of one serialized copy, skipping the crc field at 60..64.
     fn copy_crc(copy: &[u8]) -> u32 {
         let head = crate::checksum::crc32c(&copy[..CKB_CRC_OFF]);

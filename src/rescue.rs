@@ -836,7 +836,10 @@ fn write_file_content(
     let mut note: Option<String> = None;
     let mut extents = inode.extents.clone();
     if let Some(first) = overflow {
-        match collect_overflow_blocks(dev, first) {
+        // Rescue reads with whatever key the session holds — slot 1, where
+        // `--passphrase` installs it. Same class the chain was read with
+        // before the key parameter existed.
+        match collect_overflow_blocks(dev, first, crate::block::KEY_VOLUME_DEFAULT) {
             Ok((_, ext)) => extents = ext,
             Err(e) => {
                 out.set_len(0).map_err(|e| e.to_string())?;

@@ -966,7 +966,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
     {
         // "archive" still has snapshot "root_snap" pointing at the old "root" volume,
         // but the volume itself has content. volume_delete checks if volume is empty.
-        let result = engram_fs::fuse_fs::volume_delete(path_str, "archive");
+        let result = engram_fs::fuse_fs::volume_delete(path_str, "archive", None);
         // volume_delete should fail because the volume is not empty.
         assert!(result.is_err(), "deleting non-empty volume should fail");
     }
@@ -4885,4 +4885,187 @@ fn a_created_encrypted_volume_is_ciphertext_on_disk() {
     blk.copy_from_slice(&raw);
     engram_fs::crypto::VolumeKeybag::from_block(&blk)
         .expect("the volume keybag is not readable without a key");
+}
+
+/// Snapshot reads on an encrypted image must decrypt. The regression this
+/// pins: `snapshot_open` synthesizes a VolumeRecord with `encrypted: false`
+/// (meaning "this caller did not know"), and a key-slot derivation that read
+/// that as "plaintext" sent every snapshot read to the container slot —
+/// restore failed, history and path lookup silently reported "not found",
+/// on data that was one slot away the whole time.
+#[test]
+fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_fs::snapshot::snapshot_open;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("enc-snap.img");
+    let path_str = path.to_str().unwrap();
+    let passphrase = b"snapshot-pass";
+
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+
+    // Session 1: unlock, write a file, snapshot, commit.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+
+        let mut omap = omap;
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap,
+            engram_fs::inode::InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"frozen secret").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap,
+            engram_fs::inode::ROOT_INODE, "secret.txt", f.id,
+            engram_fs::inode::InodeType::File).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        // Persist the volume record and mirror it into the legacy sb fields,
+        // which is what `snapshot_create` freezes from.
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        sb.volume_root = vol.record.inode_tree_root;
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.record.used_blocks;
+        sb.omap_root = vol.record.omap_root;
+        sb.next_oid = vol.record.next_oid;
+
+        let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
+            engram_fs::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else {
+            engram_fs::snapshot::SnapshotCatalog::new()
+        };
+        engram_fs::snapshot::snapshot_create(
+            &dev, &mut alloc, &omap, &sb, &mut snap_catalog,
+            &mut container_omap, "s1", vol.record.volume_id).unwrap();
+
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.snapshot_catalog_root = snap_catalog.root();
+        sb.volume_catalog_root = catalog.root();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // Session 2: fresh device, unlock, open the SNAPSHOT and read through it.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start).unwrap();
+
+        let snap_catalog = engram_fs::snapshot::SnapshotCatalog::with_root(
+            sb.snapshot_catalog_root);
+        let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let snap = snap_catalog.lookup(&dev, &container_omap, "s1").unwrap();
+
+        let (snap_omap, snap_vol) = snapshot_open(&snap, sb.sampling_factor);
+        let id = snap_vol.resolve_path_with_omap(&dev, &snap_omap, "/secret.txt")
+            .expect("path lookup through the snapshot failed — the snapshot's \
+                     trees are being read on the wrong key slot");
+        let data = snap_vol.read_at_with_omap(&dev, &alloc, &snap_omap, id, 0, 13).unwrap();
+        assert_eq!(&data, b"frozen secret",
+            "snapshot read returned wrong bytes — ciphertext, if the slot \
+             derivation regressed");
+    }
+}
+
+/// A plaintext volume beside an encrypted sibling must be able to COMMIT.
+/// The regression this pins: `load_volume` handed back the volume's omap on
+/// the hardcoded default slot while the volume itself sat on the container
+/// slot. `register_volume_locked` (fired by the encrypted sibling's mere
+/// presence in the catalog) locked slot 1, the flush pre-scan refused the
+/// whole batch, and a FUSE session accepted writes, served them back from
+/// cache, and lost every one of them at unmount.
+#[test]
+fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mixed.img");
+    let path_str = path.to_str().unwrap();
+
+    // Plaintext container, then an encrypted sibling with its own key.
+    engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
+
+    // Session on the PLAINTEXT root: write, commit, close.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let mut alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+
+        let mut omap = omap;
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap,
+            engram_fs::inode::InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"plaintext data").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap,
+            engram_fs::inode::ROOT_INODE, "a.txt", f.id,
+            engram_fs::inode::InodeType::File).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_catalog_root = catalog.root();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+            .expect("the plaintext volume's commit was refused — its omap is \
+                     on the locked slot again");
+        dev.sync().expect("sync refused: a plaintext volume's block is being \
+                           flushed through the encrypted sibling's slot");
+    }
+
+    // Fresh session: the write must have survived.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let alloc = Allocator::load(
+            &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
+            sb.block_count, sb.cib_start).unwrap();
+        let vol = Volume::open(record, sb.sampling_factor);
+        let id = vol.resolve_path_with_omap(&dev, &omap, "/a.txt")
+            .expect("the committed file is gone");
+        let data = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 14).unwrap();
+        assert_eq!(&data, b"plaintext data");
+    }
 }

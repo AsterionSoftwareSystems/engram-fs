@@ -573,7 +573,7 @@ impl Volume {
         let (mut inode, overflow_addr) = Inode::from_bytes_checked(&data, dev.block_count())
             .map_err(|e| VolumeError::Format(e))?;
         if let Some(addr) = overflow_addr {
-            inode.extents = read_extent_overflow(dev, addr)
+            inode.extents = read_extent_overflow(dev, addr, self.key)
                 .map_err(|e| VolumeError::Format(e))?;
         }
         Ok(inode)
@@ -595,7 +595,7 @@ impl Volume {
             let (_, old_overflow) = Inode::from_bytes_ext(raw)
                 .map_err(|e| VolumeError::Format(e))?;
             if let Some(addr) = old_overflow {
-                free_extent_overflow(dev, alloc, addr)
+                free_extent_overflow(dev, alloc, addr, self.key)
                     .map_err(|e| VolumeError::Format(e))?;
             }
         } else {
@@ -603,7 +603,7 @@ impl Volume {
         }
 
         let value = if inode.needs_overflow() {
-            let (first, _addrs) = write_extent_overflow(dev, alloc, &inode.extents)
+            let (first, _addrs) = write_extent_overflow(dev, alloc, &inode.extents, self.key)
                 .map_err(|e| VolumeError::Format(e))?;
             inode.to_bytes_for_storage(Some(first))
         } else {
@@ -634,9 +634,9 @@ impl Volume {
         let (mut inode, overflow_addr) = Inode::from_bytes_checked(&data, dev.block_count())
             .map_err(|e| VolumeError::Format(e))?;
         if let Some(addr) = overflow_addr {
-            inode.extents = read_extent_overflow(dev, addr)
+            inode.extents = read_extent_overflow(dev, addr, self.key)
                 .map_err(|e| VolumeError::Format(e))?;
-            free_extent_overflow(dev, alloc, addr)
+            free_extent_overflow(dev, alloc, addr, self.key)
                 .map_err(|e| VolumeError::Format(e))?;
         }
         Ok(inode)
@@ -1800,7 +1800,7 @@ impl Volume {
         let (mut inode, overflow_addr) = Inode::from_bytes_checked(&data, dev.block_count())
             .map_err(|e| VolumeError::Format(e))?;
         if let Some(addr) = overflow_addr {
-            inode.extents = read_extent_overflow(dev, addr)
+            inode.extents = read_extent_overflow(dev, addr, self.key)
                 .map_err(|e| VolumeError::Format(e))?;
         }
         Ok(inode)
@@ -1845,7 +1845,7 @@ impl Volume {
             let (_, old_overflow) = Inode::from_bytes_ext(raw)
                 .map_err(|e| VolumeError::Format(e))?;
             if let Some(addr) = old_overflow {
-                free_extent_overflow(dev, alloc, addr)
+                free_extent_overflow(dev, alloc, addr, self.key)
                     .map_err(|e| VolumeError::Format(e))?;
             }
         } else {
@@ -1853,7 +1853,7 @@ impl Volume {
         }
 
         let value = if inode.needs_overflow() {
-            let (first, _addrs) = write_extent_overflow(dev, alloc, &inode.extents)
+            let (first, _addrs) = write_extent_overflow(dev, alloc, &inode.extents, self.key)
                 .map_err(|e| VolumeError::Format(e))?;
             inode.to_bytes_for_storage(Some(first))
         } else {
@@ -1933,7 +1933,7 @@ impl Volume {
             let (_, overflow_addr) = Inode::from_bytes_ext(&raw)
                 .map_err(|e| VolumeError::Format(e))?;
             if let Some(addr) = overflow_addr {
-                free_extent_overflow(dev, alloc, addr)
+                free_extent_overflow(dev, alloc, addr, self.key)
                     .map_err(|e| VolumeError::Format(e))?;
             }
         }

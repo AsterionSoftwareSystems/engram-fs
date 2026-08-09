@@ -430,10 +430,10 @@ fn a_torn_extent_overflow_block_is_rejected() {
     let mut alloc = crate::allocator::Allocator::new(
         crate::checkpoint::FIRST_DATA_BLOCK, crate::checkpoint::FIRST_DATA_BLOCK + 1, 300, 0);
     for _ in 0..(crate::checkpoint::FIRST_DATA_BLOCK + 2) { alloc.alloc().unwrap(); }
-    let (first, _) = crate::inode::write_extent_overflow(&dev, &mut alloc, &extents).unwrap();
+    let (first, _) = crate::inode::write_extent_overflow(&dev, &mut alloc, &extents, crate::block::KEY_VOLUME_DEFAULT).unwrap();
     dev.sync().unwrap();
 
-    assert!(collect_overflow_blocks(&dev, first).is_ok(), "an intact chain must read");
+    assert!(collect_overflow_blocks(&dev, first, crate::block::KEY_VOLUME_DEFAULT).is_ok(), "an intact chain must read");
 
     let mut buf = zero_block();
     dev.read_block(first, &mut buf).unwrap();
@@ -441,7 +441,7 @@ fn a_torn_extent_overflow_block_is_rejected() {
     dev.write_block(first, &buf).unwrap();
     dev.sync().unwrap();
 
-    let err = collect_overflow_blocks(&dev, first)
+    let err = collect_overflow_blocks(&dev, first, crate::block::KEY_VOLUME_DEFAULT)
         .expect_err("a flipped bit in an overflow block must be caught");
     assert!(err.contains("checksum"), "unexpected error: {}", err);
 }

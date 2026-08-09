@@ -414,6 +414,13 @@ struct VolumeWalkResult {
     /// blocks never made it into `reachable`, so "used but unreachable"
     /// stops implying orphan for the whole image.
     walked: bool,
+    /// True when the walk was SKIPPED because the volume is encrypted and no
+    /// unlocked slot holds its key. Every safety consequence of `!walked`
+    /// still applies — the difference is severity: an encrypted volume
+    /// without its key is unverifiable by design, not an image error, so it
+    /// reports as a warning instead of poisoning the verdict of a healthy
+    /// image forever.
+    locked: bool,
 }
 
 // ── Main verification entry point ───────────────────────────────────
@@ -551,20 +558,40 @@ fn collect_checkpoint_blocks_split(
     }
 
     if sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID {
-        let omap_tree = BTree::with_root(sb.omap_root);
+        // Whose trees do the legacy mirror fields name? They shadow the last
+        // volume that committed, and in a mixed container that volume may be
+        // plaintext while slot 1 holds an encrypted sibling's key — reading
+        // them on the default slot then reports intact nodes as checksum
+        // failures, and this whole generation as unwalkable. The owner is
+        // findable: the record whose omap_root is this exact address, in
+        // THIS checkpoint's catalog. No match keeps the default, which is
+        // every pre-mixed image unchanged.
+        let legacy_key = (|| {
+            if sb.volume_catalog_root == 0 { return crate::block::KEY_VOLUME_DEFAULT }
+            let cont = crate::fuse_fs::load_container_omap(sb);
+            let catalog = crate::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+            match catalog.list(dev, &cont) {
+                Ok(vols) => vols.iter()
+                    .find(|r| r.omap_root == sb.omap_root)
+                    .map(|r| r.key_slot())
+                    .unwrap_or(crate::block::KEY_VOLUME_DEFAULT),
+                Err(_) => crate::block::KEY_VOLUME_DEFAULT,
+            }
+        })();
+        let omap_tree = BTree::with_root(sb.omap_root).keyed(legacy_key);
         let mut nodes: Vec<BlockAddress> = Vec::new();
         match omap_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())) {
             Ok(()) => out.extend(nodes),
             Err(e) => unwalked.push(format!("omap tree at {}: {}", sb.omap_root, e)),
         }
-        let om = ObjectMap::with_root(sb.omap_root, sb.next_oid);
+        let om = ObjectMap::with_root(sb.omap_root, sb.next_oid).keyed(legacy_key);
         if let Err(e) = om.for_each(dev, |_oid, phys| { out.insert(phys); true }) {
             unwalked.push(format!("omap entries at {}: {}", sb.omap_root, e));
         }
 
         // Data blocks of every inode in that generation.
         if sb.volume_root != BLOCK_ADDR_INVALID {
-            let inode_tree = BTree::with_root(sb.volume_root);
+            let inode_tree = BTree::with_root(sb.volume_root).keyed(legacy_key);
             let mut nodes: Vec<BlockAddress> = Vec::new();
             if let Err(e) = inode_tree.walk_all_with_omap(dev, &om, &mut nodes, |_k, value| {
                 if let Ok((inode, _ov)) = crate::inode::Inode::from_bytes_ext(value) {
@@ -724,7 +751,10 @@ pub(crate) fn fsck_inner_with_retained(
     }
 
     // Known volume IDs for snapshot validation.
-    let mut known_volume_ids: HashSet<u64> = HashSet::new();
+    // volume_id -> the slot that volume's trees live on, so the snapshot
+    // accounting below can read each snapshot with its parent's key instead
+    // of whatever slot 1 holds.
+    let mut known_volume_ids: HashMap<u64, crate::block::KeyId> = HashMap::new();
 
     // Construct container omap (shared by volume catalog + snapshot catalog).
     let container_omap = if sb.container_omap_root != 0
@@ -803,7 +833,7 @@ pub(crate) fn fsck_inner_with_retained(
                 // are applied after the catalog walk, together with the CKB
                 // chain's own blocks.
                 for vol_rec in &volumes {
-                    known_volume_ids.insert(vol_rec.volume_id);
+                    known_volume_ids.insert(vol_rec.volume_id, vol_rec.key_slot());
                     if vol_rec.encrypted {
                         for kb in [vol_rec.keybag_block, vol_rec.vkb_mirror] {
                             if kb != 0 && kb != BLOCK_ADDR_INVALID {
@@ -853,14 +883,39 @@ pub(crate) fn fsck_inner_with_retained(
                             has_omap: false,
                             name: vol_rec.name.clone(),
                             walked: true,
+                            locked: false,
                         };
+
+                        // A v2 volume-wide volume is only walkable with ITS
+                        // key on the slot the walk reads — slot 1, the only
+                        // one an fsck session fills. Checked by receipt: the
+                        // keybag's vek_id names the key without unwrapping
+                        // it. Walking anyway reads AES output and reports a
+                        // healthy volume as fletcher64 corruption; skipping
+                        // says what is actually true.
+                        if vol_rec.is_volume_wide_encrypted()
+                            && vol_rec.encryption_mode >= 3
+                            && vol_rec.keybag_block != 0
+                        {
+                            let held = crate::fuse_fs::read_volume_keybag(
+                                    dev, vol_rec.keybag_block, vol_rec.vkb_mirror)
+                                .ok()
+                                .and_then(|vkb| dev.find_volume_key(
+                                    &vkb.volume_uuid, &vkb.vek_id));
+                            if held != Some(crate::block::KEY_VOLUME_DEFAULT) {
+                                vr.walked = false;
+                                vr.locked = true;
+                                return vr;
+                            }
+                        }
 
                         // Walk this volume's omap B-tree.
                         let vol_has_omap = vol_rec.omap_root != 0
                             && vol_rec.omap_root != BLOCK_ADDR_INVALID;
                         vr.has_omap = vol_has_omap;
                         let vol_omap: Option<ObjectMap> = if vol_has_omap {
-                            let omap_tree = BTree::with_root(vol_rec.omap_root);
+                            let omap_tree = BTree::with_root(vol_rec.omap_root)
+                                .keyed(vol_rec.key_slot());
                             let mut omap_nodes: Vec<BlockAddress> = Vec::new();
                             let walk_result = omap_tree.walk_all(dev, &mut omap_nodes,
                                 |_k, _v| Ok(()));
@@ -876,7 +931,8 @@ pub(crate) fn fsck_inner_with_retained(
                                         vol_rec.name, e));
                             }
                             let om = ObjectMap::with_root(
-                                vol_rec.omap_root, vol_rec.next_oid);
+                                vol_rec.omap_root, vol_rec.next_oid)
+                                .keyed(vol_rec.key_slot());
                             let mut omap_phys: Vec<BlockAddress> = Vec::new();
                             // An Error finding here also marks the volume
                             // unverified below (vr.walked), which suspends the
@@ -905,7 +961,8 @@ pub(crate) fn fsck_inner_with_retained(
                             vol_sb.omap_root = vol_rec.omap_root;
                             vol_sb.next_oid = vol_rec.next_oid;
                             walk_inode_tree(dev, &vol_sb, &mut vr.report,
-                                &mut vr.computed_refs, &mut vr.reachable, &vol_omap);
+                                &mut vr.computed_refs, &mut vr.reachable, &vol_omap,
+                                vol_rec.key_slot());
                         }
                         vr.report.volumes_checked += 1;
                         // Any error inside THIS volume's isolated report means
@@ -936,9 +993,16 @@ pub(crate) fn fsck_inner_with_retained(
                 for vr in volume_results {
                     report.has_omap = report.has_omap || vr.has_omap;
                     if !vr.walked {
-                        report.add(Severity::Error, "unverified", format!(
-                            "volume '{}' could not be fully walked; its blocks are \
-                             not verified and orphan detection is suspended", vr.name));
+                        if vr.locked {
+                            report.add(Severity::Warning, "unverified", format!(
+                                "volume '{}' is encrypted and no key for it was \
+                                 supplied; skipped (unverified) — orphan detection \
+                                 is suspended", vr.name));
+                        } else {
+                            report.add(Severity::Error, "unverified", format!(
+                                "volume '{}' could not be fully walked; its blocks are \
+                                 not verified and orphan detection is suspended", vr.name));
+                        }
                         unverified_volumes += 1;
                     }
                     for addr in &vr.reachable {
@@ -978,7 +1042,7 @@ pub(crate) fn fsck_inner_with_retained(
         // walks above — no additional omap walk needed to avoid double-counting.
     } else {
         // Legacy single-volume mode: walk omap + inode tree from superblock fields.
-        known_volume_ids.insert(1);
+        known_volume_ids.insert(1, crate::block::KEY_VOLUME_DEFAULT);
         let has_omap = sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID;
         report.has_omap = has_omap;
         let mut omap: Option<ObjectMap> = None;
@@ -1013,7 +1077,8 @@ pub(crate) fn fsck_inner_with_retained(
         }
 
         if sb.volume_root != BLOCK_ADDR_INVALID {
-            walk_inode_tree(dev, sb, &mut report, &mut computed_refs, &mut reachable, &omap);
+            walk_inode_tree(dev, sb, &mut report, &mut computed_refs, &mut reachable, &omap,
+                crate::block::KEY_VOLUME_DEFAULT);
         }
 
         // Phases 5, 5b, 6 still run (serially in legacy mode, but benefit from Zone 2).
@@ -1134,8 +1199,9 @@ fn walk_inode_tree(
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
     omap: &Option<ObjectMap>,
+    vol_key: crate::block::KeyId,
 ) {
-    let inode_tree = BTree::with_root(sb.volume_root);
+    let inode_tree = BTree::with_root(sb.volume_root).keyed(vol_key);
 
     // Pass 1: collect all B-tree node addresses + raw inode data
     let mut node_blocks: Vec<BlockAddress> = Vec::new();
@@ -1169,7 +1235,7 @@ fn walk_inode_tree(
 
     // Pass 2: verify each inode (can use dev freely now)
     for (key, value) in &inode_entries {
-        let _ = verify_inode_entry(key, value, dev, sb, report, computed_refs, reachable, omap);
+        let _ = verify_inode_entry(key, value, dev, sb, report, computed_refs, reachable, omap, vol_key);
     }
 }
 
@@ -1182,6 +1248,7 @@ fn verify_inode_entry(
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
     omap: &Option<ObjectMap>,
+    vol_key: crate::block::KeyId,
 ) -> Result<(), crate::btree::BTreeError> {
     // Parse inode ID from key
     if key.len() < 8 {
@@ -1229,21 +1296,21 @@ fn verify_inode_entry(
                 }
             }
             if inode.is_compressed() {
-                verify_compressed_file(&inode, overflow_addr, dev, sb, report, computed_refs, reachable, omap);
+                verify_compressed_file(&inode, overflow_addr, dev, sb, report, computed_refs, reachable, omap, vol_key);
             } else {
-                verify_file_extents(&inode, overflow_addr, dev, sb, report, computed_refs, reachable);
+                verify_file_extents(&inode, overflow_addr, dev, sb, report, computed_refs, reachable, vol_key);
             }
         }
         InodeType::Directory => {
-            verify_directory(&inode, dev, sb, report, computed_refs, reachable, omap);
+            verify_directory(&inode, dev, sb, report, computed_refs, reachable, omap, vol_key);
         }
     }
 
     // All inode types can have xattrs
-    verify_xattrs(&inode, dev, sb, report, computed_refs, reachable, omap);
+    verify_xattrs(&inode, dev, sb, report, computed_refs, reachable, omap, vol_key);
 
     // Verify per-file encryption metadata consistency.
-    verify_encrypted_inode(&inode, dev, report, omap);
+    verify_encrypted_inode(&inode, dev, report, omap, vol_key);
 
     // Verify sparse flag ↔ hole extent consistency.
     verify_sparse_flag(&inode, report);
@@ -1261,12 +1328,13 @@ fn verify_encrypted_inode(
     dev: &BlockDevice,
     report: &mut FsckReport,
     omap: &Option<ObjectMap>,
+    vol_key: crate::block::KeyId,
 ) {
     use crate::crypto::{FEK_XATTR_NAME, FEK_ID_SIZE};
     use crate::xattr::XattrStore;
 
     let has_fek_xattr = if inode.xattr_tree_root != 0 {
-        let store = XattrStore::with_root(inode.xattr_tree_root);
+        let store = XattrStore::with_root(inode.xattr_tree_root).keyed(vol_key);
         let result = if let Some(omap) = omap {
             store.get_with_omap(dev, omap, FEK_XATTR_NAME)
         } else {
@@ -1353,6 +1421,7 @@ fn verify_file_extents(
     report: &mut FsckReport,
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
+    vol_key: crate::block::KeyId,
 ) {
     // Data blocks carry no CRC32C footer — those 4 bytes are file content.
     // Integrity for plain data now rests on metadata checksums and, for
@@ -1373,7 +1442,7 @@ fn verify_file_extents(
     // Overflow chain
     if let Some(ov_addr) = overflow_addr {
         if ov_addr != 0 && ov_addr != BLOCK_ADDR_INVALID {
-            match collect_overflow_blocks(dev, ov_addr) {
+            match collect_overflow_blocks(dev, ov_addr, vol_key) {
                 Ok((chain_blocks, extents)) => {
                     for cb in chain_blocks {
                         reachable.insert(cb);
@@ -1416,9 +1485,10 @@ fn verify_compressed_file(
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
     omap: &Option<ObjectMap>,
+    vol_key: crate::block::KeyId,
 ) {
     // Step 1: Walk extents for refcount/reachability (same as uncompressed).
-    verify_file_extents(inode, overflow_addr, dev, sb, report, computed_refs, reachable);
+    verify_file_extents(inode, overflow_addr, dev, sb, report, computed_refs, reachable, vol_key);
 
     // Step 2: Load and validate the compression block table.
     if inode.xattr_tree_root == 0 {
@@ -1428,7 +1498,7 @@ fn verify_compressed_file(
     }
 
     let xattr_data = if let Some(ref om) = omap {
-        let store = XattrStore::with_root(inode.xattr_tree_root);
+        let store = XattrStore::with_root(inode.xattr_tree_root).keyed(vol_key);
         match store.get_with_omap(dev, om, COMPRESSION_XATTR_NAME) {
             Ok(v) => v,
             Err(e) => {
@@ -1438,7 +1508,7 @@ fn verify_compressed_file(
             }
         }
     } else {
-        let store = XattrStore::with_root(inode.xattr_tree_root);
+        let store = XattrStore::with_root(inode.xattr_tree_root).keyed(vol_key);
         match store.get(dev, COMPRESSION_XATTR_NAME) {
             Ok(v) => v,
             Err(e) => {
@@ -1576,7 +1646,7 @@ fn recompute_volume_usage(
                 // the inode record carries scored the largest files on the
                 // volume as occupying nothing.
                 if let Some(addr) = overflow {
-                    match crate::inode::read_extent_overflow(dev, addr) {
+                    match crate::inode::read_extent_overflow(dev, addr, vol.key_id()) {
                         Ok(exts) => inode.extents = exts,
                         Err(e) => return Err(crate::btree::BTreeError::Format(e)),
                     }
@@ -1701,6 +1771,7 @@ fn verify_directory(
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
     omap: &Option<ObjectMap>,
+    vol_key: crate::block::KeyId,
 ) {
     if let Some(ext) = inode.extents.first() {
         let dir_root = ext.start;
@@ -1722,7 +1793,7 @@ fn verify_directory(
             return;
         }
 
-        let dir_tree = BTree::with_root(dir_root);
+        let dir_tree = BTree::with_root(dir_root).keyed(vol_key);
         let mut dir_node_blocks: Vec<BlockAddress> = Vec::new();
         let mut entry_count = 0u64;
 
@@ -1760,6 +1831,7 @@ fn verify_xattrs(
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
     omap: &Option<ObjectMap>,
+    vol_key: crate::block::KeyId,
 ) {
     if inode.xattr_tree_root == 0 {
         return;
@@ -1774,7 +1846,7 @@ fn verify_xattrs(
         return;
     }
 
-    let xattr_tree = BTree::with_root(xattr_root);
+    let xattr_tree = BTree::with_root(xattr_root).keyed(vol_key);
     let mut node_blocks: Vec<BlockAddress> = Vec::new();
     let mut attr_count = 0u64;
 
@@ -2088,7 +2160,7 @@ fn check_snapshot_catalog(
     computed_refs: &mut HashMap<BlockAddress, u32>,
     reachable: &mut HashSet<BlockAddress>,
     container_nodes: &mut HashSet<BlockAddress>,
-    known_volume_ids: &HashSet<u64>,
+    known_volume_ids: &HashMap<u64, crate::block::KeyId>,
 ) {
     use crate::snapshot::SnapshotRecord;
     use crate::inode::{Inode, InodeType, collect_overflow_blocks};
@@ -2131,7 +2203,7 @@ fn check_snapshot_catalog(
     // verification accounts for snapshot-held references.
     for rec in &snap_records {
         // Validate volume_id references an existing volume.
-        if !known_volume_ids.contains(&rec.volume_id) {
+        if !known_volume_ids.contains_key(&rec.volume_id) {
             report.add(Severity::Warning, "snapshot",
                 format!("snapshot '{}': volume_id {} does not match any known volume",
                         rec.name, rec.volume_id));
@@ -2143,8 +2215,16 @@ fn check_snapshot_catalog(
             continue;
         }
 
+        // A snapshot's trees froze its parent volume's, so they live on the
+        // parent's slot. Reading a plaintext volume's auto-snapshot through
+        // an encrypted sibling's key reported every one of its nodes as a
+        // fletcher64 mismatch, dropped its blocks from the count, and the
+        // refcount comparison then flagged the whole image.
+        let snap_key = known_volume_ids.get(&rec.volume_id).copied()
+            .unwrap_or(crate::block::KEY_VOLUME_DEFAULT);
+
         // Walk snapshot's omap B-tree
-        let snap_omap_tree = BTree::with_root(rec.omap_root);
+        let snap_omap_tree = BTree::with_root(rec.omap_root).keyed(snap_key);
         let mut snap_omap_nodes: Vec<BlockAddress> = Vec::new();
         match snap_omap_tree.walk_all(dev, &mut snap_omap_nodes, |_k, _v| Ok(())) {
             Ok(()) => {
@@ -2161,7 +2241,7 @@ fn check_snapshot_catalog(
         }
 
         // Walk snapshot's omap entries
-        let snap_omap = ObjectMap::with_root(rec.omap_root, rec.next_oid);
+        let snap_omap = ObjectMap::with_root(rec.omap_root, rec.next_oid).keyed(snap_key);
         let mut snap_phys: Vec<BlockAddress> = Vec::new();
         // Same rule as the inode walk below: a discarded failure does not
         // report fewer held blocks, it reports none — and "snapshot" is a
@@ -2181,7 +2261,7 @@ fn check_snapshot_catalog(
 
         // Walk snapshot's inode tree for data blocks + node addresses
         if rec.volume_root != BLOCK_ADDR_INVALID {
-            let snap_inode_tree = BTree::with_root(rec.volume_root);
+            let snap_inode_tree = BTree::with_root(rec.volume_root).keyed(snap_key);
             let mut snap_dir_roots: Vec<BlockAddress> = Vec::new();
             let mut snap_xattr_roots: Vec<BlockAddress> = Vec::new();
             let mut snap_overflow: Vec<BlockAddress> = Vec::new();
@@ -2241,7 +2321,7 @@ fn check_snapshot_catalog(
             }
 
             for dir_root in snap_dir_roots {
-                let dir_tree = BTree::with_root(dir_root);
+                let dir_tree = BTree::with_root(dir_root).keyed(snap_key);
                 let mut dir_nodes: Vec<BlockAddress> = Vec::new();
                 if let Err(e) = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(())) {
                     report.add(Severity::Error, "snapshot", format!(
@@ -2255,7 +2335,7 @@ fn check_snapshot_catalog(
             }
 
             for xattr_root in snap_xattr_roots {
-                let xattr_tree = BTree::with_root(xattr_root);
+                let xattr_tree = BTree::with_root(xattr_root).keyed(snap_key);
                 let mut xattr_nodes: Vec<BlockAddress> = Vec::new();
                 if let Err(e) = xattr_tree.walk_all_with_omap(dev, &snap_omap, &mut xattr_nodes, |_k, _v| Ok(())) {
                     report.add(Severity::Error, "snapshot", format!(
@@ -2269,7 +2349,7 @@ fn check_snapshot_catalog(
             }
 
             for ov_addr in snap_overflow {
-                if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr) {
+                if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, snap_key) {
                     for addr in chain_blocks {
                         reachable.insert(addr);
                         *computed_refs.entry(addr).or_insert(0) += 1;
@@ -2692,7 +2772,7 @@ pub fn scrub_resumable(
         if !is_compressed {
             if let Some(ov_addr) = overflow_addr {
                 if ov_addr != 0 && ov_addr != BLOCK_ADDR_INVALID {
-                    if let Ok((_chain_blocks, extents)) = crate::inode::collect_overflow_blocks(dev, ov_addr) {
+                    if let Ok((_chain_blocks, extents)) = crate::inode::collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
                         for ext in extents {
                             if ext.is_hole() { continue; }
                             for b in 0..ext.count {
@@ -3300,6 +3380,30 @@ pub fn audit_block_polarity(
         return;
     }
 
+    // The "in the clear" direction assumes every non-container block above
+    // the frontier belongs to an encrypted volume. A mixed container breaks
+    // that assumption: a plaintext volume's blocks live in the same pool,
+    // legitimately readable, and this audit cannot tell whose block is whose
+    // without the per-volume walks. One plaintext-looking block from the
+    // plaintext volume was enough to report a healthy image as an
+    // irreversible confidentiality breach. When such a volume exists, that
+    // direction is undecidable per-block and is skipped, said once; the
+    // container-metadata direction stays valid either way.
+    let mut clear_direction = true;
+    if sb.volume_catalog_root != 0 {
+        let container_omap = crate::fuse_fs::load_container_omap(sb);
+        let catalog = crate::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        if let Ok(volumes) = catalog.list(dev, &container_omap) {
+            if volumes.iter().any(|v| !v.is_volume_wide_encrypted()) {
+                clear_direction = false;
+                report.add(Severity::Info, "polarity",
+                    "container mixes encrypted and plaintext volumes; the \
+                     in-the-clear direction of the polarity audit is \
+                     undecidable per-block and was skipped".to_string());
+            }
+        }
+    }
+
     let mut in_the_clear = 0u64;
     let mut encrypted_container = 0u64;
 
@@ -3322,7 +3426,7 @@ pub fn audit_block_polarity(
                      it was written encrypted by a build that decided the class \
                      from key state instead of from its owner", addr));
             }
-        } else if !is_container && parses_raw {
+        } else if !is_container && parses_raw && clear_direction {
             // Not corruption. The block is intact and its content is correct;
             // what is wrong is that anyone can read it.
             in_the_clear += 1;

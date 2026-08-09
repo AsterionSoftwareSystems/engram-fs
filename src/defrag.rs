@@ -136,7 +136,11 @@ pub fn analyze_fragmentation(
         // exactly where it mattered most.
         let mut analyzed = true;
         if let Some(addr) = overflow {
-            match read_extent_overflow(dev, addr) {
+            // The analysis walk reads whatever slot the tree it was handed
+            // lives on — same class as the walk itself, which this function's
+            // `BTree::with_root` puts on the default. A volume off slot 1
+            // needs the key threaded through analyze_fragmentation's callers.
+            match read_extent_overflow(dev, addr, crate::block::KEY_VOLUME_DEFAULT) {
                 Ok(exts) => inode.extents = exts,
                 // The chain is unreadable — bad magic, a broken checksum, a
                 // loop. The file's layout is unknown, which is not the same as

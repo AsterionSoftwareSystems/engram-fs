@@ -556,10 +556,10 @@ fn extent_overflow_fletcher64_roundtrip() {
     // Create enough extents to need overflow (> MAX_INLINE_EXTENTS)
     let extents: Vec<Extent> = (0..260).map(|i| Extent { start: 10 + i, count: 1 }).collect();
 
-    let (first, addrs) = write_extent_overflow(&dev, &mut alloc, &extents).unwrap();
+    let (first, addrs) = write_extent_overflow(&dev, &mut alloc, &extents, crate::block::KEY_VOLUME_DEFAULT).unwrap();
     assert!(addrs.len() >= 2, "should need multiple overflow blocks");
 
-    let read_back = read_extent_overflow(&dev, first).unwrap();
+    let read_back = read_extent_overflow(&dev, first, crate::block::KEY_VOLUME_DEFAULT).unwrap();
     assert_eq!(read_back.len(), 260);
     assert_eq!(read_back[0].start, 10);
     assert_eq!(read_back[259].start, 269);
@@ -574,7 +574,7 @@ fn extent_overflow_fletcher64_corruption_detected() {
     for _ in 0..5 { alloc.alloc().unwrap(); }
 
     let extents: Vec<Extent> = (0..260).map(|i| Extent { start: 10 + i, count: 1 }).collect();
-    let (first, _addrs) = write_extent_overflow(&dev, &mut alloc, &extents).unwrap();
+    let (first, _addrs) = write_extent_overflow(&dev, &mut alloc, &extents, crate::block::KEY_VOLUME_DEFAULT).unwrap();
 
     // Corrupt a byte in the first overflow block
     let mut buf = zero_block();
@@ -582,7 +582,7 @@ fn extent_overflow_fletcher64_corruption_detected() {
     buf[20] ^= 0xFF; // flip a byte in the extent data area
     dev.write_block(first, &buf).unwrap();
 
-    let result = read_extent_overflow(&dev, first);
+    let result = read_extent_overflow(&dev, first, crate::block::KEY_VOLUME_DEFAULT);
     assert!(result.is_err(), "corrupted overflow block must fail");
     let err = result.unwrap_err();
     assert!(err.contains("checksum mismatch"), "error should mention checksum: {}", err);
@@ -599,7 +599,7 @@ fn extent_overflow_bogus_count_rejected() {
     for _ in 0..5 { alloc.alloc().unwrap(); }
 
     let extents: Vec<Extent> = (0..260).map(|i| Extent { start: 10 + i, count: 1 }).collect();
-    let (first, _addrs) = write_extent_overflow(&dev, &mut alloc, &extents).unwrap();
+    let (first, _addrs) = write_extent_overflow(&dev, &mut alloc, &extents, crate::block::KEY_VOLUME_DEFAULT).unwrap();
 
     // Forge an extent count far beyond what fits in a block.
     let mut buf = zero_block();
@@ -607,8 +607,8 @@ fn extent_overflow_bogus_count_rejected() {
     buf[12..16].copy_from_slice(&9999u32.to_le_bytes());
     dev.write_block(first, &buf).unwrap();
 
-    assert!(collect_overflow_blocks(&dev, first).is_err(), "bogus count must be an error");
-    assert!(read_extent_overflow(&dev, first).is_err());
+    assert!(collect_overflow_blocks(&dev, first, crate::block::KEY_VOLUME_DEFAULT).is_err(), "bogus count must be an error");
+    assert!(read_extent_overflow(&dev, first, crate::block::KEY_VOLUME_DEFAULT).is_err());
 }
 
 /// A `count` off a corrupt disk drives the per-block loops in truncate_tail and

@@ -713,7 +713,7 @@ fn walk_volume_reachable(
     }
 
     for ov_addr in overflow_addrs {
-        if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr) {
+        if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
             for addr in chain_blocks { reachable.insert(addr); }
             for ext in extents {
                 mark_extent_blocks(reachable, &ext, total_blocks);
@@ -998,7 +998,7 @@ pub fn recover_orphans(
         }
 
         for ov_addr in overflow_addrs {
-            match collect_overflow_blocks(dev, ov_addr) {
+            match collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
                 Ok((chain_blocks, extents)) => {
                     for addr in chain_blocks {
                         reachable.insert(addr);
@@ -1135,7 +1135,7 @@ pub fn recover_orphans(
                 }
 
                 for ov_addr in snap_overflow {
-                    if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr) {
+                    if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
                         for addr in chain_blocks { reachable.insert(addr); }
                         for ext in extents {
                             mark_extent_blocks(&mut reachable, &ext, total_blocks);

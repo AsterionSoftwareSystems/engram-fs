@@ -1394,7 +1394,7 @@ fn volume_delete_empty_volume() {
 
     // Create a second volume, then delete it.
     crate::fuse_fs::volume_create(&img, "ephemeral", 0, 0, None).unwrap();
-    crate::fuse_fs::volume_delete(&img, "ephemeral").unwrap();
+    crate::fuse_fs::volume_delete(&img, "ephemeral", None).unwrap();
 
     // Verify only "root" remains.
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
@@ -1459,7 +1459,7 @@ fn volume_delete_nonempty_fails() {
     drop(dev);
 
     // Now try to delete "data" — must fail because it has files.
-    let result = crate::fuse_fs::volume_delete(&img, "data");
+    let result = crate::fuse_fs::volume_delete(&img, "data", None);
     assert!(result.is_err(), "deleting non-empty volume must fail");
     assert!(result.unwrap_err().contains("not empty"));
 }

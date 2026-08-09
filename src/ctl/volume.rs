@@ -420,7 +420,7 @@ fn delete(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
 
     img.close();
     let guard = take_lock(ctx, path)?;
-    let outcome = crate::fuse_fs::volume_delete(path, name);
+    let outcome = crate::fuse_fs::volume_delete(path, name, None);
     drop(guard);
     outcome.map_err(|e| {
         lib("ENG-E-0203", "delete volume", e).ctx("volume", JsonValue::s(name))

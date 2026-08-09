@@ -781,12 +781,29 @@ fn main() {
                     }
                 }
                 "delete" => {
-                    if args.len() != 5 {
-                        eprintln!("Error: volume delete requires <image> <name>");
+                    if args.len() < 5 {
+                        eprintln!("Error: volume delete requires <image> <name> [--passphrase P]");
                         usage();
                         process::exit(1);
                     }
-                    if let Err(e) = engram_fs::fuse_fs::volume_delete(&args[3], &args[4]) {
+                    let mut passphrase: Option<String> = None;
+                    let mut i = 5;
+                    while i + 1 < args.len() {
+                        match args[i].as_str() {
+                            "--passphrase" => {
+                                passphrase = Some(args[i + 1].clone());
+                                i += 2;
+                            }
+                            other => {
+                                eprintln!("Error: unknown flag '{}' for volume delete", other);
+                                usage();
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    if let Err(e) = engram_fs::fuse_fs::volume_delete(
+                        &args[3], &args[4],
+                        passphrase.as_deref().map(|p| p.as_bytes())) {
                         eprintln!("volume delete failed: {}", e);
                         process::exit(1);
                     }
@@ -1254,14 +1271,44 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
     // detectable later.
     alloc.set_transaction_id(sb.checkpoint_seq + 1);
 
-    // If passphrase provided, unlock the default volume's encryption.
-    // For volume-wide mode, VEK is installed in BlockDevice.
-    // For per-file mode, VEK is returned but not used here (fsck doesn't
-    // need data decryption — it verifies structure only).
+    // If a passphrase was provided, try it against every volume-wide
+    // encrypted volume until one opens, catalog order. It used to be tried
+    // against the volume named "root" and nothing else: a container whose
+    // encrypted volume had any other name demanded a passphrase, accepted
+    // it, and never applied it — the walk then reported the volume's intact
+    // trees as fletcher64 corruption.
+    //
+    // One passphrase still unlocks ONE volume (the device installs it in
+    // slot 1); the per-volume walk skips the others by receipt and names
+    // them unverified.
     if let Some(pass) = passphrase {
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false)?;
-        if record.encrypted {
-            let _ = engram_fs::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes())?;
+        let mut last_err: Option<String> = None;
+        let names: Vec<String> = {
+            let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+            if sb.volume_catalog_root != 0 {
+                let catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+                catalog.list(&dev, &container_omap)
+                    .map_err(|e| format!("list volumes: {}", e))?
+                    .into_iter()
+                    .filter(|r| r.encrypted)
+                    .map(|r| r.name)
+                    .collect()
+            } else {
+                vec!["root".to_string()]
+            }
+        };
+        for name in names {
+            let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, &name, false)?;
+            if !record.encrypted {
+                continue;
+            }
+            match engram_fs::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes()) {
+                Ok(_) => { last_err = None; break; }
+                Err(e) => { last_err = Some(e); }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
         }
     }
 

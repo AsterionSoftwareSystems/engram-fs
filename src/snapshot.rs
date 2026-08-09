@@ -311,7 +311,19 @@ pub fn snapshot_open_as(
     sampling_factor: u64,
     parent: Option<&crate::volume::VolumeRecord>,
 ) -> (ObjectMap, crate::volume::Volume) {
-    let omap = ObjectMap::with_root(record.omap_root, record.next_oid);
+    // The snapshot's trees live on the slot of the volume they froze. With
+    // the parent record in hand that is `key_slot()`; without it, slot 1 —
+    // where the session's unlock installs the key of the one volume it
+    // opened. NOT the synthesized record's `key_slot()`: that record says
+    // `encrypted: false` below, which means "this caller did not know", and
+    // deriving "plaintext" from "did not know" sent every snapshot read on
+    // an encrypted image to the container slot — restore returned
+    // ciphertext, history and path lookup reported files as missing.
+    let key = match parent {
+        Some(p) => p.key_slot(),
+        None => crate::block::KEY_VOLUME_DEFAULT,
+    };
+    let omap = ObjectMap::with_root(record.omap_root, record.next_oid).keyed(key);
     let (encrypted, keybag_block, encryption_mode, volume_uuid, vkb_mirror) = match parent {
         Some(p) => (p.encrypted, p.keybag_block, p.encryption_mode, p.volume_uuid, p.vkb_mirror),
         None => (false, 0, 0, [0; 16], 0),
@@ -334,7 +346,8 @@ pub fn snapshot_open_as(
         volume_uuid,
         vkb_mirror,
     };
-    let vol = crate::volume::Volume::open(vol_record, sampling_factor);
+    let mut vol = crate::volume::Volume::open(vol_record, sampling_factor);
+    vol.set_key_id(key);
     (omap, vol)
 }
 
@@ -500,9 +513,14 @@ fn ref_all_blocks(
             }
         }
 
-        // Ref overflow chain blocks and their extents
+        // Ref overflow chain blocks and their extents.
+        // Slot 1 like every other read in this walk: this function predates
+        // per-volume slots and reads the whole volume on the default. A
+        // snapshot of a volume NOT on slot 1 (plaintext beside an encrypted
+        // sibling) needs the key threaded through this walk — same work as
+        // fsck's per-volume keys, not a one-line patch here.
         for ov_addr in overflow_addrs {
-            if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr) {
+            if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
                 for addr in chain_blocks {
                     alloc.ref_block(addr)
                         .map_err(|e| SnapshotError::Allocator(
@@ -762,9 +780,10 @@ fn collect_all_referenced_blocks(
             blocks.data_blocks.extend(xattr_node_blocks);
         }
 
-        // Overflow chains
+        // Overflow chains — slot 1, same reach and same ceiling as the walk
+        // in `ref_all_blocks` above.
         for ov_addr in overflow_addrs {
-            if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr) {
+            if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
                 blocks.data_blocks.extend(chain_blocks);
                 for ext in extents {
                     if ext.is_hole() { continue; }

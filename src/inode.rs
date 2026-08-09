@@ -156,6 +156,7 @@ pub fn write_extent_overflow(
     dev: &BlockDevice,
     alloc: &mut Allocator,
     extents: &[Extent],
+    key: crate::block::KeyId,
 ) -> Result<(BlockAddress, Vec<BlockAddress>), String> {
     let chunks: Vec<&[Extent]> = extents.chunks(EXTENTS_PER_OVERFLOW_BLOCK).collect();
     let n = chunks.len();
@@ -182,7 +183,7 @@ pub fn write_extent_overflow(
         let checksum_offset = BLOCK_SIZE - OVERFLOW_CHECKSUM_SIZE;
         let cksum = fletcher64(&buf[0..checksum_offset]);
         buf[checksum_offset..checksum_offset+8].copy_from_slice(&cksum.to_le_bytes());
-        dev.write_block(addrs[i], &buf)
+        dev.write_block_keyed(addrs[i], &buf, key)
             .map_err(|e| format!("write overflow block: {}", e))?;
     }
 
@@ -197,6 +198,7 @@ pub fn write_extent_overflow(
 pub fn read_extent_overflow(
     dev: &BlockDevice,
     first: BlockAddress,
+    key: crate::block::KeyId,
 ) -> Result<Vec<Extent>, String> {
     let mut result = Vec::new();
     let mut addr = first;
@@ -207,7 +209,7 @@ pub fn read_extent_overflow(
             return Err(format!("overflow chain loops at block {}", addr));
         }
         let mut buf = zero_block();
-        dev.read_block(addr, &mut buf)
+        dev.read_block_keyed(addr, &mut buf, key)
             .map_err(|e| format!("read overflow block: {}", e))?;
 
         let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -253,6 +255,7 @@ pub fn read_extent_overflow(
 pub fn collect_overflow_blocks(
     dev: &BlockDevice,
     first: BlockAddress,
+    key: crate::block::KeyId,
 ) -> Result<(Vec<BlockAddress>, Vec<Extent>), String> {
     let mut chain_blocks = Vec::new();
     let mut extents = Vec::new();
@@ -265,7 +268,7 @@ pub fn collect_overflow_blocks(
         }
         chain_blocks.push(addr);
         let mut buf = zero_block();
-        dev.read_block(addr, &mut buf)
+        dev.read_block_keyed(addr, &mut buf, key)
             .map_err(|e| format!("read overflow block: {}", e))?;
 
         let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
@@ -313,6 +316,7 @@ pub fn free_extent_overflow(
     dev: &BlockDevice,
     alloc: &mut Allocator,
     first: BlockAddress,
+    key: crate::block::KeyId,
 ) -> Result<(), String> {
     let mut chain: Vec<BlockAddress> = Vec::new();
     let mut addr = first;
@@ -322,7 +326,7 @@ pub fn free_extent_overflow(
             return Err(format!("overflow chain loops at block {}", addr));
         }
         let mut buf = zero_block();
-        dev.read_block(addr, &mut buf)
+        dev.read_block_keyed(addr, &mut buf, key)
             .map_err(|e| format!("read overflow block for free: {}", e))?;
         let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         if magic != EXTENT_OVERFLOW_MAGIC {

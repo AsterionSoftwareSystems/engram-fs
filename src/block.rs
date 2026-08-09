@@ -382,6 +382,32 @@ impl BlockDevice {
         if start_block < *start { *start = start_block; }
     }
 
+    /// Which slot, if any, holds THIS volume's key — decided by the vek_id
+    /// receipt, the keyed digest over (volume_uuid, VEK) that the keybag
+    /// stores in the clear. The receipt exists precisely so this question is
+    /// answerable without unwrapping anything: equal receipts mean equal
+    /// keys, and no VEK is exposed by asking.
+    ///
+    /// `None` means no unlocked slot holds it: the session either never got
+    /// this volume's passphrase, or unlocked a different volume. Callers
+    /// that would otherwise read with whatever slot 1 happens to hold use
+    /// this to say "no key" instead of reporting AES output as corruption.
+    pub fn find_volume_key(
+        &self,
+        volume_uuid: &[u8; 16],
+        expected_vek_id: &[u8; 32],
+    ) -> Option<KeyId> {
+        let ring = self.keys.read().unwrap();
+        for (i, (policy, _)) in ring.volumes.iter().enumerate() {
+            if let KeyPolicy::Whole(vek) = policy {
+                if crate::crypto::vek_id(volume_uuid, vek) == *expected_vek_id {
+                    return Some((i + 1) as KeyId);
+                }
+            }
+        }
+        None
+    }
+
     /// Blocks flushed through a slot nobody registered while a real slot
     /// existed. The per-volume-key format change gates on this being zero.
     pub fn undeclared_writes(&self) -> u64 {

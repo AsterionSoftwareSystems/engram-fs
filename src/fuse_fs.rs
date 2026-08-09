@@ -3652,10 +3652,18 @@ pub fn load_volume(
             }
         }
 
+        // The omap on the volume's own slot, like the Volume built from this
+        // record. This is the long-lived omap `set_key_id`'s doc says its
+        // holder must bind — and no holder did: in a mixed container the
+        // plaintext volume's inode tree sat on the container slot while its
+        // omap nodes entered the cache on slot 1, which `register_volume_locked`
+        // above had just locked for the encrypted sibling. The flush pre-scan
+        // then refused every checkpoint, so a FUSE session accepted writes,
+        // served them back, and lost all of them at unmount.
         let omap = if record.omap_root != 0 {
-            ObjectMap::with_root(record.omap_root, record.next_oid)
+            ObjectMap::with_root(record.omap_root, record.next_oid).keyed(record.key_slot())
         } else {
-            ObjectMap::new(crate::omap::OID_FIRST)
+            ObjectMap::new(crate::omap::OID_FIRST).keyed(record.key_slot())
         };
         Ok((record, omap))
     } else {
@@ -4232,6 +4240,38 @@ pub fn volume_create(
                     enc.name, name, name));
             }
         }
+    } else {
+        // An encrypted volume needs the v2 hierarchy, and creating one plants
+        // a container keybag. On a container still on v1 that CKB is a trap:
+        // `migrate` reads sb.ckb_block != 0 as "already migrated" and refuses
+        // forever, locking the v1 volume out of the upgrade path. Demand the
+        // migration first — it is one command and it keeps the container in
+        // exactly one key regime at a time.
+        if let Ok(existing) = catalog.list(&dev, &container_omap) {
+            if let Some(v1) = existing.iter().find(|r|
+                r.encrypted && r.encryption_mode < 2 && r.keybag_block != 0)
+            {
+                return Err(format!(
+                    "volume '{}' still uses the v1 key hierarchy; run \
+                     `engram-fs migrate` first, then create '{}'",
+                    v1.name, name));
+            }
+        }
+        // The CKB holds 16 entries and this refusal must land before a single
+        // block is written: the full-table failure used to be discovered by
+        // `upsert` returning None AFTER the volume existed, which left it
+        // created, reported as encrypted, and permanently absent from the
+        // rollback watermark.
+        if sb.ckb_block != 0 {
+            let ckb = read_container_keybag(&dev, &sb)?;
+            let used = ckb.entries().iter().filter(|e| !e.is_empty()).count();
+            if used >= crate::crypto::CKB_MAX_ENTRIES {
+                return Err(format!(
+                    "container keybag is full ({} of {} entries): no more \
+                     encrypted volumes can be added to this container",
+                    used, crate::crypto::CKB_MAX_ENTRIES));
+            }
+        }
     }
 
     // Check for duplicate name.
@@ -4344,25 +4384,44 @@ pub fn volume_create(
     // VKB detectable. It holds no key material, so it is created on demand
     // here — a plaintext container gaining its first encrypted volume needs
     // one, and there is nothing secret about making it.
+    //
+    // The updated CKB goes to a FRESH block pair, never over the old one.
+    // The old pair is what the committed checkpoint's `ckb_block`/`ckb_crc32c`
+    // point at: overwrite it, crash before the commit below, and recovery
+    // rolls back to a superblock whose CKB bytes no longer match its recorded
+    // CRC — fsck reports the container keybag corrupt on an image that never
+    // had anything wrong with it. Same rule `migrate` follows for the same
+    // reason. The superseded pair is unreferenced after the commit and the
+    // next fsck reclaims it.
+    let old_ckb_pair = if new_keybag.is_some() && sb.ckb_block != 0 {
+        Some((sb.ckb_block, sb.ckb_mirror))
+    } else {
+        None
+    };
     if let Some((volume_uuid, vkb_block, vkb_mirror, vkb_generation, receipt)) = new_keybag {
         let mut ckb = if sb.ckb_block != 0 {
             read_container_keybag(&dev, &sb)?
         } else {
-            sb.ckb_block = alloc.alloc()
-                .map_err(|e| format!("alloc container keybag: {}", e))?;
-            sb.ckb_mirror = alloc.alloc()
-                .map_err(|e| format!("alloc container keybag mirror: {}", e))?;
             crate::crypto::ContainerKeybag::new()
         };
-        ckb.upsert(crate::crypto::CkbEntry {
+        if ckb.upsert(crate::crypto::CkbEntry {
             volume_uuid,
             vkb_block,
             vkb_mirror,
             vkb_generation,
             vek_id: receipt,
             flags: 0,
-        });
+        }).is_none() {
+            // Unreachable after the early capacity check; kept because the
+            // failure it would otherwise cause — a volume created, reported
+            // encrypted, and absent from the watermark — is silent.
+            return Err("container keybag is full".into());
+        }
         ckb.set_generation(ckb.generation() + 1);
+        sb.ckb_block = alloc.alloc()
+            .map_err(|e| format!("alloc container keybag: {}", e))?;
+        sb.ckb_mirror = alloc.alloc()
+            .map_err(|e| format!("alloc container keybag mirror: {}", e))?;
         let ckb_data = ckb.to_block();
         dev.write_block_plain(sb.ckb_block, &ckb_data)
             .map_err(|e| format!("write container keybag: {}", e))?;
@@ -4388,6 +4447,29 @@ pub fn volume_create(
         .map_err(|e| format!("checkpoint: {}", e))?;
     dev.sync().map_err(|e| format!("sync: {}", e))?;
 
+    // AFTER the commit: release the superseded CKB pair, migrate's janitor
+    // rule — the volume exists either way, so a failure here is a warning
+    // about two reclaimable blocks, not a failed create.
+    if let Some((old_ckb, old_mirror)) = old_ckb_pair {
+        let release = (|| -> Result<(), String> {
+            alloc.unref_block(old_ckb)
+                .map_err(|e| format!("release old container keybag: {}", e))?;
+            alloc.unref_block(old_mirror)
+                .map_err(|e| format!("release old container keybag mirror: {}", e))?;
+            alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
+            sb.refcount_tree_root = alloc.refcount_tree_root();
+            sb.checksum_tree_root = alloc.checksum_tree_root();
+            checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+                .map_err(|e| format!("commit: {}", e))?;
+            Ok(())
+        })();
+        if let Err(e) = release {
+            eprintln!("volume create: '{}' IS created — only releasing the \
+                       superseded container keybag pair failed ({}); fsck \
+                       will reclaim it.", name, e);
+        }
+    }
+
     if new_keybag.is_some() {
         eprintln!("Created encrypted volume '{}' (id={}, quota={}, reserve={}) \
                    with its own key", name, next_id, quota_blocks, reserve_blocks);
@@ -4406,6 +4488,7 @@ pub fn volume_create(
 pub fn volume_delete(
     image_path: &str,
     name: &str,
+    passphrase: Option<&[u8]>,
 ) -> Result<(), String> {
     use std::path::Path;
     use crate::inode::ROOT_INODE;
@@ -4446,13 +4529,44 @@ pub fn volume_delete(
         return Err("cannot delete the last volume in the container".into());
     }
 
+    // The emptiness check below READS the volume's trees, so an encrypted
+    // volume needs its key first. Without this the walk decrypted nothing
+    // and the refusal surfaced as "fletcher64 mismatch" — a key problem
+    // reported as corruption, on an image with nothing wrong.
+    let vol_key = if record.is_volume_wide_encrypted() {
+        if record.encryption_mode < 3 {
+            // v1 containers hold exactly one volume (v1 `volume create`
+            // refused more) and the last volume cannot be deleted, so this
+            // arm is defensive, not a supported path.
+            return Err(format!(
+                "volume '{}' uses the v1 key hierarchy; run `engram-fs \
+                 migrate` first", name));
+        }
+        let pass = passphrase.ok_or_else(|| format!(
+            "volume '{}' is encrypted: deleting it walks its trees, which \
+             needs its passphrase (--passphrase)", name))?;
+        let vkb = read_volume_keybag(&dev, record.keybag_block, record.vkb_mirror)?;
+        if record.volume_uuid != [0; 16] && vkb.volume_uuid != record.volume_uuid {
+            return Err(format!(
+                "parse keybag: keybag at {} belongs to a different volume",
+                record.keybag_block));
+        }
+        let (_slot, vek) = vkb.unlock(pass)
+            .map_err(|e| format!("unlock keybag: {}", e))?;
+        dev.add_volume_key(name, vek)
+    } else {
+        record.key_slot()
+    };
+
     // Verify volume is empty: only root inode, no directory entries.
     let omap = if record.omap_root != 0 {
-        ObjectMap::with_root(record.omap_root, record.next_oid)
+        ObjectMap::with_root(record.omap_root, record.next_oid).keyed(vol_key)
     } else {
-        ObjectMap::new(crate::omap::OID_FIRST)
+        ObjectMap::new(crate::omap::OID_FIRST).keyed(vol_key)
     };
-    let vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
+    let mut vol = Volume::open_versioned(record.clone(), sb.sampling_factor);
+    vol.set_key_id(vol_key);
+    let vol = vol;
 
     // Check if root dir has any entries.
     let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE)
@@ -4485,6 +4599,16 @@ pub fn volume_delete(
         }
     }
 
+    // The volume's keybag pair goes with it, same transaction as its trees.
+    if record.encryption_mode >= 3 && record.keybag_block != 0 {
+        alloc.unref_block(record.keybag_block)
+            .map_err(|e| format!("unref volume keybag {}: {}", record.keybag_block, e))?;
+        if record.vkb_mirror != 0 && record.vkb_mirror != crate::block::BLOCK_ADDR_INVALID {
+            alloc.unref_block(record.vkb_mirror)
+                .map_err(|e| format!("unref keybag mirror {}: {}", record.vkb_mirror, e))?;
+        }
+    }
+
     // Remove from catalog.
     catalog.delete(&dev, &mut alloc, &mut container_omap, record.volume_id)
         .map_err(|e| format!("delete from catalog: {}", e))?;
@@ -4492,6 +4616,38 @@ pub fn volume_delete(
     // Flush container omap.
     container_omap.flush(&dev, &mut alloc)
         .map_err(|e| format!("flush container omap: {}", e))?;
+
+    // Drop the volume's CKB entry — a fresh pair, never over the committed
+    // one, for the same crash-window reason as `volume_create`. The freed
+    // seat is reusable; a stale entry would instead pin a dead volume's
+    // watermark and keybag locator forever.
+    let old_ckb_pair = if record.encryption_mode >= 3
+        && record.volume_uuid != [0; 16]
+        && sb.ckb_block != 0
+    {
+        let mut ckb = read_container_keybag(&dev, &sb)?;
+        if ckb.remove(&record.volume_uuid) {
+            ckb.set_generation(ckb.generation() + 1);
+            let pair = (sb.ckb_block, sb.ckb_mirror);
+            sb.ckb_block = alloc.alloc()
+                .map_err(|e| format!("alloc container keybag: {}", e))?;
+            sb.ckb_mirror = alloc.alloc()
+                .map_err(|e| format!("alloc container keybag mirror: {}", e))?;
+            let ckb_data = ckb.to_block();
+            dev.write_block_plain(sb.ckb_block, &ckb_data)
+                .map_err(|e| format!("write container keybag: {}", e))?;
+            dev.write_block_plain(sb.ckb_mirror, &ckb_data)
+                .map_err(|e| format!("write container keybag mirror: {}", e))?;
+            dev.sync().map_err(|e| format!("sync keybags: {}", e))?;
+            sb.ckb_generation = ckb.generation();
+            sb.ckb_crc32c = crate::checksum::crc32c(&ckb_data);
+            Some(pair)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // Checkpoint.
     sb.container_omap_root = container_omap.root();
@@ -4503,6 +4659,27 @@ pub fn volume_delete(
     checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
         .map_err(|e| format!("checkpoint: {}", e))?;
     dev.sync().map_err(|e| format!("sync: {}", e))?;
+
+    // Janitor, after the point of no return — as in create and migrate.
+    if let Some((old_ckb, old_mirror)) = old_ckb_pair {
+        let release = (|| -> Result<(), String> {
+            alloc.unref_block(old_ckb)
+                .map_err(|e| format!("release old container keybag: {}", e))?;
+            alloc.unref_block(old_mirror)
+                .map_err(|e| format!("release old container keybag mirror: {}", e))?;
+            alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
+            sb.refcount_tree_root = alloc.refcount_tree_root();
+            sb.checksum_tree_root = alloc.checksum_tree_root();
+            checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+                .map_err(|e| format!("commit: {}", e))?;
+            Ok(())
+        })();
+        if let Err(e) = release {
+            eprintln!("volume delete: '{}' IS deleted — only releasing the \
+                       superseded container keybag pair failed ({}); fsck \
+                       will reclaim it.", name, e);
+        }
+    }
 
     eprintln!("Deleted volume '{}'.", name);
     Ok(())
