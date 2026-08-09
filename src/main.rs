@@ -746,9 +746,14 @@ fn main() {
                     // Parse optional --quota and --reserve flags.
                     let mut quota: u64 = 0;
                     let mut reserve: u64 = 0;
+                    let mut passphrase: Option<String> = None;
                     let mut i = 5;
                     while i + 1 < args.len() {
                         match args[i].as_str() {
+                            "--passphrase" => {
+                                passphrase = Some(args[i + 1].clone());
+                                i += 2;
+                            }
                             "--quota" => {
                                 quota = args[i + 1].parse().unwrap_or_else(|_| {
                                     eprintln!("Error: invalid quota value '{}'", args[i + 1]);
@@ -770,7 +775,7 @@ fn main() {
                             }
                         }
                     }
-                    if let Err(e) = engram_fs::fuse_fs::volume_create(image, name, quota, reserve) {
+                    if let Err(e) = engram_fs::fuse_fs::volume_create(image, name, quota, reserve, passphrase.as_deref().map(|p| p.as_bytes())) {
                         eprintln!("volume create failed: {}", e);
                         process::exit(1);
                     }

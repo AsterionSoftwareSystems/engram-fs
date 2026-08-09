@@ -2602,7 +2602,7 @@ fn one_volume_cannot_take_another_volumes_reserve() {
     let path = dir.path().join("reserve.img");
     let img = path.to_str().unwrap();
     crate::fuse_fs::mkfs(img, 2000).unwrap();
-    crate::fuse_fs::volume_create(img, "reserved", 0, 900).unwrap();
+    crate::fuse_fs::volume_create(img, "reserved", 0, 900, None).unwrap();
 
     let mut dev = BlockDevice::open(&path).unwrap();
     let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();

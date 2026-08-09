@@ -4171,6 +4171,7 @@ pub fn volume_create(
     name: &str,
     quota_blocks: u64,
     reserve_blocks: u64,
+    passphrase: Option<&[u8]>,
 ) -> Result<(), String> {
     use std::path::Path;
 
@@ -4200,8 +4201,10 @@ pub fn volume_create(
     let mut container_omap = load_container_omap(&sb);
     let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
 
-    // Refuse inside an encrypted container, rather than quietly adding an
-    // unencrypted volume to one.
+    // Refuse a PLAINTEXT volume inside an encrypted container, rather than
+    // quietly adding one. `--passphrase` is the way past this now: it gives
+    // the new volume its own VEK and keybag, which is what the paragraph
+    // below said was the real fix.
     //
     // This command takes no passphrase and has no encryption path: it builds a
     // VolumeRecord with `encrypted: false` and no keybag, so the new volume's
@@ -4217,14 +4220,17 @@ pub fn volume_create(
     // returned EIO on every access.
     //
     // Giving the volume its own keybag is the real fix and it is a feature,
-    // not a guard. Until then this says so.
-    if let Ok(existing) = catalog.list(&dev, &container_omap) {
-        if let Some(enc) = existing.iter().find(|r| r.encrypted && r.encryption_mode != 2) {
-            return Err(format!(
-                "cannot add a volume to an encrypted container: volume '{}' uses \
-                 volume-wide encryption and `volume create` has no encryption path, \
-                 so '{}' would be written in the clear inside it",
-                enc.name, name));
+    // not a guard — `--passphrase` is that feature. Without one, this still
+    // says so.
+    if passphrase.is_none() {
+        if let Ok(existing) = catalog.list(&dev, &container_omap) {
+            if let Some(enc) = existing.iter().find(|r| r.encrypted && r.encryption_mode != 2) {
+                return Err(format!(
+                    "cannot add a plaintext volume to an encrypted container: volume \
+                     '{}' uses volume-wide encryption, so '{}' would be written in \
+                     the clear inside it. Pass --passphrase to give '{}' its own key",
+                    enc.name, name, name));
+            }
         }
     }
 
@@ -4250,13 +4256,71 @@ pub fn volume_create(
     let next_id = catalog.next_volume_id(&dev, &container_omap)
         .map_err(|e| format!("next volume id: {}", e))?;
 
+    // The new volume's key, decided BEFORE anything of the volume is written.
+    // A volume's blocks carry the key they were written under; there is no
+    // rebinding a tree after its first node exists.
+    //
+    // The VEK is fresh random and belongs to this volume alone. Two volumes
+    // created with the same passphrase get different VEKs: the passphrase
+    // opens a keyslot, the keyslot unwraps a KEK, the KEK unwraps the VEK,
+    // and each of those is generated per volume. Sharing a credential is not
+    // sharing a key.
+    let mut new_keybag = None;
+    let vol_key = match passphrase {
+        // Unchanged: a plaintext volume in a plaintext container. The ring is
+        // empty there, so slot 1 and the container slot are the same thing —
+        // this stays on the default so nothing about the existing path moves.
+        None => crate::block::KEY_VOLUME_DEFAULT,
+        Some(pass) => {
+            use rand::RngCore;
+            if pass.is_empty() {
+                return Err("passphrase must not be empty".into());
+            }
+            let mut volume_uuid = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut volume_uuid);
+            let vek = crate::crypto::Vek::generate();
+            let created = crate::inode::now_ns();
+
+            let mut vkb = crate::crypto::VolumeKeybag::new(volume_uuid);
+            vkb.set_generation(1);
+            vkb.slots_mut()[0]
+                .fill(&volume_uuid, &vek, pass,
+                      crate::crypto::SLOT_KIND_PASSPHRASE, b"", created)
+                .map_err(|e| format!("fill keyslot: {}", e))?;
+            vkb.vek_id = crate::crypto::vek_id(&volume_uuid, &vek);
+
+            // Keybags are plaintext on disk by construction — a keybag you
+            // need the key to read is not a keybag.
+            let vkb_block = alloc.alloc().map_err(|e| format!("alloc keybag: {}", e))?;
+            let vkb_mirror = alloc.alloc().map_err(|e| format!("alloc keybag mirror: {}", e))?;
+            let vkb_data = vkb.to_block();
+            dev.write_block_plain(vkb_block, &vkb_data)
+                .map_err(|e| format!("write keybag: {}", e))?;
+            dev.write_block_plain(vkb_mirror, &vkb_data)
+                .map_err(|e| format!("write keybag mirror: {}", e))?;
+
+            new_keybag = Some((volume_uuid, vkb_block, vkb_mirror, vkb.generation(), vkb.vek_id));
+            dev.add_volume_key(name, vek)
+        }
+    };
+
     // Create per-volume omap.
-    let mut vol_omap = ObjectMap::new(crate::omap::OID_FIRST);
+    let mut vol_omap = ObjectMap::new(crate::omap::OID_FIRST).keyed(vol_key);
 
     // Format volume with its own inode tree routed through the omap.
-    let mut vol = Volume::format_with_omap(
+    let mut vol = Volume::format_with_omap_keyed(
         &dev, &mut alloc, &mut vol_omap, next_id, name, quota_blocks, reserve_blocks,
+        vol_key,
     ).map_err(|e| format!("format volume: {}", e))?;
+    if let Some((volume_uuid, vkb_block, vkb_mirror, _, _)) = new_keybag {
+        vol.record.encrypted = true;
+        // 3 = volume-wide v2. Per-file (4) is not offered here: it needs the
+        // Volume layer to hold the VEK, which this offline path does not.
+        vol.record.encryption_mode = 3;
+        vol.record.volume_uuid = volume_uuid;
+        vol.record.keybag_block = vkb_block;
+        vol.record.vkb_mirror = vkb_mirror;
+    }
     vol.sync_record();
 
     // Flush per-volume omap to persist B-tree nodes.
@@ -4275,6 +4339,44 @@ pub fn volume_create(
     container_omap.flush(&dev, &mut alloc)
         .map_err(|e| format!("flush container omap: {}", e))?;
 
+    // The container keybag: the index that says which VKB pair belongs to
+    // which volume, and the generation watermark that makes a rolled-back
+    // VKB detectable. It holds no key material, so it is created on demand
+    // here — a plaintext container gaining its first encrypted volume needs
+    // one, and there is nothing secret about making it.
+    if let Some((volume_uuid, vkb_block, vkb_mirror, vkb_generation, receipt)) = new_keybag {
+        let mut ckb = if sb.ckb_block != 0 {
+            read_container_keybag(&dev, &sb)?
+        } else {
+            sb.ckb_block = alloc.alloc()
+                .map_err(|e| format!("alloc container keybag: {}", e))?;
+            sb.ckb_mirror = alloc.alloc()
+                .map_err(|e| format!("alloc container keybag mirror: {}", e))?;
+            crate::crypto::ContainerKeybag::new()
+        };
+        ckb.upsert(crate::crypto::CkbEntry {
+            volume_uuid,
+            vkb_block,
+            vkb_mirror,
+            vkb_generation,
+            vek_id: receipt,
+            flags: 0,
+        });
+        ckb.set_generation(ckb.generation() + 1);
+        let ckb_data = ckb.to_block();
+        dev.write_block_plain(sb.ckb_block, &ckb_data)
+            .map_err(|e| format!("write container keybag: {}", e))?;
+        dev.write_block_plain(sb.ckb_mirror, &ckb_data)
+            .map_err(|e| format!("write container keybag mirror: {}", e))?;
+        // The keybags durable before the checkpoint that points at them: a
+        // crash in between leaves allocated-but-unreferenced blocks, which
+        // fsck reclaims, rather than a catalog entry citing a keybag that
+        // never landed.
+        dev.sync().map_err(|e| format!("sync keybags: {}", e))?;
+        sb.ckb_generation = ckb.generation();
+        sb.ckb_crc32c = crate::checksum::crc32c(&ckb_data);
+    }
+
     // Checkpoint.
     sb.container_omap_root = container_omap.root();
     sb.container_omap_next_oid = container_omap.next_oid();
@@ -4286,8 +4388,13 @@ pub fn volume_create(
         .map_err(|e| format!("checkpoint: {}", e))?;
     dev.sync().map_err(|e| format!("sync: {}", e))?;
 
-    eprintln!("Created volume '{}' (id={}, quota={}, reserve={})",
-        name, next_id, quota_blocks, reserve_blocks);
+    if new_keybag.is_some() {
+        eprintln!("Created encrypted volume '{}' (id={}, quota={}, reserve={}) \
+                   with its own key", name, next_id, quota_blocks, reserve_blocks);
+    } else {
+        eprintln!("Created volume '{}' (id={}, quota={}, reserve={})",
+            name, next_id, quota_blocks, reserve_blocks);
+    }
     Ok(())
 }
 

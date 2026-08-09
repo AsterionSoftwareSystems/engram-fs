@@ -1351,7 +1351,7 @@ fn volume_create_second_volume() {
     let img = mkfs_image(&dir, "vol_create.img", 2000);
 
     // Create a second volume.
-    crate::fuse_fs::volume_create(&img, "data", 0, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "data", 0, 0, None).unwrap();
 
     // Verify via volume_list path: load catalog, should have 2 volumes.
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
@@ -1382,7 +1382,7 @@ fn volume_create_duplicate_name_fails() {
     let img = mkfs_image(&dir, "vol_dup.img", 2000);
 
     // "root" already exists from mkfs.
-    let result = crate::fuse_fs::volume_create(&img, "root", 0, 0);
+    let result = crate::fuse_fs::volume_create(&img, "root", 0, 0, None);
     assert!(result.is_err(), "duplicate volume name must fail");
     assert!(result.unwrap_err().contains("already exists"));
 }
@@ -1393,7 +1393,7 @@ fn volume_delete_empty_volume() {
     let img = mkfs_image(&dir, "vol_del.img", 2000);
 
     // Create a second volume, then delete it.
-    crate::fuse_fs::volume_create(&img, "ephemeral", 0, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "ephemeral", 0, 0, None).unwrap();
     crate::fuse_fs::volume_delete(&img, "ephemeral").unwrap();
 
     // Verify only "root" remains.
@@ -1423,7 +1423,7 @@ fn volume_delete_nonempty_fails() {
     let img = mkfs_image(&dir, "vol_nonempty.img", 2000);
 
     // Create "data" volume, mount it, write a file.
-    crate::fuse_fs::volume_create(&img, "data", 0, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "data", 0, 0, None).unwrap();
 
     // Open the "data" volume, add a file.
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
@@ -1469,8 +1469,8 @@ fn volume_list_shows_all() {
     let dir = TempDir::new().unwrap();
     let img = mkfs_image(&dir, "vol_list.img", 2000);
 
-    crate::fuse_fs::volume_create(&img, "data", 100, 10).unwrap();
-    crate::fuse_fs::volume_create(&img, "logs", 200, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "data", 100, 10, None).unwrap();
+    crate::fuse_fs::volume_create(&img, "logs", 200, 0, None).unwrap();
 
     // Verify all three exist in catalog.
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
@@ -1494,7 +1494,7 @@ fn volume_reserve_overcommit_rejected() {
     let img = mkfs_image(&dir, "vol_reserve.img", 200);
 
     // Try to create a volume with reserve > total blocks.
-    let result = crate::fuse_fs::volume_create(&img, "huge", 0, 999);
+    let result = crate::fuse_fs::volume_create(&img, "huge", 0, 999, None);
     assert!(result.is_err(), "reserve larger than total blocks must fail");
     assert!(result.unwrap_err().contains("over-commitment"));
 }
@@ -1507,7 +1507,7 @@ fn volume_quota_enforced_on_write() {
     let img = mkfs_image(&dir, "vol_quota.img", 2000);
 
     // Create a volume with a very tight quota (10 blocks).
-    crate::fuse_fs::volume_create(&img, "tiny", 10, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "tiny", 10, 0, None).unwrap();
 
     // Open the "tiny" volume and try to write more data than quota allows.
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
@@ -1561,7 +1561,7 @@ fn volume_quota_zero_unlimited() {
     let img = mkfs_image(&dir, "vol_unlimited.img", 2000);
 
     // Create volume with quota=0 (unlimited).
-    crate::fuse_fs::volume_create(&img, "big", 0, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "big", 0, 0, None).unwrap();
 
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
     let sb = crate::checkpoint::checkpoint_recover(&mut dev).unwrap();
@@ -1592,7 +1592,7 @@ fn volume_statfs_reflects_quota() {
     let img = mkfs_image(&dir, "vol_statfs.img", 2000);
 
     // Create volume with quota=100.
-    crate::fuse_fs::volume_create(&img, "limited", 100, 0).unwrap();
+    crate::fuse_fs::volume_create(&img, "limited", 100, 0, None).unwrap();
 
     // Load the volume and verify quota_blocks is set.
     let mut dev = crate::block::BlockDevice::open(std::path::Path::new(&img)).unwrap();
@@ -1612,13 +1612,13 @@ fn volume_reserve_enforcement_at_create() {
     let img = mkfs_image(&dir, "vol_reserves.img", 300);
 
     // Create first volume with reserve=100 — should succeed.
-    crate::fuse_fs::volume_create(&img, "vol_a", 0, 100).unwrap();
+    crate::fuse_fs::volume_create(&img, "vol_a", 0, 100, None).unwrap();
 
     // Create second volume with reserve=100 — should succeed (100+100=200 < 300).
-    crate::fuse_fs::volume_create(&img, "vol_b", 0, 100).unwrap();
+    crate::fuse_fs::volume_create(&img, "vol_b", 0, 100, None).unwrap();
 
     // Create third volume with reserve=200 — should fail (100+100+200=400 > 300).
-    let result = crate::fuse_fs::volume_create(&img, "vol_c", 0, 200);
+    let result = crate::fuse_fs::volume_create(&img, "vol_c", 0, 200, None);
     assert!(result.is_err(), "reserve over-commitment must be rejected");
     assert!(result.unwrap_err().contains("over-commitment"));
 }

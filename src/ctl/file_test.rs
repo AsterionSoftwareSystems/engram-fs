@@ -354,7 +354,7 @@ fn list_refuses_a_path_that_is_not_a_directory() {
 fn list_of_an_empty_directory_is_not_a_warning() {
     let (_dir, path) = fixture();
     // A fresh second volume has an empty root directory.
-    if let Err(e) = crate::fuse_fs::volume_create(&path, "empty", 0, 0) {
+    if let Err(e) = crate::fuse_fs::volume_create(&path, "empty", 0, 0, None) {
         panic!("volume_create: {}", e);
     }
     let ctx = mkctx("file list");
@@ -453,7 +453,7 @@ fn clone_under_dry_run_writes_nothing() {
 #[test]
 fn move_relocates_a_file_across_volumes_and_leaves_fsck_clean() {
     let (_dir, path) = fixture();
-    if let Err(e) = crate::fuse_fs::volume_create(&path, "archive", 0, 0) {
+    if let Err(e) = crate::fuse_fs::volume_create(&path, "archive", 0, 0, None) {
         panic!("volume_create: {}", e);
     }
     let ctx = mkctx("file move");
@@ -531,7 +531,7 @@ fn move_rejects_a_same_volume_move() {
 #[test]
 fn move_under_dry_run_writes_nothing() {
     let (_dir, path) = fixture();
-    if let Err(e) = crate::fuse_fs::volume_create(&path, "archive", 0, 0) {
+    if let Err(e) = crate::fuse_fs::volume_create(&path, "archive", 0, 0, None) {
         panic!("volume_create: {}", e);
     }
     let mut ctx = mkctx("file move");

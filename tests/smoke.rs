@@ -660,7 +660,7 @@ fn smoke_h_multi_volume() {
     engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
 
     // Step 2: Create "data" volume with quota=50.
-    engram_fs::fuse_fs::volume_create(path_str, "data", 50, 0).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "data", 50, 0, None).unwrap();
 
     // Step 3: Write files to "root" volume.
     {
@@ -769,7 +769,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
 
     // ── Step 1: mkfs + create "data" volume ──
     engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "data", 100, 10).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "data", 100, 10, None).unwrap();
 
     // ── Step 2: Write files to both volumes ──
     {
@@ -4790,4 +4790,99 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
         assert!(report.is_clean(), "SMOKE AQ: fsck must be CLEAN after migrate + writes:\n{}",
             report);
     }
+}
+
+/// Two volumes in one container, created with the SAME passphrase, must not
+/// share a key. That is the whole point of the VEK/KEK/keybag hierarchy: the
+/// credential opens a keyslot, the keyslot unwraps a KEK, the KEK unwraps a
+/// VEK, and each of those is generated per volume. A flat
+/// `volume_id -> key` table would pass every other test in this file and
+/// fail this one.
+#[test]
+fn two_volumes_sharing_a_passphrase_do_not_share_a_key() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("shared-pass.img");
+    let path_str = path.to_str().unwrap();
+    let passphrase = b"the-very-same-words";
+
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "second", 0, 0, Some(passphrase)).unwrap();
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+
+    let (root, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let (second, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "second", false).unwrap();
+
+    assert!(second.encrypted, "`volume create --passphrase` produced a plaintext volume");
+    assert_eq!(second.encryption_mode, 3, "second volume is not volume-wide v2");
+    assert_ne!(root.volume_uuid, second.volume_uuid,
+        "both volumes carry the same UUID — the keyslot salt is not per-volume");
+    assert_ne!(root.keybag_block, second.keybag_block,
+        "both volumes point at the same keybag block");
+
+    // The receipts. `vek_id` is a keyed digest over (volume_uuid, VEK), so
+    // equal receipts would mean equal keys; unequal receipts prove they are
+    // distinct without either VEK ever leaving its keybag.
+    let root_kb = engram_fs::fuse_fs::read_volume_keybag(
+        &dev, root.keybag_block, root.vkb_mirror).unwrap();
+    let second_kb = engram_fs::fuse_fs::read_volume_keybag(
+        &dev, second.keybag_block, second.vkb_mirror).unwrap();
+    assert_ne!(root_kb.vek_id, second_kb.vek_id,
+        "the same passphrase produced the same VEK in two volumes — unlocking \
+         one would unlock the other's data");
+
+    // And each passphrase really does open its own volume.
+    engram_fs::fuse_fs::unlock_volume(&dev, &second, passphrase)
+        .expect("the passphrase given to `volume create` does not open the volume");
+}
+
+/// A volume created with its own passphrase must actually be encrypted on the
+/// platter. The failure this replaces was a second volume written in the
+/// clear inside an encrypted container.
+///
+/// It deliberately does NOT run fsck. `open_image_with_passphrase` unlocks
+/// the volume named "root" and installs one key, so fsck cannot yet walk a
+/// container whose volumes hold different keys — that is the next piece of
+/// work, and a test asserting it passes today would be asserting a fiction.
+#[test]
+fn a_created_encrypted_volume_is_ciphertext_on_disk() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("created-enc.img");
+    let path_str = path.to_str().unwrap();
+
+    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, b"root-pass").unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
+
+    let (omap_root, keybag_block) = {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (rec, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", false).unwrap();
+        assert!(rec.omap_root != 0, "created volume has no omap root");
+        (rec.omap_root, rec.keybag_block)
+    };
+
+    // Read the omap root straight off the file, bypassing every key. A B-tree
+    // node written in the clear starts with a recognisable header; ciphertext
+    // does not. This is the exact check that caught the plaintext-in-an-
+    // encrypted-container bug.
+    let mut f = std::fs::File::open(&path).unwrap();
+    let mut raw = vec![0u8; 4096];
+    f.seek(SeekFrom::Start(omap_root * 4096)).unwrap();
+    f.read_exact(&mut raw).unwrap();
+    assert!(raw.iter().any(|&b| b != 0), "omap root block is all zeroes");
+    let zeros = raw.iter().filter(|&&b| b == 0).count();
+    assert!(zeros < raw.len() / 4,
+        "the created volume's omap root looks like plaintext ({} of {} bytes are \
+         zero) — it was written without its key", zeros, raw.len());
+
+    // The keybag, by contrast, MUST be readable with no key at all.
+    f.seek(SeekFrom::Start(keybag_block * 4096)).unwrap();
+    f.read_exact(&mut raw).unwrap();
+    let mut blk = [0u8; 4096];
+    blk.copy_from_slice(&raw);
+    engram_fs::crypto::VolumeKeybag::from_block(&blk)
+        .expect("the volume keybag is not readable without a key");
 }

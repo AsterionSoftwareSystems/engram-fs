@@ -181,6 +181,39 @@ pub struct VolumeRecord {
 }
 
 impl VolumeRecord {
+    /// Whether this volume's blocks are encrypted device-wide, i.e. by the
+    /// BlockDevice under a key slot, rather than per-file by the Volume layer.
+    ///
+    /// Modes 0/1 are v1 volume-wide, 3 is v2 volume-wide. Modes 2 and 4 are
+    /// per-file: their VEK goes to the Volume layer to derive per-file FEKs
+    /// and is never installed as a device key, so their B-tree nodes, omap
+    /// and directory blocks are plaintext on the platter.
+    ///
+    /// Five sites spelled this predicate out by hand and two of them left out
+    /// mode 4, which is how a mode-4 volume would have been treated as
+    /// volume-wide by half the codebase and per-file by the other half.
+    pub fn is_volume_wide_encrypted(&self) -> bool {
+        self.encrypted && self.encryption_mode != 2 && self.encryption_mode != 4
+    }
+
+    /// The key slot this volume's trees belong to.
+    ///
+    /// Volume-wide encryption means slot 1: that is where `unlock_volume`
+    /// installs the VEK for whichever single volume this session opened.
+    /// Everything else is genuinely plaintext and must say so, because
+    /// `load_volume` locks slot 1 as soon as ANY volume in the catalog is
+    /// encrypted — a plaintext volume left on the default would have every
+    /// write refused in a container that merely contains an encrypted
+    /// sibling. That container is representable now that `volume create`
+    /// takes a passphrase.
+    pub fn key_slot(&self) -> crate::block::KeyId {
+        if self.is_volume_wide_encrypted() {
+            crate::block::KEY_VOLUME_DEFAULT
+        } else {
+            crate::block::KEY_CONTAINER
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let name_bytes = self.name.as_bytes();
         // 82 + name_len + 9 (1 encrypted bool + 8 keybag_block) + 1 (encryption_mode)
@@ -350,6 +383,30 @@ impl Volume {
         quota_blocks: u64,
         reserve_blocks: u64,
     ) -> Result<Self, VolumeError> {
+        Self::format_with_omap_keyed(
+            dev, alloc, omap, volume_id, name, quota_blocks, reserve_blocks,
+            crate::block::KEY_VOLUME_DEFAULT,
+        )
+    }
+
+    /// Format a volume whose trees belong to key slot `key` from their first
+    /// block.
+    ///
+    /// This exists instead of a `set_key_id` after the fact because format
+    /// WRITES: the root inode goes into the inode tree here, and a block's
+    /// key is bound when it enters the cache, not when it is flushed. A
+    /// volume formatted on the default slot and rebound afterwards has
+    /// already handed its first node to the wrong key.
+    pub fn format_with_omap_keyed(
+        dev: &BlockDevice,
+        alloc: &mut Allocator,
+        omap: &mut ObjectMap,
+        volume_id: u64,
+        name: &str,
+        quota_blocks: u64,
+        reserve_blocks: u64,
+        key: crate::block::KeyId,
+    ) -> Result<Self, VolumeError> {
         if name.is_empty() || name.len() > MAX_VOLUME_NAME {
             return Err(VolumeError::InvalidName(
                 format!("name must be 1-{} bytes", MAX_VOLUME_NAME),
@@ -357,13 +414,15 @@ impl Volume {
         }
 
         let ts = now_ns();
-        let mut inode_tree = BTree::new_versioned().typed(crate::btree::NodeType::InodeTree);
+        let mut inode_tree = BTree::new_versioned()
+            .typed(crate::btree::NodeType::InodeTree)
+            .keyed(key);
 
         // Create root directory inode via omap.
         let root_inode = Inode::new_directory(ROOT_INODE);
-        let key = ROOT_INODE.to_le_bytes().to_vec();
+        let root_key = ROOT_INODE.to_le_bytes().to_vec();
         let value = root_inode.to_bytes();
-        inode_tree.insert_with_omap(dev, alloc, omap, key, value)?;
+        inode_tree.insert_with_omap(dev, alloc, omap, root_key, value)?;
 
         let record = VolumeRecord {
             volume_id,
@@ -384,7 +443,7 @@ impl Volume {
         vkb_mirror: 0,
         };
 
-        Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT })
+        Ok(Volume { record, inode_tree, sampling_factor: 0, per_file_vek: None, key })
     }
 
     fn format_inner(
@@ -449,16 +508,19 @@ impl Volume {
     /// then had nothing to compare. Passing it here makes forgetting a compile
     /// error. Use 0 only where there is genuinely no superblock in reach.
     pub fn open(record: VolumeRecord, sampling_factor: u64) -> Self {
-        let inode_tree = BTree::with_root(record.inode_tree_root);
-        Volume { record, inode_tree, sampling_factor, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT }
+        let key = record.key_slot();
+        let inode_tree = BTree::with_root(record.inode_tree_root).keyed(key);
+        Volume { record, inode_tree, sampling_factor, per_file_vek: None, key }
     }
 
     /// Open an existing volume with always-CoW B-tree (for omap-backed
     /// rollback). See `open` for `sampling_factor`.
     pub fn open_versioned(record: VolumeRecord, sampling_factor: u64) -> Self {
+        let key = record.key_slot();
         let inode_tree = BTree::with_root_versioned(record.inode_tree_root)
-            .typed(crate::btree::NodeType::InodeTree);
-        Volume { record, inode_tree, sampling_factor, per_file_vek: None, key: crate::block::KEY_VOLUME_DEFAULT }
+            .typed(crate::btree::NodeType::InodeTree)
+            .keyed(key);
+        Volume { record, inode_tree, sampling_factor, per_file_vek: None, key }
     }
 
     /// Sync the in-memory state back to the record (for persistence).
