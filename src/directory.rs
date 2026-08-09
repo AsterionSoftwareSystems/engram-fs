@@ -100,6 +100,17 @@ impl Directory {
         Directory { tree: BTree::with_root(root).typed(crate::btree::NodeType::Directory) }
     }
 
+    /// Bind this tree to a volume's key slot.
+    ///
+    /// Volume-class trees default to the single-tenant slot; a volume in a
+    /// multi-key container must say which key its nodes belong to, or its
+    /// directory entries are written under one key and read under another —
+    /// which AES-XTS reports as nothing at all.
+    pub fn keyed(mut self, key: crate::block::KeyId) -> Self {
+        self.tree = self.tree.keyed(key);
+        self
+    }
+
     /// Get the B-tree root address (for storing in inode).
     pub fn root(&self) -> BlockAddress {
         self.tree.root()

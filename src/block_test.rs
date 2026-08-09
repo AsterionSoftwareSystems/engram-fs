@@ -696,3 +696,89 @@ fn read_block_stored_serves_the_stored_form_in_both_states() {
     dev.read_block_stored(150, &mut clean_form).unwrap();
     assert_eq!(dirty_form, clean_form, "flush must produce exactly what was predicted");
 }
+
+// ── Two keys in one container: what one key can never show ──────────
+
+/// A block written under one volume's slot must read back under that same
+/// slot, and must NOT read back under another's.
+///
+/// AES-XTS has no integrity, so a read on the wrong slot returns plausible
+/// garbage rather than an error, and the recorded data checksum covers the
+/// bytes as STORED — so a mismatched read/write pair produces whole-file
+/// garbage while scrub reports the image clean. Every volume in every other
+/// test is slot 1, which makes this the only test that can see it.
+#[test]
+fn a_block_written_under_one_volume_key_does_not_read_under_another() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek1) = Keybag::create(b"volume one").unwrap();
+    let (_kb2, vek2) = Keybag::create(b"volume two").unwrap();
+    dev.set_encryption_key(vek1, 100);
+    let slot2 = dev.add_volume_key("second", vek2);
+    assert_ne!(slot2, KEY_VOLUME_DEFAULT, "the second volume needs its own slot");
+
+    let payload = [0x3Cu8; BLOCK_SIZE];
+    dev.write_block_keyed(150, &payload, slot2).unwrap();
+    dev.sync().unwrap();
+
+    // Its owner reads it back verbatim.
+    let mut own = zero_block();
+    dev.read_block_keyed(150, &mut own, slot2).unwrap();
+    assert_eq!(own, payload, "the owning volume must read its own block");
+
+    // The other volume gets garbage — silently, which is the whole danger.
+    let mut other = zero_block();
+    dev.read_block_keyed(150, &mut other, KEY_VOLUME_DEFAULT).unwrap();
+    assert_ne!(other, payload,
+        "slot 1 decrypted slot 2's block into the right answer — the slots are \
+         not actually distinct");
+
+    // And the stored checksum follows the key that wrote it.
+    assert_eq!(dev.stored_crc32c(150, &payload, slot2),
+        {
+            let mut raw = zero_block();
+            dev.read_block_raw(150, &mut raw).unwrap();
+            crate::checksum::crc32c(&raw)
+        },
+        "the recorded checksum must describe the bytes the owning slot wrote");
+}
+
+/// A locked volume must not take the whole flush down with it, and must not
+/// publish part of the batch before refusing.
+#[test]
+fn a_locked_volume_refuses_the_batch_without_publishing_any_of_it() {
+    use crate::crypto::Keybag;
+
+    let (_d, dev) = temp_device(200);
+    let (_kb, vek1) = Keybag::create(b"unlocked one").unwrap();
+    dev.set_encryption_key(vek1, 100);
+
+    // A second volume that is known-encrypted but not unlocked.
+    let slot2 = {
+        let mut ring_probe = 0;
+        let _ = &mut ring_probe;
+        dev.add_volume_key("locked-one", Keybag::create(b"x").unwrap().1)
+    };
+    // Make it Locked by re-registering it as such is not exposed; instead use
+    // the volume-1 lock path, which is what a real un-unlocked mount produces.
+    let (_d2, dev2) = temp_device(200);
+    dev2.register_volume_locked("secrets", 100);
+
+    let a = [0xA1u8; BLOCK_SIZE];
+    let b = [0xB2u8; BLOCK_SIZE];
+    dev2.write_block_plain(50, &a).unwrap();   // container class: writable
+    dev2.write_block(150, &b).unwrap();        // volume class: locked
+
+    let r = dev2.sync();
+    assert!(matches!(r, Err(BlockError::KeyLocked { .. })),
+        "a locked volume's block must refuse the flush, got {:?}", r.map(|_| ()));
+
+    // Nothing from the batch reached the platter — not even the container
+    // block that was individually writable.
+    let mut on_disk = zero_block();
+    dev2.read_block_raw(50, &mut on_disk).unwrap();
+    assert_ne!(on_disk, a,
+        "the refused batch published part of itself before failing");
+    let _ = slot2;
+}

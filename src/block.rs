@@ -352,6 +352,18 @@ impl BlockDevice {
         *start = start_block;
     }
 
+    /// Add a volume key slot and return its id.
+    ///
+    /// The multi-volume half of `set_encryption_key`, which can only ever fill
+    /// slot 1. Until a multi-credential mount exists this has no production
+    /// caller — but the invariant it enables IS testable, and every block-level
+    /// bug in the key threading is invisible while a container has one key.
+    pub fn add_volume_key(&self, label: &str, vek: Vek) -> KeyId {
+        let mut ring = self.keys.write().unwrap();
+        ring.volumes.push((KeyPolicy::Whole(vek), label.to_string()));
+        ring.volumes.len() as KeyId // slots are 1-based; index 0 is slot 1
+    }
+
     /// Register that this session's volume is encrypted before anyone has
     /// supplied a passphrase: slot 1 becomes `Locked`, so a volume-class
     /// flush refuses instead of leaking, and the refusal can name the volume
@@ -770,6 +782,21 @@ impl BlockDevice {
             .map(|(&addr, _)| addr)
             .collect();
 
+        // Refuse the whole batch BEFORE writing any of it. The loop below
+        // used to discover a locked block partway through, return, and leave
+        // everything it had already written on the platter while reporting
+        // total failure — a caller that retries then writes those blocks
+        // twice, and a caller that gives up has published bytes it believes
+        // it did not. Scanning first makes the refusal atomic and lets it
+        // name the volume whose passphrase is missing rather than a block
+        // number nobody can act on.
+        for &addr in &dirty_addrs {
+            let entry_key = cache[&addr].key;
+            if let Some((KeyPolicy::Locked, label)) = ring.get(entry_key) {
+                return Err(BlockError::KeyLocked { addr, volume: label.clone() });
+            }
+        }
+
         for &addr in &dirty_addrs {
             let entry_key = cache[&addr].key;
             let mut data = cache[&addr].data;
@@ -801,8 +828,10 @@ impl BlockDevice {
                     crypto::aes_xts_encrypt_block(vek, addr, &mut data);
                 }
                 Some((KeyPolicy::Locked, label)) => {
-                    // Refuse rather than leak. The entry stays dirty, so the
-                    // caller's commit fails instead of publishing plaintext.
+                    // Unreachable: the pre-scan above rejected the batch. Kept
+                    // as a belt-and-braces refusal rather than an unreachable!,
+                    // because the cost of being wrong here is plaintext on the
+                    // platter.
                     return Err(BlockError::KeyLocked {
                         addr, volume: label.clone(),
                     });

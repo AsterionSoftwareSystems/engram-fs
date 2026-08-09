@@ -144,6 +144,15 @@ impl ObjectMap {
     /// Only the CONTAINER omap. A per-volume omap indexes the volume's own
     /// trees and is encrypted with them; the two wear the same `NodeType` and
     /// cannot be told apart by inspection, which is why the caller declares it.
+    /// Bind this omap to a volume's key slot. The CONTAINER omap uses
+    /// `.plain()`; a per-volume omap indexes that volume's own trees and is
+    /// encrypted with them, so it must carry the volume's key or its nodes
+    /// are written under one key and read under another.
+    pub fn keyed(mut self, key: crate::block::KeyId) -> Self {
+        self.tree = self.tree.keyed(key);
+        self
+    }
+
     pub fn plain(mut self) -> Self {
         self.tree = self.tree.plain();
         self

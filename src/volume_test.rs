@@ -2809,3 +2809,36 @@ fn encrypted_volume_intact_read_is_byte_identical() {
     let got = vol.read_at(&dev, &alloc, inode.id, 0, data.len() as u64).unwrap();
     assert_eq!(got, data, "intact encrypted file must read back exactly");
 }
+
+/// If the read path stops honouring the volume's slot, a file written by a
+/// non-default volume must come back as garbage. This is the regression pin
+/// for the critical asymmetry the review demonstrated.
+#[test]
+fn a_volume_on_its_own_slot_reads_back_what_it_wrote() {
+    use crate::crypto::Keybag;
+    use crate::block::BlockDevice;
+    use crate::allocator::Allocator;
+    use crate::omap::{ObjectMap, OID_FIRST};
+    use crate::inode::InodeType;
+
+    let (_d, mut dev, mut alloc, _unused) = setup_with_omap(600);
+    let (_kb, vek1) = Keybag::create(b"volume one").unwrap();
+    let (_kb2, vek2) = Keybag::create(b"volume two").unwrap();
+    dev.set_encryption_key(vek1, 64);
+    let slot2 = dev.add_volume_key("second", vek2);
+
+    let mut omap = ObjectMap::new(OID_FIRST);
+    let mut vol = Volume::format_with_omap(&mut dev, &mut alloc, &mut omap, 2, "second", 0, 0).unwrap();
+    vol.set_key_id(slot2);
+    let mut omap = omap.keyed(slot2);
+
+    let payload = vec![0x7Eu8; 9000];
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &payload).unwrap();
+    dev.sync().unwrap();
+
+    let got = vol.read_at_with_omap(&dev, &alloc, &omap, f.id, 0, payload.len() as u64).unwrap();
+    assert_eq!(got, payload,
+        "a volume on slot {} wrote its data under its own key and read it back \
+         under another — the read path is not honouring Volume::key_id()", slot2);
+}

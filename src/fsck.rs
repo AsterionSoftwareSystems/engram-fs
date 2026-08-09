@@ -2000,7 +2000,10 @@ fn check_cab(
     for bi in 0..sb.cab_block_count {
         let addr = sb.cab_start + bi;
         let mut block = crate::block::zero_block();
-        if let Err(e) = dev.read_block(addr, &mut block) {
+        // CAB blocks are container metadata, stored in the clear. Reading
+        // them through the volume-class reader decrypts them on an encrypted
+        // image and reports an intact chunk-address block as corrupt.
+        if let Err(e) = dev.read_block_plain(addr, &mut block) {
             report.add(Severity::Error, "cab",
                 format!("CAB block {} read failed: {}", addr, e));
             report.cib_errors += 1;
@@ -2742,6 +2745,11 @@ pub fn scrub_resumable(
                         for b in 0..num_blocks {
                             let block_addr = entry.physical_start + b;
                             let mut buf = crate::block::zero_block();
+                            // Volume-class compressed data on the device
+                            // default slot. Correct while every volume is slot
+                            // 1; when fsck's per-volume walk hands out real
+                            // slots this must take the walked volume's key, or
+                            // it decrypts one volume's data with another's.
                             if dev.read_block(block_addr, &mut buf).is_err() {
                                 read_ok = false;
                                 break;

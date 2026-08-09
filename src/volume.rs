@@ -588,9 +588,9 @@ impl Volume {
     /// Empty directory (no entries yet) has empty extents → new BTree.
     fn load_dir(&self, inode: &Inode) -> Directory {
         if inode.extents.is_empty() {
-            Directory::new()
+            Directory::new().keyed(self.key)
         } else {
-            Directory::with_root(inode.extents[0].start)
+            Directory::with_root(inode.extents[0].start).keyed(self.key)
         }
     }
 
@@ -850,7 +850,7 @@ impl Volume {
             }
             for i in 0..ext.count {
                 let mut block = crate::block::zero_block();
-                dev.read_block(ext.start + i, &mut block)
+                dev.read_block_keyed(ext.start + i, &mut block, self.key)
                     .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
                 let to_read = remaining.min(BLOCK_SIZE);
                 result.extend_from_slice(&block[..to_read]);
@@ -887,6 +887,7 @@ impl Volume {
         offset: u64,
         len: u64,
         file_fek: Option<&crate::crypto::Vek>,
+        key: crate::block::KeyId,
     ) -> Result<Vec<u8>, VolumeError> {
         let bs = BLOCK_SIZE as u64;
         let effective_len = len.min(inode.size.saturating_sub(offset)) as usize;
@@ -925,8 +926,14 @@ impl Volume {
                 } else {
                     let phys_addr = run_start + i;
 
+                    // Under the volume's OWN slot. The write side has taken
+                    // it since the slot was threaded; a read left on the
+                    // device default decrypts another volume's key over this
+                    // volume's ciphertext, which AES-XTS reports as nothing at
+                    // all — whole-file garbage, and the recorded checksum
+                    // covers the stored bytes so scrub still calls it clean.
                     let mut block = crate::block::zero_block();
-                    dev.read_block(phys_addr, &mut block)
+                    dev.read_block_keyed(phys_addr, &mut block, key)
                         .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
                     // Verify BEFORE the bytes are decrypted or handed to a
                     // caller: a rotted block must surface as EIO, not as
@@ -997,7 +1004,7 @@ impl Volume {
         }
 
         let fek = self.resolve_fek(dev, &inode);
-        Self::read_data_bulk(dev, alloc, &inode, offset, len, fek.as_ref())
+        Self::read_data_bulk(dev, alloc, &inode, offset, len, fek.as_ref(), self.key)
     }
 
     // ── Compressed read helpers ────────────────────────────────────
@@ -1012,7 +1019,7 @@ impl Volume {
     ) -> Result<Vec<u8>, VolumeError> {
         // Load the compression block table from the inode's xattr tree.
         let xattr_data = if inode.xattr_tree_root != 0 {
-            let store = XattrStore::with_root(inode.xattr_tree_root);
+            let store = XattrStore::with_root(inode.xattr_tree_root).keyed(self.key);
             store.get(dev, COMPRESSION_XATTR_NAME)?
         } else {
             None
@@ -1034,7 +1041,7 @@ impl Volume {
     ) -> Result<Vec<u8>, VolumeError> {
         // Load the compression block table from the inode's xattr tree.
         let xattr_data = if inode.xattr_tree_root != 0 {
-            let store = XattrStore::with_root(inode.xattr_tree_root);
+            let store = XattrStore::with_root(inode.xattr_tree_root).keyed(self.key);
             store.get_with_omap(dev, omap, COMPRESSION_XATTR_NAME)?
         } else {
             None
@@ -1063,7 +1070,7 @@ impl Volume {
 
         // Load block table from xattr
         let xattr_data = if inode.xattr_tree_root != 0 {
-            let store = XattrStore::with_root(inode.xattr_tree_root);
+            let store = XattrStore::with_root(inode.xattr_tree_root).keyed(self.key);
             store.get(dev, COMPRESSION_XATTR_NAME)?
         } else {
             None
@@ -1151,7 +1158,7 @@ impl Volume {
 
         // Load block table from xattr
         let xattr_data = if inode.xattr_tree_root != 0 {
-            let store = XattrStore::with_root(inode.xattr_tree_root);
+            let store = XattrStore::with_root(inode.xattr_tree_root).keyed(self.key);
             store.get_with_omap(dev, omap, COMPRESSION_XATTR_NAME)?
         } else {
             None
@@ -1618,7 +1625,15 @@ impl Volume {
         self.key
     }
 
-    /// Bind this volume to a key slot, and its inode tree with it.
+    /// Bind this volume to a key slot.
+    ///
+    /// The inode tree is rebound here because the Volume owns it. Its other
+    /// tree families — directories, xattr stores, the per-volume omap — are
+    /// constructed on demand and pick the slot up from `self.key` at that
+    /// moment (`Directory::keyed`, `XattrStore::keyed`, `ObjectMap::keyed`),
+    /// which is why this is safe to call after those have been used: the next
+    /// construction gets the new slot. Callers holding a LONG-LIVED omap must
+    /// rebind it themselves; `set_key_id` cannot reach it.
     pub fn set_key_id(&mut self, key: crate::block::KeyId) {
         self.key = key;
         self.inode_tree.set_key_id(key);
@@ -1643,7 +1658,7 @@ impl Volume {
 
         // Read the encryption_id xattr.
         if inode.xattr_tree_root == 0 { return None; }
-        let store = XattrStore::with_root(inode.xattr_tree_root);
+        let store = XattrStore::with_root(inode.xattr_tree_root).keyed(self.key);
         let id_bytes = match store.get(dev, crate::crypto::FEK_XATTR_NAME) {
             Ok(Some(v)) if v.len() == crate::crypto::FEK_ID_SIZE => v,
             _ => return None,
@@ -1811,8 +1826,9 @@ impl Volume {
                 Ok(p) => p,
                 Err(_) => continue, // dangling mapping: nothing to free
             };
+            // Xattr trees are this volume's, so they read under its slot.
             let mut buf = crate::block::zero_block();
-            if dev.read_block(phys, &mut buf).is_err() {
+            if dev.read_block_keyed(phys, &mut buf, self.key).is_err() {
                 continue;
             }
             match BTreeNode::from_block(&buf, phys) {
@@ -1942,7 +1958,7 @@ impl Volume {
             return Err(VolumeError::TypeMismatch { id: dir_id, expected: "directory" });
         }
 
-        let mut dir = Directory::new();
+        let mut dir = Directory::new().keyed(self.key);
         for e in entries {
             dir.add_entry_with_omap(dev, alloc, omap, &e.name, e.inode_id, e.entry_type)?;
         }
@@ -2107,7 +2123,7 @@ impl Volume {
         }
 
         let fek = self.resolve_fek_with_omap(dev, omap, &inode);
-        Self::read_data_bulk(dev, alloc, &inode, offset, len, fek.as_ref())
+        Self::read_data_bulk(dev, alloc, &inode, offset, len, fek.as_ref(), self.key)
     }
 
     /// Write `data` to a file at `offset`, routing inode tree I/O through omap.
@@ -2295,9 +2311,9 @@ impl Volume {
 
     fn load_xattrs(&self, inode: &Inode) -> XattrStore {
         if inode.xattr_tree_root == 0 {
-            XattrStore::new()
+            XattrStore::new().keyed(self.key)
         } else {
-            XattrStore::with_root(inode.xattr_tree_root)
+            XattrStore::with_root(inode.xattr_tree_root).keyed(self.key)
         }
     }
 
