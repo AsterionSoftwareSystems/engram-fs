@@ -3629,7 +3629,7 @@ pub fn load_volume(
         // passphrase, so nothing ever called unlock_volume.
         if let Ok(all) = catalog.list(dev, &container_omap) {
             // Per-file modes (v1 mode 2, v2 mode 4) are excluded like
-            // `volume_wide_encryption_mode` in main.rs: their VEK is handed
+            // `volume_wide_encrypted_volumes` in main.rs: their VEK is handed
             // to the Volume layer and never installed in the device
             // (`unlock_v2` calls no `set_encryption_key` for mode 4), so a
             // device slot registered Locked here would stay Locked forever.

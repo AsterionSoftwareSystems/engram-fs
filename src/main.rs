@@ -1263,12 +1263,17 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
     Ok((dev, alloc, sb))
 }
 
-/// The `encryption_mode` of the first volume-wide-encrypted volume, if any.
+/// Every volume-wide-encrypted volume in the image, as (name, mode) pairs.
 ///
 /// Opens its own read-only view of the image so the answer never depends on
 /// whether a VEK is already installed on the caller's device — the catalog it
 /// reads is plaintext only while no key is active.
-fn volume_wide_encryption_mode(image: &str) -> Result<Option<u8>, String> {
+///
+/// This used to return the FIRST such volume's mode and stop. That was exact
+/// when no command could create a second encrypted volume; once that guard is
+/// lifted, "the first" silently un-gates every volume after it — fsck would
+/// demand a credential and name a volume, while the image held two.
+fn volume_wide_encrypted_volumes(image: &str) -> Result<Vec<(String, u8)>, String> {
     use std::path::Path;
     use engram_fs::block::BlockDevice;
     use engram_fs::checkpoint::checkpoint_recover;
@@ -1281,7 +1286,7 @@ fn volume_wide_encryption_mode(image: &str) -> Result<Option<u8>, String> {
 
     // Pre-catalog images have no volume records, so no per-volume encryption.
     if sb.volume_catalog_root == 0 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
@@ -1295,8 +1300,9 @@ fn volume_wide_encryption_mode(image: &str) -> Result<Option<u8>, String> {
     // their VEK belongs to the Volume layer, not the device — but mode 3
     // (volume-wide v2) needs the passphrase gate exactly like mode 1.
     Ok(volumes.iter()
-        .find(|v| v.encrypted && v.encryption_mode != 2 && v.encryption_mode != 4)
-        .map(|v| v.encryption_mode))
+        .filter(|v| v.encrypted && v.encryption_mode != 2 && v.encryption_mode != 4)
+        .map(|v| (v.name.clone(), v.encryption_mode))
+        .collect())
 }
 
 /// Refuse offline verification of a volume-wide-encrypted image.
@@ -1331,13 +1337,18 @@ fn require_passphrase_for_encrypted(
     if passphrase.is_some() {
         return Ok(());
     }
-    if let Some(mode) = volume_wide_encryption_mode(image)? {
+    let encrypted = volume_wide_encrypted_volumes(image)?;
+    if !encrypted.is_empty() {
+        let which = encrypted.iter()
+            .map(|(name, mode)| format!("'{}' (encryption_mode={})", name, mode))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(format!(
-            "{} needs the passphrase for '{}': it uses volume-wide encryption \
-             (encryption_mode={}), so the volume's own trees are ciphertext and \
-             a verdict without them would be a verdict about half the image. \
+            "{} needs the passphrase for '{}': volume-wide encryption on {}, so \
+             the volume's own trees are ciphertext and a verdict without them \
+             would be a verdict about half the image. \
              Re-run with --passphrase <p>.",
-            verb, image, mode));
+            verb, image, which));
     }
     Ok(())
 }
@@ -1397,8 +1408,10 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
 fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), String> {
     use engram_fs::block::zero_block;
 
-    let mode = volume_wide_encryption_mode(image)?;
-    if mode.is_none() {
+    // Only "any" is asked here: the rebuild upgrades the container-wide
+    // checksum tree, which needs a credential whenever ANY volume is
+    // volume-wide encrypted.
+    if volume_wide_encrypted_volumes(image)?.is_empty() {
         return Err(format!(
             "'{}' is not volume-wide encrypted; its checksums already cover \
              stored bytes and need no rebuild", image));
@@ -1478,7 +1491,10 @@ fn run_scrub(image: &str, full: bool, resume: bool, passphrase: Option<&str>) ->
     // own trees. Images whose checksums predate the ciphertext convention
     // (sub_version < 11) are reported stale instead of falsely corrupt.
     if passphrase.is_none() {
-        if let Some(_mode) = volume_wide_encryption_mode(image)? {
+        // Only "any" is asked here: the keyless pass compares recorded
+        // checksums against stored bytes, which works regardless of how many
+        // volumes are encrypted — the names are unattributable either way.
+        if !volume_wide_encrypted_volumes(image)?.is_empty() {
             let (mut dev, _alloc, sb) = open_image_with_passphrase(image, None)?;
             if sb.sub_version < 11 {
                 eprintln!(
