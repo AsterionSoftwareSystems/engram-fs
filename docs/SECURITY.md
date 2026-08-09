@@ -1,6 +1,6 @@
 # ENGRAM-fs — Encryption Threat Model
 
-**Status:** assessment of the shipped implementation, as of sub-version `8h`.
+**Status:** assessment of the shipped implementation, as of sub-version `8l`.
 **Scope:** the at-rest encryption in `src/crypto.rs`, `src/block.rs` and `src/cow.rs`.
 **Audience:** operators deciding whether to put data on this filesystem.
 
@@ -30,33 +30,108 @@ this does not help, and the checksums will not tell you.
 |---|---|---|
 | Block encryption | AES-256-XTS, tweak = **physical block address**, sector = whole 4096-byte block | **No** |
 | Key derivation | Argon2id, `t=3, m=64 MiB, p=4`, 32-byte random salt, `V0x13` | n/a |
-| VEK wrapping | **XOR** with the 64-byte Argon2 output | **No** |
-| Passphrase check | `SHA-256(plaintext VEK)` stored beside the wrap | **No** (unkeyed) |
+| VEK wrapping (v1, modes 1/2) | **XOR** with the 64-byte Argon2 output | **No** |
+| Passphrase check (v1) | `SHA-256(plaintext VEK)` stored beside the wrap | **No** (unkeyed) |
+| VEK wrapping (v2, modes 3/4) | **AES-KW** (RFC 3394), credential → slot key → KEK → VEK | **Each hop, 2⁻⁶⁴** |
 | Per-file keys | `FEK = SHA-512("engram-fek" ‖ VEK ‖ encryption_id)` | **No** |
 | Metadata checksums | Fletcher-64 footer inside each metadata block | **No** (unkeyed) |
 | Inode checksums | CRC32C over the 80-byte header | **No** (unkeyed) |
 | Data checksums | CRC32C in an out-of-band B-tree, **sampled** (default 1 block in 64) | **No** (unkeyed) |
 | Checkpoint ring | 64 slots, Fletcher-64, **never encrypted** | **No** (unkeyed) |
 
-There is no MAC anywhere in the format. There is no nonce and no generation
-counter. There is no authenticated root in the checkpoint.
+There is no MAC over **file or metadata blocks** in any mode. There is no nonce
+and no generation counter for block encryption. There is no authenticated root
+in the checkpoint.
 
-### Two encryption modes, with very different exposure
+AES-KW's integrity check (v2 only) covers **key material as it is stored**, not
+the filesystem. It rejects a wrong credential, a tampered slot, or a wrapped
+blob lifted from another volume — and nothing else. Every attack in section 3
+is unaffected by it.
+
+### Encryption modes, with very different exposure
 
 - **`encryption_mode = 1` (volume-wide).** The VEK is installed in the
   `BlockDevice`; every block at or above `encrypt_start` (`keybag_block + 1`) is
   encrypted on the way to disk. Metadata above that boundary is therefore
   encrypted too. Below it — superblock, checkpoint ring, allocation bitmap, CIB,
-  refcount tree, volume catalog, keybag — is plaintext. `fsck` **refuses** to
-  verify these images (`src/main.rs`), which is a serious operational limitation.
+  refcount tree, volume catalog, keybag — is plaintext. `fsck` and `scrub`
+  **require the passphrase** for these images: a verdict reached without the
+  volume's own trees would be a verdict about half the image. `scrub` also runs
+  **with no credential at all** against the recorded data checksums, which cover
+  the bytes as stored (ciphertext), so rot is detectable on an image nobody can
+  unlock — what a keyless pass cannot do is say which file owns a bad block.
 - **`encryption_mode = 2` (per-file, the mode the project steers you toward).**
   No device-level encryption at all. Encryption happens at the Volume layer on
   file data only. **All filesystem metadata is plaintext on disk**: inodes,
   extent lists, directory entries, xattr names *and values*, B-tree nodes, the
   bitmap, the checksum tree, and the volume catalog.
 
-Most of what follows is worse in mode 2, and mode 2 is the mode with working
-`fsck`. That trade-off should be explicit to anyone choosing a mode.
+- **`encryption_mode = 3` (volume-wide, v2 keybag)** and **`= 4` (per-file, v2
+  keybag).** What each mode ENCRYPTS is unchanged from 1 and 2 respectively —
+  the v2 number changes only how the key is stored and unlocked. See §2.1.
+
+Most of what follows is worse in the per-file modes (2 and 4), and those are the
+modes whose metadata is entirely readable. That trade-off should be explicit to
+anyone choosing a mode.
+
+---
+
+## 2.1 The v2 key hierarchy (modes 3 and 4, sub-version 8l)
+
+**Read this first if you are choosing between one image and several.**
+
+> **Volumes inside one container are NOT isolated from each other.** A credential
+> that opens a volume yields that volume's key and nothing more — but a volume is
+> an administrative boundary (quota, snapshots, namespace), never a security
+> one, and every volume shares one allocator, one free-space pool, one checkpoint
+> ring and one mount lock. **If two parties must not read each other's data, give
+> them two images.**
+
+What v2 changes, and it is worth having:
+
+```
+credential ──► slot key ──► KEK ──► VEK ──► blocks
+              (Argon2id)   (AES-KW)  (AES-KW)
+```
+
+- **One random VEK per volume**, never derived from anything, never rotated.
+  The same passphrase across two volumes yields **different** VEKs: the volume's
+  random uuid is an input to the slot salt, so the separation holds at the
+  derivation layer rather than by salt luck.
+- **One KEK per keyslot**, random, never derived from the credential. This is
+  what makes revocation real: removing slot *i* destroys the only blob KEK_i can
+  open, with no other credential present.
+- **Eight keyslots per volume** (LUKS-shaped): several credentials can open one
+  volume, and changing one re-wraps the VEK without re-encrypting a byte.
+- **AES-KW replaces the XOR wrap** and, with it, the `SHA-256(VEK)` passphrase
+  check — which was a **credential-free VEK-equality oracle across volumes**.
+  Two hops, each rejecting at 2⁻⁶⁴, indistinguishably (a wrong credential and a
+  tampered slot look identical, by design).
+
+What v2 does **not** change:
+
+- **It buys key-material separation and blast radius, not integrity.** Before:
+  one weak passphrase compromised the container. After: it compromises one
+  volume. Nothing else in section 3 moves.
+- **The catalog → identity → key chain is unauthenticated and cannot be
+  authenticated here.** The volume catalog must stay readable with no credential
+  (the mount enumerates volumes before it can unlock any), and every digest over
+  it terminates in an unkeyed CRC32C inside an unkeyed Fletcher-64. An attacker
+  who can WRITE can consistently relabel a volume record — uuid, keybag pointer
+  and all — so the mount applies volume B's key to volume A's tree. The `vek_id`
+  receipt catches the naive one-field edit, not the consistent one. Retargeting
+  goes from a one-field edit to a four-field edit; it does not become impossible.
+- **Keybags are plaintext by design**, so slot count, kind, label and KDF
+  parameters are readable with no credential. Do not put anything sensitive in a
+  slot label.
+- **Losing both copies of a volume keybag destroys that volume's VEK
+  permanently.** The data is intact and unreadable forever. There are four
+  physical copies (primary + mirror, two in-block copies each) and the container
+  keybag can be rebuilt keylessly from the records — but nothing reconstructs a
+  VEK whose every wrap is gone. **Back up the image, not just the passphrase.**
+- One honest crash caveat: a crash after a rekey's keybag barrier but before the
+  checkpoint slot write can leave the **new** passphrase in effect although rekey
+  reported failure — never the reverse. `fsck` names exactly that state.
 
 ---
 
@@ -381,9 +456,16 @@ rollback is fully solved.
   copy of the image retains access to everything — including data written *after*
   the rekey. Revocation requires a new VEK and a full re-encrypt, which this
   filesystem cannot do.
-- **`fsck` refuses volume-wide-encrypted images** (`encryption_mode = 1`). The
-  mode with better metadata confidentiality is the mode you cannot check. Choose
-  deliberately.
+
+  In v2 (modes 3/4) removing a keyslot IS a real revocation of that credential —
+  its KEK is random and per-slot, so destroying the slot destroys the only blob
+  that KEK opens. It still does not revoke a **copy of the image** taken while
+  the credential worked: the VEK is unchanged and that copy stays readable.
+- **`fsck` and `scrub` require the passphrase** on volume-wide images (modes 1
+  and 3). Verification works — it did not, until sub-version 8k — but a verdict
+  needs the volume's own trees, so it needs the key. `scrub` alone also runs
+  keyless against the recorded checksums (§2). The mode with better metadata
+  confidentiality is now checkable; it just is not checkable *blind*.
 
 ---
 
