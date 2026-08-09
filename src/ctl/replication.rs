@@ -160,6 +160,7 @@ fn send(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
             })?;
             let bytes = send_incremental(
                 &image.dev,
+                &image.alloc,
                 &snap_vol,
                 &snap_omap,
                 base_name,
@@ -174,6 +175,7 @@ fn send(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         _ => {
             let bytes = send_full(
                 &image.dev,
+                &image.alloc,
                 &snap_vol,
                 &snap_omap,
                 &snap_name,

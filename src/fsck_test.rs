@@ -2272,9 +2272,9 @@ fn fsck_per_file_encrypted_clean() {
         "fsck should check root dir + 2 encrypted files, got {}", report.inodes_checked);
 
     // Verify that encrypted data reads back correctly through the Volume layer.
-    let read1 = vol.read_at_with_omap(&dev, &omap1, f1.id, 0, data1.len() as u64).unwrap();
+    let read1 = vol.read_at_with_omap(&dev, &alloc, &omap1, f1.id, 0, data1.len() as u64).unwrap();
     assert_eq!(read1, data1, "encrypted file 1 must decrypt correctly");
-    let read2 = vol.read_at_with_omap(&dev, &omap1, f2.id, 0, data2.len() as u64).unwrap();
+    let read2 = vol.read_at_with_omap(&dev, &alloc, &omap1, f2.id, 0, data2.len() as u64).unwrap();
     assert_eq!(read2, data2, "encrypted file 2 must decrypt correctly");
 }
 
@@ -2437,7 +2437,7 @@ fn repair_reallocates_reachable_blocks_the_bitmap_lost() {
 
     // The file still reads back byte-exact — repair fixed the bookkeeping,
     // not the data.
-    let back = vol.read_at_with_omap(&mut dev, &omap, f.id, 0, payload.len() as u64).unwrap();
+    let back = vol.read_at_with_omap(&mut dev, &alloc, &omap, f.id, 0, payload.len() as u64).unwrap();
     assert_eq!(back, payload);
 }
 

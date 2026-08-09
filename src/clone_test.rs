@@ -179,8 +179,8 @@ fn clone_file_with_omap_basic() {
             "omap clone should not duplicate data blocks");
 
     // Both files read the same data.
-    let orig_data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
-    let clone_data = vol.read_at_with_omap(&mut dev, &omap, cloned.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
+    let orig_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
+    let clone_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, cloned.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
     assert_eq!(orig_data, clone_data);
     assert_eq!(clone_data.len(), BLOCK_SIZE * 3);
 
@@ -208,7 +208,7 @@ fn clone_with_omap_survives_delete() {
     vol.delete_inode_with_omap(&mut dev, &mut alloc, &mut omap, file.id).unwrap();
 
     // Clone still reads correctly.
-    let clone_data = vol.read_at_with_omap(&mut dev, &omap, cloned.id, 0, data.len() as u64).unwrap();
+    let clone_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, cloned.id, 0, data.len() as u64).unwrap();
     assert_eq!(clone_data, data);
 }
 
@@ -231,11 +231,11 @@ fn clone_with_omap_cow_diverge() {
     vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, cloned.id, &new_data).unwrap();
 
     // Original still has its old data.
-    let orig_read = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, BLOCK_SIZE as u64).unwrap();
+    let orig_read = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, BLOCK_SIZE as u64).unwrap();
     assert_eq!(orig_read, original_data);
 
     // Clone has new data.
-    let clone_read = vol.read_at_with_omap(&mut dev, &omap, cloned.id, 0, BLOCK_SIZE as u64).unwrap();
+    let clone_read = vol.read_at_with_omap(&mut dev, &alloc, &omap, cloned.id, 0, BLOCK_SIZE as u64).unwrap();
     assert_eq!(clone_read, new_data);
 }
 
@@ -311,8 +311,8 @@ fn clone_blocks_to_existing_basic() {
         "clone_blocks_to_existing should not duplicate data blocks");
 
     // Both read same data.
-    let src_data = vol.read_at_with_omap(&mut dev, &omap, source.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
-    let dst_data = vol.read_at_with_omap(&mut dev, &omap, dest.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
+    let src_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, source.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
+    let dst_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
     assert_eq!(src_data, dst_data);
     assert_eq!(dst_data, data);
 }
@@ -348,7 +348,7 @@ fn clone_blocks_to_existing_overwrites_data() {
         "old dest blocks should be freed");
 
     // Dest now reads source data.
-    let dst_data = vol.read_at_with_omap(&mut dev, &omap, dest.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    let dst_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
     assert_eq!(dst_data, src_data);
 }
 
@@ -377,8 +377,8 @@ fn clone_blocks_to_existing_both_read_same() {
     }
 
     // Both read same content.
-    let src_read = vol.read_at_with_omap(&mut dev, &omap, source.id, 0, data.len() as u64).unwrap();
-    let dst_read = vol.read_at_with_omap(&mut dev, &omap, dest.id, 0, data.len() as u64).unwrap();
+    let src_read = vol.read_at_with_omap(&mut dev, &alloc, &omap, source.id, 0, data.len() as u64).unwrap();
+    let dst_read = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, 0, data.len() as u64).unwrap();
     assert_eq!(src_read, dst_read);
     assert_eq!(&dst_read[..data.len()], data.as_slice());
 }
@@ -449,10 +449,10 @@ fn clone_directory_basic() {
     assert_ne!(dst_entries[1].inode_id, src_entries[1].inode_id);
 
     // But data is identical.
-    let a_data = vol.read_at_with_omap(&mut dev, &omap, dst_entries[0].inode_id, 0, 10).unwrap();
+    let a_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dst_entries[0].inode_id, 0, 10).unwrap();
     assert_eq!(a_data, b"alpha data");
 
-    let b_data = vol.read_at_with_omap(&mut dev, &omap, dst_entries[1].inode_id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    let b_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dst_entries[1].inode_id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
     assert!(b_data.iter().all(|&x| x == 0xBB));
 }
 
@@ -497,7 +497,7 @@ fn clone_directory_nested() {
     assert_eq!(deep_entries[0].name, "bot.txt");
 
     // Read deepest file data.
-    let data = vol.read_at_with_omap(&mut dev, &omap, deep_entries[0].inode_id, 0, 12).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, deep_entries[0].inode_id, 0, 12).unwrap();
     assert_eq!(data, b"bottom level");
 }
 
@@ -527,11 +527,11 @@ fn clone_directory_cow_independent() {
     vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, clone_file_id, &vec![0xFFu8; BLOCK_SIZE]).unwrap();
 
     // Original unchanged.
-    let orig_data = vol.read_at_with_omap(&mut dev, &omap, orig_file_id, 0, BLOCK_SIZE as u64).unwrap();
+    let orig_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, orig_file_id, 0, BLOCK_SIZE as u64).unwrap();
     assert!(orig_data.iter().all(|&b| b == 0xAA), "original must be untouched after clone writes");
 
     // Clone has new data.
-    let clone_data = vol.read_at_with_omap(&mut dev, &omap, clone_file_id, 0, BLOCK_SIZE as u64).unwrap();
+    let clone_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, clone_file_id, 0, BLOCK_SIZE as u64).unwrap();
     assert!(clone_data.iter().all(|&b| b == 0xFF));
 }
 
@@ -645,8 +645,8 @@ fn clone_with_btree_refcounts() {
     }
 
     // Both files read identical data.
-    let r1 = vol.read_at_with_omap(&mut dev, &omap, f.id, 0, data.len() as u64).unwrap();
-    let r2 = vol.read_at_with_omap(&mut dev, &omap, c.id, 0, data.len() as u64).unwrap();
+    let r1 = vol.read_at_with_omap(&mut dev, &alloc, &omap, f.id, 0, data.len() as u64).unwrap();
+    let r2 = vol.read_at_with_omap(&mut dev, &alloc, &omap, c.id, 0, data.len() as u64).unwrap();
     assert_eq!(r1, r2);
     assert_eq!(&r1[..], &data[..]);
 }
@@ -674,7 +674,7 @@ fn snapshot_clone_combined() {
     vol.remove_dir_entry_with_omap(&mut dev, &mut alloc, &mut omap, ROOT_INODE, "orig.dat").unwrap();
 
     // Clone survives.
-    let clone_data = vol.read_at_with_omap(&mut dev, &omap, c.id, 0, data.len() as u64).unwrap();
+    let clone_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, c.id, 0, data.len() as u64).unwrap();
     assert_eq!(&clone_data[..], &data[..], "clone must survive deletion of original");
 
     // Flush and fsck.
@@ -787,7 +787,7 @@ fn clone_range_aligned_shares_blocks() {
     assert_eq!(cloned, 4 * bs);
 
     // Read dest and verify data matches source blocks 2-5.
-    let dest_data = vol.read_at_with_omap(&mut dev, &omap, dest.id, 0, 4 * bs).unwrap();
+    let dest_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, 0, 4 * bs).unwrap();
     assert_eq!(dest_data.len(), 4 * BLOCK_SIZE);
     for block in 0..4 {
         let expected_byte = (block + 2) as u8 + 0x40;
@@ -833,7 +833,7 @@ fn clone_range_unaligned_head() {
     assert_eq!(cloned, 200);
 
     // Read dest: should contain bytes 100..300 from source (all 0xAA since within first block).
-    let dest_data = vol.read_at_with_omap(&mut dev, &omap, dest.id, 0, 200).unwrap();
+    let dest_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, 0, 200).unwrap();
     assert_eq!(dest_data.len(), 200);
     assert!(dest_data.iter().all(|&b| b == 0xAA), "head data should be 0xAA");
 }
@@ -865,11 +865,11 @@ fn clone_range_unaligned_tail() {
     assert_eq!(cloned, clone_len);
 
     // First full block of dest should be block 1 data (0x11).
-    let block1_data = vol.read_at_with_omap(&mut dev, &omap, dest.id, 0, bs).unwrap();
+    let block1_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, 0, bs).unwrap();
     assert!(block1_data.iter().all(|&b| b == 0x11), "block 1 should be 0x11");
 
     // Tail: 500 bytes of block 2 data (0x12).
-    let tail_data = vol.read_at_with_omap(&mut dev, &omap, dest.id, bs, 500).unwrap();
+    let tail_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, bs, 500).unwrap();
     assert!(tail_data.iter().all(|&b| b == 0x12), "tail should be 0x12");
 }
 
@@ -902,7 +902,7 @@ fn clone_range_cross_extent() {
 
     // Verify dest data matches source blocks 1-4.
     for block in 0..4usize {
-        let data = vol.read_at_with_omap(&mut dev, &omap, dest.id, (block as u64) * bs, bs).unwrap();
+        let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, dest.id, (block as u64) * bs, bs).unwrap();
         let expected = (block + 1) as u8 + 0x60;
         assert!(data.iter().all(|&b| b == expected),
             "dest block {} should be 0x{:02x}, got 0x{:02x}", block, expected, data[0]);
@@ -985,7 +985,7 @@ fn restore_file_from_snapshot_basic() {
     assert_eq!(restored.size, (BLOCK_SIZE * 3) as u64);
 
     // Restored file reads back identical data.
-    let read_data = vol.read_at_with_omap(&mut dev, &omap, restored.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
+    let read_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, restored.id, 0, (BLOCK_SIZE * 3) as u64).unwrap();
     assert_eq!(read_data, data);
 }
 
@@ -1013,7 +1013,7 @@ fn restore_file_preserves_data_after_modification() {
     vol.write_file_with_omap(&mut dev, &mut alloc, &mut omap, file.id, &v2_data).unwrap();
 
     // Live volume sees v2.
-    let live_data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    let live_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
     assert_eq!(live_data, v2_data);
 
     // Restore from snapshot v1 — should get v1 data.
@@ -1022,7 +1022,7 @@ fn restore_file_preserves_data_after_modification() {
         &rec, "file.dat", ROOT_INODE, "restored.dat",
     ).unwrap();
 
-    let restored_data = vol.read_at_with_omap(&mut dev, &omap, restored.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    let restored_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, restored.id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
     assert_eq!(restored_data, v1_data, "restored file must contain v1 data, not v2");
 }
 
@@ -1121,7 +1121,7 @@ fn restore_file_from_older_snapshot() {
         &rec_v1, "evolving.txt", ROOT_INODE, "from_v1.txt",
     ).unwrap();
 
-    let data = vol.read_at_with_omap(&mut dev, &omap, restored.id, 0, 9).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, restored.id, 0, 9).unwrap();
     assert_eq!(&data, b"version-1", "restore from older snapshot must return that version's data");
 }
 
@@ -1201,11 +1201,11 @@ fn restore_dir_from_snapshot_basic() {
 
     // Verify data in restored files.
     let a_entry = entries.iter().find(|e| e.name == "a.txt").unwrap();
-    let a_data = vol.read_at_with_omap(&mut dev, &omap, a_entry.inode_id, 0, 5).unwrap();
+    let a_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, a_entry.inode_id, 0, 5).unwrap();
     assert_eq!(&a_data, b"alpha");
 
     let b_entry = entries.iter().find(|e| e.name == "b.txt").unwrap();
-    let b_data = vol.read_at_with_omap(&mut dev, &omap, b_entry.inode_id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
+    let b_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, b_entry.inode_id, 0, (BLOCK_SIZE * 2) as u64).unwrap();
     assert!(b_data.iter().all(|&x| x == 0xBB));
 }
 
@@ -1247,7 +1247,7 @@ fn restore_nested_dir_from_snapshot() {
     assert_eq!(deep_entries[0].name, "bot.txt");
 
     // Verify deepest file data.
-    let data = vol.read_at_with_omap(&mut dev, &omap, deep_entries[0].inode_id, 0, 12).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, deep_entries[0].inode_id, 0, 12).unwrap();
     assert_eq!(&data, b"bottom level");
 }
 

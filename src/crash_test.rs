@@ -396,11 +396,11 @@ fn crash_mid_txn_rolls_back_content() {
     let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
 
     // F reads back content A — byte-exact.
-    let f_data = vol.read_at_with_omap(&dev, &omap, f.id, 0, content_a.len() as u64).unwrap();
+    let f_data = vol.read_at_with_omap(&dev, &alloc, &omap, f.id, 0, content_a.len() as u64).unwrap();
     assert_eq!(f_data, content_a, "rewritten file must roll back to committed content");
 
     // G still exists with its content.
-    let g_data = vol.read_at_with_omap(&dev, &omap, g.id, 0, content_g.len() as u64).unwrap();
+    let g_data = vol.read_at_with_omap(&dev, &alloc, &omap, g.id, 0, content_g.len() as u64).unwrap();
     assert_eq!(g_data, content_g, "deleted file must be restored by rollback");
 
     // H does not exist in the committed namespace.

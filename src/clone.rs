@@ -289,7 +289,7 @@ pub fn clone_range_with_omap(
             let head_end = (first_full_block * bs).min(src_end);
             let head_len = head_end - src_offset;
             if head_len > 0 {
-                let head_data = vol.read_at_with_omap(dev, omap, source_id, src_offset, head_len)?;
+                let head_data = vol.read_at_with_omap(dev, alloc, omap, source_id, src_offset, head_len)?;
                 vol.write_at_with_omap(dev, alloc, omap, dest_id, dest_offset, &head_data)?;
             }
             head_len
@@ -353,7 +353,7 @@ pub fn clone_range_with_omap(
             let tail_start = last_full_block * bs;
             if tail_start >= src_offset {
                 let tail_len = src_end - tail_start;
-                let tail_data = vol.read_at_with_omap(dev, omap, source_id, tail_start, tail_len)?;
+                let tail_data = vol.read_at_with_omap(dev, alloc, omap, source_id, tail_start, tail_len)?;
                 let dest_tail_offset = dest_offset + (tail_start - src_offset);
                 vol.write_at_with_omap(dev, alloc, omap, dest_id, dest_tail_offset, &tail_data)?;
             }
@@ -366,7 +366,7 @@ pub fn clone_range_with_omap(
         while copied < actual_len {
             let remaining = actual_len - copied;
             let to_copy = remaining.min(chunk_size);
-            let src_data = vol.read_at_with_omap(dev, omap, source_id, src_offset + copied, to_copy)?;
+            let src_data = vol.read_at_with_omap(dev, alloc, omap, source_id, src_offset + copied, to_copy)?;
             vol.write_at_with_omap(dev, alloc, omap, dest_id, dest_offset + copied, &src_data)?;
             copied += to_copy;
         }

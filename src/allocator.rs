@@ -139,6 +139,24 @@ impl From<BlockError> for AllocatorError {
 
 // ── Allocator ───────────────────────────────────────────────────────
 
+/// Read-side mirror of the checksum tree's persisted contents.
+///
+/// Without it, `block_checksum` descends the B-tree on every lookup, so a
+/// sequential read of N blocks pays N descents — and an unsampled block,
+/// the common case under sampling, pays a full descent just to learn there
+/// is nothing to verify. The sampled set is small by construction (default
+/// one block in 64), so the whole set is walked into memory on first use
+/// and `flush` keeps the mirror in step with what the tree accepted; every
+/// later lookup, hit or miss, is a hash probe.
+#[derive(Default)]
+struct ChecksumCache {
+    /// False until the persisted tree has been walked into `map`.
+    /// `set_checksum_tree_root` swaps the tree out from under the mirror,
+    /// so it is the one place that resets this.
+    loaded: bool,
+    map: HashMap<BlockAddress, u32>,
+}
+
 /// Unified block allocator.
 ///
 /// Owns the bitmap (free/used) and a sparse refcount cache:
@@ -172,6 +190,11 @@ pub struct Allocator {
     /// Only dirty entries live in memory — lookups fall through to the tree,
     /// so the footprint does not grow with image size.
     checksum_dirty: HashMap<BlockAddress, Option<u32>>,
+    /// Mirror of the persisted checksum tree, for read-path lookups that
+    /// must not pay a tree descent per block. Interior mutability because
+    /// `block_checksum` takes `&self` (it is called under the FUSE read
+    /// lock); the lazy fill walks the tree once, under the write half.
+    checksum_cache: std::sync::RwLock<ChecksumCache>,
     /// Blocks logically freed in the CURRENT transaction. The last durable
     /// checkpoint still references them.
     deferred_free: Vec<BlockAddress>,
@@ -236,6 +259,7 @@ impl Allocator {
             trim_queue: Vec::new(),
             checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum).plain(),
             checksum_dirty: HashMap::new(),
+            checksum_cache: std::sync::RwLock::new(ChecksumCache::default()),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
             current_chunk: None,
@@ -359,6 +383,7 @@ impl Allocator {
             trim_queue: Vec::new(),
             checksum_tree: BTree::new().typed(crate::btree::NodeType::Checksum).plain(),
             checksum_dirty: HashMap::new(),
+            checksum_cache: std::sync::RwLock::new(ChecksumCache::default()),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
             current_chunk: None,
@@ -449,6 +474,18 @@ impl Allocator {
                     }
                 }
                 self.checksum_dirty.remove(&addr);
+                // The tree now holds this entry, so the read-side mirror
+                // must too — but only entries the tree actually accepted
+                // may be mirrored, which is why this sits after the `?`.
+                {
+                    let cache = self.checksum_cache.get_mut().unwrap();
+                    if cache.loaded {
+                        match entry {
+                            Some(crc) => { cache.map.insert(addr, crc); }
+                            None => { cache.map.remove(&addr); }
+                        }
+                    }
+                }
             }
         }
 
@@ -626,6 +663,8 @@ impl Allocator {
             // the identity stamp on every node written after the first reload.
             self.checksum_tree = BTree::with_root(root)
                 .typed(crate::btree::NodeType::Checksum).plain();
+            // The tree was swapped out from under the read-side mirror.
+            *self.checksum_cache.get_mut().unwrap() = ChecksumCache::default();
         }
     }
 
@@ -648,6 +687,10 @@ impl Allocator {
     }
 
     /// Look up the recorded checksum for `addr`, if any.
+    ///
+    /// Most blocks legitimately have no entry (sampling) — a miss is not an
+    /// error, and after the mirror's first fill it does not cost a walk
+    /// either.
     pub fn block_checksum(&self, dev: &BlockDevice, addr: BlockAddress) -> Option<u32> {
         if let Some(pending) = self.checksum_dirty.get(&addr) {
             return *pending;
@@ -655,11 +698,37 @@ impl Allocator {
         if self.checksum_tree.is_empty() {
             return None;
         }
-        let key = addr.to_le_bytes().to_vec();
-        match self.checksum_tree.search(dev, &key) {
-            Ok(Some(v)) if v.len() >= 4 => Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]])),
-            _ => None,
+        {
+            let cache = self.checksum_cache.read().unwrap();
+            if cache.loaded {
+                return cache.map.get(&addr).copied();
+            }
         }
+        let mut cache = self.checksum_cache.write().unwrap();
+        if !cache.loaded {
+            let mut map = HashMap::new();
+            let walk = self.checksum_tree.for_each(dev, |k, v| {
+                if k.len() >= 8 && v.len() >= 4 {
+                    map.insert(
+                        u64::from_le_bytes(k[..8].try_into().unwrap()),
+                        u32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+                    );
+                }
+                true
+            });
+            match walk {
+                Ok(()) => {
+                    cache.map = map;
+                    cache.loaded = true;
+                }
+                // A tree that cannot be walked reports nothing — the same
+                // answer the old per-block search gave on error. `loaded`
+                // stays false so the next lookup retries the walk rather
+                // than trusting a partial mirror.
+                Err(_) => return None,
+            }
+        }
+        cache.map.get(&addr).copied()
     }
 
     /// Number of checksum changes waiting to be flushed (diagnostics/tests).

@@ -579,7 +579,7 @@ pub fn compress_file_offline(
     }
 
     // 2. Read entire file uncompressed
-    let data = vol.read_at_with_omap(dev, omap, inode_id, 0, inode.size)
+    let data = vol.read_at_with_omap(dev, alloc, omap, inode_id, 0, inode.size)
         .map_err(|e| CompressError::Io(format!("read file: {}", e)))?;
 
     // 3. Divide into 64KB chunks, compress each

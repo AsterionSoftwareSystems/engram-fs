@@ -191,7 +191,7 @@ fn a_failure_at_the_second_barrier_leaves_a_readable_filesystem() {
     let hello = vol.lookup_dir_entry_with_omap(&dev, &omap, ROOT_INODE, "hello.txt")
         .unwrap().expect("a pre-existing file vanished");
     let inode = vol.get_inode_with_omap(&dev, &omap, hello.inode_id).unwrap();
-    let data = vol.read_at_with_omap(&mut dev, &omap, hello.inode_id, 0, inode.size).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, hello.inode_id, 0, inode.size).unwrap();
     assert_eq!(data, b"Hello from engram-fs!\n");
 }
 
@@ -250,7 +250,7 @@ fn a_torn_checkpoint_slot_falls_back_to_the_previous_one() {
     let hello = vol.lookup_dir_entry_with_omap(&dev, &omap, ROOT_INODE, "hello.txt")
         .unwrap().expect("a file that predates the torn commit vanished");
     let inode = vol.get_inode_with_omap(&dev, &omap, hello.inode_id).unwrap();
-    let data = vol.read_at_with_omap(&mut dev, &omap, hello.inode_id, 0, inode.size).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, hello.inode_id, 0, inode.size).unwrap();
     assert_eq!(data, b"Hello from engram-fs!\n", "data before the torn commit changed");
 }
 

@@ -868,17 +868,24 @@ impl Volume {
     ///
     /// Resolves the entire logical block range in a single O(extents) pass via
     /// `resolve_block_range()`, then reads each block through the existing
-    /// `dev.read_block()` cache/encryption layer. CRC32C verification on
-    /// sampled blocks is preserved.
+    /// `dev.read_block()` cache/encryption layer.
+    ///
+    /// Blocks with a recorded checksum (sampling: most have none) are verified
+    /// against their STORED form — the platter bytes, or for a dirty cache
+    /// entry the bytes its flush will produce — because that is what the
+    /// recorded CRC covers: ciphertext on an encrypted volume, deliberately,
+    /// so keyless scrub can check the same bytes. Verifying the decrypted
+    /// buffer instead would report every intact block of an encrypted volume
+    /// as rot, and would certify ciphertext the disk never checksummed.
     ///
     /// This replaces the per-block `resolve_block()` loop — the main win is
     /// eliminating O(extents) extent walks per block for large sequential reads.
     fn read_data_bulk(
         dev: &BlockDevice,
+        alloc: &Allocator,
         inode: &Inode,
         offset: u64,
         len: u64,
-        _sampling_factor: u64,
         file_fek: Option<&crate::crypto::Vek>,
     ) -> Result<Vec<u8>, VolumeError> {
         let bs = BLOCK_SIZE as u64;
@@ -921,8 +928,21 @@ impl Volume {
                     let mut block = crate::block::zero_block();
                     dev.read_block(phys_addr, &mut block)
                         .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
-                    // No CRC32C check here: data blocks carry no footer — the
-                    // last 4 bytes belong to the file, not to a checksum.
+                    // Verify BEFORE the bytes are decrypted or handed to a
+                    // caller: a rotted block must surface as EIO, not as
+                    // silent garbage. No recorded entry (the common case
+                    // under sampling) skips this entirely.
+                    if let Some(expected) = alloc.block_checksum(dev, phys_addr) {
+                        let mut stored = crate::block::zero_block();
+                        dev.read_block_stored(phys_addr, &mut stored)
+                            .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
+                        let computed = crate::checksum::crc32c(&stored);
+                        if computed != expected {
+                            return Err(VolumeError::DataChecksumMismatch {
+                                addr: phys_addr, expected, computed,
+                            });
+                        }
+                    }
                     // Per-file decryption: decrypt after reading from disk.
                     if let Some(fek) = file_fek {
                         crate::crypto::aes_xts_decrypt_block(fek, phys_addr, &mut block);
@@ -955,6 +975,7 @@ impl Volume {
     pub fn read_at(
         &self,
         dev: &BlockDevice,
+        alloc: &Allocator,
         inode_id: InodeId,
         offset: u64,
         len: u64,
@@ -976,8 +997,7 @@ impl Volume {
         }
 
         let fek = self.resolve_fek(dev, &inode);
-        Self::read_data_bulk(dev, &inode, offset, len, self.sampling_factor,
-            fek.as_ref())
+        Self::read_data_bulk(dev, alloc, &inode, offset, len, fek.as_ref())
     }
 
     // ── Compressed read helpers ────────────────────────────────────
@@ -2064,6 +2084,7 @@ impl Volume {
     pub fn read_at_with_omap(
         &self,
         dev: &BlockDevice,
+        alloc: &Allocator,
         omap: &ObjectMap,
         inode_id: InodeId,
         offset: u64,
@@ -2086,8 +2107,7 @@ impl Volume {
         }
 
         let fek = self.resolve_fek_with_omap(dev, omap, &inode);
-        Self::read_data_bulk(dev, &inode, offset, len, self.sampling_factor,
-            fek.as_ref())
+        Self::read_data_bulk(dev, alloc, &inode, offset, len, fek.as_ref())
     }
 
     /// Write `data` to a file at `offset`, routing inode tree I/O through omap.
@@ -2525,7 +2545,7 @@ pub fn move_file_cross_volume(
     }
 
     // 4. Read all file data (transparent decompression for compressed files).
-    let data = src_vol.read_at_with_omap(dev, src_omap, src_inode.id, 0, src_inode.size)?;
+    let data = src_vol.read_at_with_omap(dev, alloc, src_omap, src_inode.id, 0, src_inode.size)?;
 
     // 5. Collect all xattrs from source (skip compression xattr — data is already decompressed).
     let xattr_names = src_vol.list_xattrs_with_omap(dev, src_omap, src_inode.id)?;

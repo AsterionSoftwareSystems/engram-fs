@@ -210,11 +210,11 @@ fn read_at_basic() {
     vol.write_file(&mut dev, &mut alloc, file.id, b"Hello, world!").unwrap();
 
     // Read substring.
-    let got = vol.read_at(&mut dev, file.id, 7, 5).unwrap();
+    let got = vol.read_at(&mut dev, &alloc, file.id, 7, 5).unwrap();
     assert_eq!(got, b"world");
 
     // Read from offset 0.
-    let got = vol.read_at(&mut dev, file.id, 0, 5).unwrap();
+    let got = vol.read_at(&mut dev, &alloc, file.id, 0, 5).unwrap();
     assert_eq!(got, b"Hello");
 }
 
@@ -226,7 +226,7 @@ fn read_at_beyond_eof_returns_empty() {
     let file = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
     vol.write_file(&mut dev, &mut alloc, file.id, b"short").unwrap();
 
-    let got = vol.read_at(&mut dev, file.id, 100, 10).unwrap();
+    let got = vol.read_at(&mut dev, &alloc, file.id, 100, 10).unwrap();
     assert!(got.is_empty());
 }
 
@@ -239,7 +239,7 @@ fn read_at_clamps_to_eof() {
     vol.write_file(&mut dev, &mut alloc, file.id, b"abcde").unwrap();
 
     // Request 100 bytes from offset 3 — only 2 available.
-    let got = vol.read_at(&mut dev, file.id, 3, 100).unwrap();
+    let got = vol.read_at(&mut dev, &alloc, file.id, 3, 100).unwrap();
     assert_eq!(got, b"de");
 }
 
@@ -273,7 +273,7 @@ fn write_at_cross_block_boundary() {
     vol.write_at(&mut dev, &mut alloc, file.id, 4090, &cross).unwrap();
 
     // Verify: bytes 0..4090 = 0xAA, 4090..4110 = 0xBB, rest of block 2 = 0x00.
-    let all = vol.read_at(&mut dev, file.id, 0, 4110).unwrap();
+    let all = vol.read_at(&mut dev, &alloc, file.id, 0, 4110).unwrap();
     assert_eq!(all.len(), 4110);
     assert!(all[..4090].iter().all(|&b| b == 0xAA));
     assert!(all[4090..4110].iter().all(|&b| b == 0xBB));
@@ -295,13 +295,13 @@ fn write_at_beyond_eof_gap_is_zero() {
     assert_eq!(inode.size, 8195);
 
     // Read the gap region (bytes 5..8192) — must all be zero.
-    let gap = vol.read_at(&mut dev, file.id, 5, 8192 - 5).unwrap();
+    let gap = vol.read_at(&mut dev, &alloc, file.id, 5, 8192 - 5).unwrap();
     assert!(gap.iter().all(|&b| b == 0), "gap must be zero-filled");
 
     // Original data and end data intact.
-    let head = vol.read_at(&mut dev, file.id, 0, 5).unwrap();
+    let head = vol.read_at(&mut dev, &alloc, file.id, 0, 5).unwrap();
     assert_eq!(head, b"start");
-    let tail = vol.read_at(&mut dev, file.id, 8192, 3).unwrap();
+    let tail = vol.read_at(&mut dev, &alloc, file.id, 8192, 3).unwrap();
     assert_eq!(tail, b"end");
 }
 
@@ -372,7 +372,7 @@ fn truncate_shrink_zeroes_tail() {
 
     // Extend back to full block and verify tail is zero.
     vol.truncate(&mut dev, &mut alloc, file.id, BLOCK_SIZE as u64).unwrap();
-    let all = vol.read_at(&mut dev, file.id, 0, BLOCK_SIZE as u64).unwrap();
+    let all = vol.read_at(&mut dev, &alloc, file.id, 0, BLOCK_SIZE as u64).unwrap();
     assert!(all[..100].iter().all(|&b| b == 0xCC), "head preserved");
     assert!(all[100..].iter().all(|&b| b == 0), "tail zeroed");
 }
@@ -414,11 +414,11 @@ fn truncate_extend_reads_zero() {
     assert!(inode.is_sparse(), "extended file must be sparse");
 
     // Original data preserved.
-    let head = vol.read_at(&mut dev, file.id, 0, 2).unwrap();
+    let head = vol.read_at(&mut dev, &alloc, file.id, 0, 2).unwrap();
     assert_eq!(head, b"hi");
 
     // Extended region is zero.
-    let ext = vol.read_at(&mut dev, file.id, 2, (BLOCK_SIZE * 2 - 2) as u64).unwrap();
+    let ext = vol.read_at(&mut dev, &alloc, file.id, 2, (BLOCK_SIZE * 2 - 2) as u64).unwrap();
     assert!(ext.iter().all(|&b| b == 0), "extended region must be zero");
 }
 
@@ -450,7 +450,7 @@ fn write_at_shared_block_cow_preserves_original() {
     vol.write_at(&mut dev, &mut alloc, file.id, 0, b"MODIFIED").unwrap();
 
     // Original file has the modification.
-    let orig = vol.read_at(&mut dev, file.id, 0, 8).unwrap();
+    let orig = vol.read_at(&mut dev, &alloc, file.id, 0, 8).unwrap();
     assert_eq!(orig, b"MODIFIED");
 
     // Clone still has the untouched original data.
@@ -595,7 +595,7 @@ fn write_large_file_over_1mb() {
         "extent fragmentation: {} extents for 384 blocks", inode_after.extents.len());
 
     // Verify data integrity.
-    let read_buf = vol.read_at(&mut dev, inode.id, 0, total_size as u64).unwrap();
+    let read_buf = vol.read_at(&mut dev, &alloc, inode.id, 0, total_size as u64).unwrap();
     assert_eq!(read_buf.len(), total_size);
     for i in 0..total_size {
         assert_eq!(read_buf[i], (i % 251) as u8, "mismatch at byte {}", i);
@@ -651,7 +651,7 @@ fn large_file_10mb_fuse_chunks() {
     let mut read_offset: u64 = 0;
     while (read_offset as usize) < total_size {
         let to_read = chunk_size.min(total_size - read_offset as usize);
-        let buf = vol.read_at(&mut dev, inode_id, read_offset, to_read as u64).unwrap();
+        let buf = vol.read_at(&mut dev, &alloc, inode_id, read_offset, to_read as u64).unwrap();
         assert_eq!(buf.len(), to_read);
         for i in 0..to_read {
             let expected = ((read_offset as usize + i) % 199) as u8;
@@ -819,7 +819,7 @@ fn symlink_create_and_readlink() {
     vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, sym.id, 0, target).unwrap();
 
     // Read it back.
-    let data = vol.read_at_with_omap(&mut dev, &omap, sym.id, 0, target.len() as u64).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, sym.id, 0, target.len() as u64).unwrap();
     assert_eq!(&data, target);
 
     // Add as dir entry.
@@ -914,7 +914,7 @@ fn symlink_clone_dir_roundtrip() {
     // Read back the symlink target from the cloned symlink.
     let cloned_sym = vol.get_inode_with_omap(&mut dev, &omap, sym_entry.inode_id).unwrap();
     assert!(cloned_sym.is_symlink());
-    let data = vol.read_at_with_omap(&mut dev, &omap, cloned_sym.id, 0, cloned_sym.size).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, cloned_sym.id, 0, cloned_sym.size).unwrap();
     assert_eq!(&data, b"/tmp/target");
 }
 
@@ -988,7 +988,7 @@ fn unlink_one_keeps_other() {
     let e2 = vol.lookup_dir_entry_with_omap(&mut dev, &omap, ROOT_INODE, "name2")
         .unwrap().unwrap();
     assert_eq!(e2.inode_id, file.id);
-    let data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, 7).unwrap();
+    let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, 7).unwrap();
     assert_eq!(&data, b"persist");
 
     // Now unlink("name2"): link_count drops to 0, inode deleted.
@@ -1727,7 +1727,7 @@ fn read_compressed_empty_file() {
     let mut vol = Volume::format(&dev, &mut alloc, 1, "test", 0, 0).unwrap();
 
     let inode_id = setup_compressed_file(&dev, &mut alloc, &mut vol, &[]);
-    let result = vol.read_at(&dev, inode_id, 0, 1024).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, 1024).unwrap();
     assert!(result.is_empty());
 }
 
@@ -1739,7 +1739,7 @@ fn read_compressed_small_file() {
     let data = vec![0xAAu8; 5000]; // Small file, well under 64KB
     let inode_id = setup_compressed_file(&dev, &mut alloc, &mut vol, &data);
 
-    let result = vol.read_at(&dev, inode_id, 0, 5000).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, 5000).unwrap();
     assert_eq!(result, data);
 }
 
@@ -1752,7 +1752,7 @@ fn read_compressed_exact_chunk() {
     let data = vec![0xBBu8; COMPRESSION_CHUNK_SIZE];
     let inode_id = setup_compressed_file(&dev, &mut alloc, &mut vol, &data);
 
-    let result = vol.read_at(&dev, inode_id, 0, COMPRESSION_CHUNK_SIZE as u64).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, COMPRESSION_CHUNK_SIZE as u64).unwrap();
     assert_eq!(result, data);
 }
 
@@ -1769,7 +1769,7 @@ fn read_compressed_multi_chunk() {
     }
     let inode_id = setup_compressed_file(&dev, &mut alloc, &mut vol, &data);
 
-    let result = vol.read_at(&dev, inode_id, 0, total as u64).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, total as u64).unwrap();
     assert_eq!(result.len(), data.len());
     assert_eq!(result, data);
 }
@@ -1783,7 +1783,7 @@ fn read_compressed_offset_within_chunk() {
     let inode_id = setup_compressed_file(&dev, &mut alloc, &mut vol, &data);
 
     // Read 100 bytes from offset 1000
-    let result = vol.read_at(&dev, inode_id, 1000, 100).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 1000, 100).unwrap();
     assert_eq!(result, &data[1000..1100]);
 }
 
@@ -1802,7 +1802,7 @@ fn read_compressed_cross_boundary() {
 
     // Read spanning chunk boundary: last 100 bytes of chunk 0 + first 100 of chunk 1
     let offset = COMPRESSION_CHUNK_SIZE as u64 - 100;
-    let result = vol.read_at(&dev, inode_id, offset, 200).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, offset, 200).unwrap();
     assert_eq!(result.len(), 200);
     assert_eq!(result, &data[offset as usize..(offset as usize + 200)]);
 }
@@ -1816,11 +1816,11 @@ fn read_compressed_past_eof() {
     let inode_id = setup_compressed_file(&dev, &mut alloc, &mut vol, &data);
 
     // Read past EOF
-    let result = vol.read_at(&dev, inode_id, 10000, 100).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 10000, 100).unwrap();
     assert!(result.is_empty());
 
     // Read that extends past EOF — should clamp
-    let result = vol.read_at(&dev, inode_id, 9900, 200).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 9900, 200).unwrap();
     assert_eq!(result.len(), 100);
     assert_eq!(result, &data[9900..10000]);
 }
@@ -1838,7 +1838,7 @@ fn read_compressed_missing_xattr_error() {
     inode.size = 1000;
     vol.update_inode(&dev, &mut alloc, &inode).unwrap();
 
-    let result = vol.read_at(&dev, id, 0, 100);
+    let result = vol.read_at(&dev, &alloc, id, 0, 100);
     assert!(result.is_err());
 }
 
@@ -1877,7 +1877,7 @@ fn write_after_decompress_data_correct() {
 
     // Expected: data[100..110] = 0xBB, rest unchanged
     data[100..110].fill(0xBB);
-    let result = vol.read_at(&dev, inode_id, 0, 50000).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, 50000).unwrap();
     assert_eq!(result, data);
 }
 
@@ -1895,7 +1895,7 @@ fn write_at_offset_decompresses() {
     let inode = vol.get_inode(&dev, inode_id).unwrap();
     assert!(!inode.is_compressed());
 
-    let result = vol.read_at(&dev, inode_id, 29990, 10).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 29990, 10).unwrap();
     assert_eq!(result, vec![0xFF; 10]);
 }
 
@@ -1935,7 +1935,7 @@ fn truncate_shrink_decompresses() {
     assert_eq!(inode.size, 25000);
 
     // Data up to 25000 should still be correct
-    let result = vol.read_at(&dev, inode_id, 0, 25000).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, 25000).unwrap();
     assert_eq!(result, vec![0xEE; 25000]);
 }
 
@@ -1955,11 +1955,11 @@ fn truncate_extend_decompresses() {
     assert_eq!(inode.size, 20000);
 
     // First 10000 bytes should be original data
-    let result = vol.read_at(&dev, inode_id, 0, 10000).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, 10000).unwrap();
     assert_eq!(result, vec![0x11; 10000]);
 
     // Extended region should be zero-filled
-    let result = vol.read_at(&dev, inode_id, 10000, 10000).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 10000, 10000).unwrap();
     assert_eq!(result, vec![0; 10000]);
 }
 
@@ -2015,7 +2015,7 @@ fn uncompressed_file_unchanged_by_write() {
     assert!(!inode.is_compressed());
     assert_eq!(inode.size, 1000);
 
-    let result = vol.read_at(&dev, id, 0, 10).unwrap();
+    let result = vol.read_at(&dev, &alloc, id, 0, 10).unwrap();
     assert_eq!(result, vec![0xBB; 10]);
 }
 
@@ -2042,7 +2042,7 @@ fn decompress_multi_chunk_file() {
     // Verify data integrity after decompression
     let mut expected = data.clone();
     expected[..5].fill(0xFF);
-    let result = vol.read_at(&dev, inode_id, 0, total as u64).unwrap();
+    let result = vol.read_at(&dev, &alloc, inode_id, 0, total as u64).unwrap();
     assert_eq!(result, expected);
 }
 
@@ -2088,7 +2088,7 @@ fn move_file_cross_volume_basic() {
     ).unwrap();
 
     // File should exist in vol2.
-    let data = vol2.read_at_with_omap(&dev, &omap2, new_id, 0, 17).unwrap();
+    let data = vol2.read_at_with_omap(&dev, &alloc, &omap2, new_id, 0, 17).unwrap();
     assert_eq!(&data, b"cross volume data");
 
     // File should be gone from vol1.
@@ -2162,7 +2162,7 @@ fn move_symlink_cross_volume() {
         ROOT_INODE, "link",
     ).unwrap();
 
-    let data = vol2.read_at_with_omap(&dev, &omap2, new_id, 0, 12).unwrap();
+    let data = vol2.read_at_with_omap(&dev, &alloc, &omap2, new_id, 0, 12).unwrap();
     assert_eq!(&data, b"/target/path");
     let inode = vol2.get_inode_with_omap(&dev, &omap2, new_id).unwrap();
     assert!(inode.is_symlink());
@@ -2249,7 +2249,7 @@ fn move_different_dest_name() {
     assert!(entries.iter().any(|e| e.name == "new.txt"));
     assert!(!entries.iter().any(|e| e.name == "old.txt"));
 
-    let data = vol2.read_at_with_omap(&dev, &omap2, new_id, 0, 7).unwrap();
+    let data = vol2.read_at_with_omap(&dev, &alloc, &omap2, new_id, 0, 7).unwrap();
     assert_eq!(&data, b"renamed");
 }
 
@@ -2389,17 +2389,17 @@ fn read_at_bulk_multi_block() {
     vol.write_at(&mut dev, &mut alloc, file.id, 0, &data).unwrap();
 
     // Full read: all 3 blocks.
-    let got = vol.read_at(&dev, file.id, 0, data.len() as u64).unwrap();
+    let got = vol.read_at(&dev, &alloc, file.id, 0, data.len() as u64).unwrap();
     assert_eq!(got.len(), data.len());
     assert_eq!(got, data);
 
     // Partial read crossing block boundary: offset 4090, len 20.
-    let partial = vol.read_at(&dev, file.id, 4090, 20).unwrap();
+    let partial = vol.read_at(&dev, &alloc, file.id, 4090, 20).unwrap();
     assert_eq!(partial.len(), 20);
     assert_eq!(partial, &data[4090..4110]);
 
     // Read middle block only.
-    let mid = vol.read_at(&dev, file.id, BLOCK_SIZE as u64, BLOCK_SIZE as u64).unwrap();
+    let mid = vol.read_at(&dev, &alloc, file.id, BLOCK_SIZE as u64, BLOCK_SIZE as u64).unwrap();
     assert_eq!(mid.len(), BLOCK_SIZE);
     assert_eq!(mid, &data[BLOCK_SIZE..BLOCK_SIZE * 2]);
 }
@@ -2416,13 +2416,13 @@ fn read_at_bulk_cross_extent_boundary() {
 
     // Read back the full file — exercises bulk read across whatever extent
     // layout the allocator produced.
-    let got = vol.read_at(&dev, file.id, 0, data.len() as u64).unwrap();
+    let got = vol.read_at(&dev, &alloc, file.id, 0, data.len() as u64).unwrap();
     assert_eq!(got, data, "bulk read must match written data byte-for-byte");
 
     // Verify partial reads at each block boundary.
     for blk in 0..5 {
         let off = blk * BLOCK_SIZE;
-        let chunk = vol.read_at(&dev, file.id, off as u64, BLOCK_SIZE as u64).unwrap();
+        let chunk = vol.read_at(&dev, &alloc, file.id, off as u64, BLOCK_SIZE as u64).unwrap();
         assert_eq!(chunk, &data[off..off + BLOCK_SIZE],
             "block {} mismatch", blk);
     }
@@ -2443,14 +2443,14 @@ fn write_at_bulk_multi_block() {
     assert_eq!(written, data.len());
 
     // Read back and verify byte-for-byte match.
-    let got = vol.read_at(&dev, file.id, 0, data.len() as u64).unwrap();
+    let got = vol.read_at(&dev, &alloc, file.id, 0, data.len() as u64).unwrap();
     assert_eq!(got, data);
 
     // Overwrite middle block via offset.
     let patch = vec![0xFFu8; BLOCK_SIZE];
     vol.write_at(&mut dev, &mut alloc, file.id, BLOCK_SIZE as u64, &patch).unwrap();
 
-    let got2 = vol.read_at(&dev, file.id, 0, data.len() as u64).unwrap();
+    let got2 = vol.read_at(&dev, &alloc, file.id, 0, data.len() as u64).unwrap();
     assert_eq!(&got2[..BLOCK_SIZE], &data[..BLOCK_SIZE], "first block unchanged");
     assert_eq!(&got2[BLOCK_SIZE..BLOCK_SIZE * 2], &patch[..], "middle block overwritten");
     assert_eq!(&got2[BLOCK_SIZE * 2..], &data[BLOCK_SIZE * 2..], "last block unchanged");
@@ -2476,11 +2476,11 @@ fn write_at_bulk_cow_preserves_shared() {
     vol.write_at(&mut dev, &mut alloc, clone_id, BLOCK_SIZE as u64, &patch).unwrap();
 
     // Original must be unchanged.
-    let orig_data = vol.read_at(&dev, orig.id, 0, data.len() as u64).unwrap();
+    let orig_data = vol.read_at(&dev, &alloc, orig.id, 0, data.len() as u64).unwrap();
     assert_eq!(orig_data, data, "original file must be unchanged after clone write");
 
     // Clone should have modified data.
-    let clone_data = vol.read_at(&dev, clone_id, 0, data.len() as u64).unwrap();
+    let clone_data = vol.read_at(&dev, &alloc, clone_id, 0, data.len() as u64).unwrap();
     assert_eq!(&clone_data[..BLOCK_SIZE], &data[..BLOCK_SIZE], "clone block 0 unchanged");
     assert_eq!(&clone_data[BLOCK_SIZE..BLOCK_SIZE * 3], &patch[..], "clone blocks 1-2 overwritten");
     assert_eq!(&clone_data[BLOCK_SIZE * 3..], &data[BLOCK_SIZE * 3..], "clone block 3 unchanged");
@@ -2522,7 +2522,7 @@ fn read_write_encrypted_file() {
     vol.write_at_with_omap(&mut dev, &mut alloc, &mut omap, file.id, 0, &data).unwrap();
 
     // Read it back — should decrypt transparently.
-    let readback = vol.read_at_with_omap(&dev, &omap, file.id, 0, data.len() as u64).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, file.id, 0, data.len() as u64).unwrap();
     assert_eq!(readback, data, "decrypted data must match original");
 
     // Verify that raw blocks on disk differ from plaintext (they're ciphertext).
@@ -2577,8 +2577,8 @@ fn clone_encrypted_file_shared_blocks() {
     assert_eq!(orig.extents, cloned.extents, "clone must share same extents");
 
     // Both should read back the same data.
-    let orig_data = vol.read_at_with_omap(&dev, &omap, file.id, 0, data.len() as u64).unwrap();
-    let clone_data = vol.read_at_with_omap(&dev, &omap, clone_inode.id, 0, data.len() as u64).unwrap();
+    let orig_data = vol.read_at_with_omap(&dev, &alloc, &omap, file.id, 0, data.len() as u64).unwrap();
+    let clone_data = vol.read_at_with_omap(&dev, &alloc, &omap, clone_inode.id, 0, data.len() as u64).unwrap();
     assert_eq!(orig_data, data, "original must read correctly");
     assert_eq!(clone_data, data, "clone must read correctly");
 }
@@ -2619,18 +2619,18 @@ fn write_to_shared_encrypted_block_retweaks() {
     let mut expected = data.clone();
     expected[BLOCK_SIZE + 50..BLOCK_SIZE + 150].copy_from_slice(&patch);
 
-    let got = vol.read_at_with_omap(&dev, &omap, file.id, 0, data.len() as u64).unwrap();
+    let got = vol.read_at_with_omap(&dev, &alloc, &omap, file.id, 0, data.len() as u64).unwrap();
     assert_eq!(got, expected,
         "original must decrypt correctly after CoW relocation of an encrypted block");
 
     // The clone still sees the ORIGINAL content through the old (shared) block.
-    let clone_data = vol.read_at_with_omap(&dev, &omap, clone.id, 0, data.len() as u64).unwrap();
+    let clone_data = vol.read_at_with_omap(&dev, &alloc, &omap, clone.id, 0, data.len() as u64).unwrap();
     assert_eq!(clone_data, data, "clone must be untouched by the original's CoW write");
 
     // Truncate to mid-block: tail zeroing must also survive decryption.
     let cut = BLOCK_SIZE as u64 + 100;
     vol.truncate_with_omap(&mut dev, &mut alloc, &mut omap, file.id, cut).unwrap();
-    let after = vol.read_at_with_omap(&dev, &omap, file.id, 0, cut).unwrap();
+    let after = vol.read_at_with_omap(&dev, &alloc, &omap, file.id, 0, cut).unwrap();
     assert_eq!(after, expected[..cut as usize],
         "encrypted truncate tail-zero must not corrupt the kept bytes");
 }
@@ -2691,4 +2691,121 @@ fn save_dir_updates_modified_and_changed() {
         "parent changed must advance on add_dir_entry");
     assert_eq!(root_after.modified, root_after.changed,
         "modified and changed should be identical (same now_ns call)");
+}
+
+// ── Read-path verification of recorded checksums ───────────────────
+//
+// The recorded CRC covers the STORED bytes — ciphertext on a
+// volume-wide-encrypted image, by design, so keyless scrub checks the same
+// bytes. Corruption below is introduced behind the filesystem's back with a
+// raw write to the image file. The intact-read controls matter more than
+// the detections: a verifier that checksums the decrypted buffer passes
+// both plaintext tests and still reports every intact block of an
+// encrypted volume as rot.
+
+/// Write a 3-block file with every data block sampled, and flush the block
+/// cache so the platter holds what a crash would leave behind (a dirty
+/// cache entry would legitimately mask the raw corruption from
+/// `read_block_stored`).
+fn setup_sampled_file(encrypted: bool) -> (TempDir, BlockDevice, Allocator, Volume, crate::inode::Inode, Vec<u8>) {
+    let (dir, mut dev, mut alloc) = setup(500);
+    if encrypted {
+        dev.set_encryption_key(crate::crypto::Vek::generate(), FIRST_DATA_BLOCK);
+    }
+    let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+    vol.sampling_factor = 1; // every data block gets a recorded checksum
+    let file = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+    let data: Vec<u8> = (0..BLOCK_SIZE * 3).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+    vol.write_file(&mut dev, &mut alloc, file.id, &data).unwrap();
+    dev.sync().unwrap();
+    let inode = vol.get_inode(&dev, file.id).unwrap();
+    (dir, dev, alloc, vol, inode, data)
+}
+
+/// First data block of `inode` that carries a recorded checksum.
+fn first_recorded_block(dev: &BlockDevice, alloc: &Allocator, inode: &crate::inode::Inode) -> u64 {
+    for ext in &inode.extents {
+        if ext.is_hole() {
+            continue;
+        }
+        for i in 0..ext.count {
+            let addr = ext.start + i;
+            if alloc.block_checksum(dev, addr).is_some() {
+                return addr;
+            }
+        }
+    }
+    panic!("sampling_factor=1 must have recorded a checksum for every data block");
+}
+
+/// Flip one byte of a block directly on the image, bypassing the device
+/// cache — rot the filesystem cannot see until it reads the platter.
+fn corrupt_platter_byte(dir: &TempDir, addr: u64) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true).write(true)
+        .open(dir.path().join("test.img")).unwrap();
+    let off = addr * BLOCK_SIZE as u64;
+    let mut byte = [0u8; 1];
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0xFF;
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.write_all(&byte).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[test]
+fn read_detects_rotted_block_with_recorded_checksum() {
+    let (dir, dev, alloc, vol, inode, data) = setup_sampled_file(false);
+    let addr = first_recorded_block(&dev, &alloc, &inode);
+    corrupt_platter_byte(&dir, addr);
+
+    let err = vol.read_at(&dev, &alloc, inode.id, 0, data.len() as u64).unwrap_err();
+    match err {
+        VolumeError::DataChecksumMismatch { addr: got, expected, computed } => {
+            assert_eq!(got, addr, "mismatch must name the rotted block");
+            assert_ne!(expected, computed);
+        }
+        other => panic!("expected DataChecksumMismatch at block {}, got: {}", addr, other),
+    }
+}
+
+#[test]
+fn read_with_recorded_checksums_intact_is_byte_identical() {
+    let (_dir, dev, alloc, vol, inode, data) = setup_sampled_file(false);
+    let _ = first_recorded_block(&dev, &alloc, &inode); // the control must exercise verification
+
+    let got = vol.read_at(&dev, &alloc, inode.id, 0, data.len() as u64).unwrap();
+    assert_eq!(got, data, "intact file with recorded checksums must read back exactly");
+    // Second read goes through the already-filled checksum mirror.
+    let got2 = vol.read_at(&dev, &alloc, inode.id, 0, data.len() as u64).unwrap();
+    assert_eq!(got2, data);
+}
+
+#[test]
+fn encrypted_volume_read_detects_rotted_ciphertext() {
+    let (dir, dev, alloc, vol, inode, data) = setup_sampled_file(true);
+    let addr = first_recorded_block(&dev, &alloc, &inode);
+    corrupt_platter_byte(&dir, addr);
+
+    let err = vol.read_at(&dev, &alloc, inode.id, 0, data.len() as u64).unwrap_err();
+    match err {
+        VolumeError::DataChecksumMismatch { addr: got, .. } => {
+            assert_eq!(got, addr, "mismatch must name the rotted block");
+        }
+        other => panic!("expected DataChecksumMismatch at block {}, got: {}", addr, other),
+    }
+}
+
+#[test]
+fn encrypted_volume_intact_read_is_byte_identical() {
+    let (_dir, dev, alloc, vol, inode, data) = setup_sampled_file(true);
+    let _ = first_recorded_block(&dev, &alloc, &inode);
+
+    // The recorded CRC covers the ciphertext; an intact encrypted volume
+    // must read byte-identical. This is the control a verifier checksums
+    // the decrypted buffer would fail.
+    let got = vol.read_at(&dev, &alloc, inode.id, 0, data.len() as u64).unwrap();
+    assert_eq!(got, data, "intact encrypted file must read back exactly");
 }

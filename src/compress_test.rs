@@ -560,7 +560,7 @@ fn compress_offline_small_file() {
     assert!(inode.is_compressed());
 
     // Verify transparent read returns original data
-    let readback = vol.read_at_with_omap(&dev, &omap, id, 0, 8000).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 8000).unwrap();
     assert_eq!(readback, data);
 }
 
@@ -577,7 +577,7 @@ fn compress_offline_multi_chunk() {
     assert!(stats.blocks_after < stats.blocks_before);
 
     // Read back and verify
-    let readback = vol.read_at_with_omap(&dev, &omap, id, 0, 150_000).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 150_000).unwrap();
     assert_eq!(readback, data);
 }
 
@@ -594,7 +594,7 @@ fn compress_offline_empty_file() {
     let inode = vol.get_inode_with_omap(&dev, &omap, id).unwrap();
     assert!(inode.is_compressed());
 
-    let readback = vol.read_at_with_omap(&dev, &omap, id, 0, 100).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 100).unwrap();
     assert!(readback.is_empty());
 }
 
@@ -618,7 +618,7 @@ fn compress_offline_incompressible_aborts() {
         assert!(!inode.is_compressed());
     }
     // Either way the original data must be intact
-    let readback = vol.read_at_with_omap(&dev, &omap, id, 0, data.len() as u64).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, data.len() as u64).unwrap();
     assert_eq!(readback, data);
 }
 
@@ -632,13 +632,13 @@ fn compress_then_read_transparent() {
     compress_file_offline(&dev, &mut alloc, &mut vol, &mut omap, id, DEFAULT_ZSTD_LEVEL).unwrap();
 
     // Read various ranges
-    let full = vol.read_at_with_omap(&dev, &omap, id, 0, 32000).unwrap();
+    let full = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 32000).unwrap();
     assert_eq!(full, data);
 
-    let partial = vol.read_at_with_omap(&dev, &omap, id, 1000, 5000).unwrap();
+    let partial = vol.read_at_with_omap(&dev, &alloc, &omap, id, 1000, 5000).unwrap();
     assert_eq!(partial, &data[1000..6000]);
 
-    let past_eof = vol.read_at_with_omap(&dev, &omap, id, 32000, 100).unwrap();
+    let past_eof = vol.read_at_with_omap(&dev, &alloc, &omap, id, 32000, 100).unwrap();
     assert!(past_eof.is_empty());
 }
 
@@ -661,7 +661,7 @@ fn decompress_offline_roundtrip() {
     assert_eq!(inode.size, 20000);
 
     // Verify data
-    let readback = vol.read_at_with_omap(&dev, &omap, id, 0, 20000).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 20000).unwrap();
     assert_eq!(readback, data);
 }
 
@@ -685,7 +685,7 @@ fn compress_then_write_decompresses() {
     assert_eq!(inode.size, 16000);
 
     // Verify patched data
-    let readback = vol.read_at_with_omap(&dev, &omap, id, 0, 16000).unwrap();
+    let readback = vol.read_at_with_omap(&dev, &alloc, &omap, id, 0, 16000).unwrap();
     assert_eq!(&readback[..7], b"PATCHED");
     assert_eq!(&readback[7..], &data[7..]);
 }

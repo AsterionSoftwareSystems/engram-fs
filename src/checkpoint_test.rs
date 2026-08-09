@@ -314,7 +314,7 @@ fn orphan_recovery_preserves_file_data() {
     let report = recover_orphans(&mut dev, &mut alloc, &sb).unwrap();
     assert_eq!(report.blocks_reclaimed, 1);
 
-    let read_back = vol.read_at(&mut dev, inode.id, 0, (4 * BLOCK_SIZE) as u64).unwrap();
+    let read_back = vol.read_at(&mut dev, &alloc, inode.id, 0, (4 * BLOCK_SIZE) as u64).unwrap();
     assert_eq!(read_back, data, "file data must survive orphan recovery");
 }
 
@@ -375,7 +375,7 @@ fn recover_orphans_preserves_snapshot_blocks() {
         "snapshot catalog root must survive orphan recovery");
 
     // Verify file data is still readable on live volume
-    let data = vol.read_at(&mut dev, inode.id, 0, 14).unwrap();
+    let data = vol.read_at(&mut dev, &alloc, inode.id, 0, 14).unwrap();
     assert_eq!(&data, b"snapshot data!", "file data must survive orphan recovery");
 }
 

@@ -2983,7 +2983,7 @@ fn run_send(
     use engram_fs::fuse_fs::load_volume;
     use engram_fs::sendrecv;
 
-    let (dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
+    let (dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
 
     // Load the volume (for per-file encryption VEK if needed).
     let (record, _vol_omap) = load_volume(&dev, &sb, volume_name, false)?;
@@ -3019,7 +3019,7 @@ fn run_send(
             .map_err(|e| format!("snapshot diff: {}", e))?;
 
         let bytes = sendrecv::send_incremental(
-            &dev, &snap_vol, &snap_omap,
+            &dev, &alloc, &snap_vol, &snap_omap,
             parent_name, snap_name, record.volume_id,
             &diff, &mut out,
         ).map_err(|e| format!("{}", e))?;
@@ -3029,7 +3029,7 @@ fn run_send(
     } else {
         // Full send.
         let bytes = sendrecv::send_full(
-            &dev, &snap_vol, &snap_omap,
+            &dev, &alloc, &snap_vol, &snap_omap,
             snap_name, record.volume_id, &mut out,
         ).map_err(|e| format!("{}", e))?;
 

@@ -116,7 +116,7 @@ fn every_file_comes_back_after_a_directory_leaf_is_destroyed() {
     let mut bodies = Vec::new();
     for e in entries.iter().chain(found.iter()) {
         let inode = vol.get_inode_with_omap(&dev, &omap, e.inode_id).unwrap();
-        let data = vol.read_at_with_omap(&mut dev, &omap, e.inode_id, 0, inode.size).unwrap();
+        let data = vol.read_at_with_omap(&mut dev, &alloc, &omap, e.inode_id, 0, inode.size).unwrap();
         bodies.push(String::from_utf8_lossy(&data).trim().to_string());
     }
     bodies.sort();

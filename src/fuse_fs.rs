@@ -1360,8 +1360,8 @@ impl Filesystem for EngramFs {
         let st = self.read_state();
 
         let result = {
-            let FsState { ref dev, ref vol, ref omap, .. } = *st;
-            vol.read_at_with_omap(dev, omap, ino, offset as u64, size as u64)
+            let FsState { ref dev, ref alloc, ref vol, ref omap, .. } = *st;
+            vol.read_at_with_omap(dev, alloc, omap, ino, offset as u64, size as u64)
         };
 
         match result {
@@ -2327,8 +2327,8 @@ impl Filesystem for EngramFs {
         }
 
         let size = inode.size;
-        let FsState { ref dev, ref vol, ref omap, .. } = *st;
-        match vol.read_at_with_omap(dev, omap, ino, 0, size) {
+        let FsState { ref dev, ref alloc, ref vol, ref omap, .. } = *st;
+        match vol.read_at_with_omap(dev, alloc, omap, ino, 0, size) {
             Ok(data) => reply.data(&data),
             Err(e) => {
                 warn!("readlink: ino={} read failed: {}", ino, e);

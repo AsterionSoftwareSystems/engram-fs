@@ -636,6 +636,7 @@ pub struct ReceiveReport {
 /// self-contained stream that can reconstruct the entire directory tree.
 pub fn send_full<W: Write>(
     dev: &BlockDevice,
+    alloc: &Allocator,
     vol: &Volume,
     omap: &ObjectMap,
     snap_name: &str,
@@ -655,7 +656,7 @@ pub fn send_full<W: Write>(
     cw.write_all(&header.to_bytes())?;
 
     // ── Depth-first traversal from root ────────────────────────────
-    send_dir_recursive(dev, vol, omap, ROOT_INODE, "", &mut cw, 0)?;
+    send_dir_recursive(dev, alloc, vol, omap, ROOT_INODE, "", &mut cw, 0)?;
 
     // ── Footer ─────────────────────────────────────────────────────
     let (hash, mut inner, bytes) = cw.finalize();
@@ -670,6 +671,7 @@ pub fn send_full<W: Write>(
 /// Recursively send a directory and all its children.
 fn send_dir_recursive<W: Write>(
     dev: &BlockDevice,
+    alloc: &Allocator,
     vol: &Volume,
     omap: &ObjectMap,
     dir_id: InodeId,
@@ -698,13 +700,13 @@ fn send_dir_recursive<W: Write>(
         let child_inode = vol.get_inode_with_omap(dev, omap, entry.inode_id)?;
         match child_inode.inode_type {
             InodeType::Directory => {
-                send_dir_recursive(dev, vol, omap, entry.inode_id, &entry.name, w, depth + 1)?;
+                send_dir_recursive(dev, alloc, vol, omap, entry.inode_id, &entry.name, w, depth + 1)?;
             }
             InodeType::File => {
-                send_file(dev, vol, omap, &child_inode, &entry.name, w)?;
+                send_file(dev, alloc, vol, omap, &child_inode, &entry.name, w)?;
             }
             InodeType::Symlink => {
-                send_symlink(dev, vol, omap, &child_inode, &entry.name, w)?;
+                send_symlink(dev, alloc, vol, omap, &child_inode, &entry.name, w)?;
             }
         }
     }
@@ -725,6 +727,7 @@ fn send_dir_recursive<W: Write>(
 /// Send a single file: MKFILE + DATA_CHUNKs + xattrs + SET_ATTRS.
 fn send_file<W: Write>(
     dev: &BlockDevice,
+    alloc: &Allocator,
     vol: &Volume,
     omap: &ObjectMap,
     inode: &crate::inode::Inode,
@@ -744,7 +747,7 @@ fn send_file<W: Write>(
     let payload = encode_mkfile(inode.id, inode.mode, inode.uid, inode.gid, name);
     write_record(w, RecordType::Mkfile, &payload)?;
 
-    send_data_chunks(dev, vol, omap, inode, w)?;
+    send_data_chunks(dev, alloc, vol, omap, inode, w)?;
 
     // Xattrs (excluding internal).
     send_xattrs(dev, vol, omap, inode.id, w)?;
@@ -767,6 +770,7 @@ fn send_file<W: Write>(
 /// emitting an unbounded stream.
 fn send_data_chunks<W: Write>(
     dev: &BlockDevice,
+    alloc: &Allocator,
     vol: &Volume,
     omap: &ObjectMap,
     inode: &crate::inode::Inode,
@@ -775,7 +779,7 @@ fn send_data_chunks<W: Write>(
     let mut offset = 0u64;
     while offset < inode.size {
         let chunk_len = std::cmp::min(DATA_CHUNK_SIZE as u64, inode.size - offset);
-        let data = vol.read_at_with_omap(dev, omap, inode.id, offset, chunk_len)?;
+        let data = vol.read_at_with_omap(dev, alloc, omap, inode.id, offset, chunk_len)?;
         if data.is_empty() {
             return Err(SendRecvError::Volume(format!(
                 "inode {}: read at offset {} returned 0 bytes but the inode size is \
@@ -792,6 +796,7 @@ fn send_data_chunks<W: Write>(
 /// Send a symlink: MKSYMLINK + xattrs + SET_ATTRS.
 fn send_symlink<W: Write>(
     dev: &BlockDevice,
+    alloc: &Allocator,
     vol: &Volume,
     omap: &ObjectMap,
     inode: &crate::inode::Inode,
@@ -799,7 +804,7 @@ fn send_symlink<W: Write>(
     w: &mut W,
 ) -> Result<(), SendRecvError> {
     // Read symlink target (stored as file data).
-    let target_bytes = vol.read_at_with_omap(dev, omap, inode.id, 0, inode.size)?;
+    let target_bytes = vol.read_at_with_omap(dev, alloc, omap, inode.id, 0, inode.size)?;
     let target = String::from_utf8(target_bytes)
         .map_err(|_| SendRecvError::Format("symlink target not utf-8".into()))?;
 
@@ -992,6 +997,7 @@ pub fn receive_full<R: Read>(
 /// state.
 pub fn send_incremental<W: Write>(
     dev: &BlockDevice,
+    alloc: &Allocator,
     vol_child: &Volume,
     omap_child: &ObjectMap,
     parent_snap_name: &str,
@@ -1037,13 +1043,13 @@ pub fn send_incremental<W: Write>(
         match inode.inode_type {
             InodeType::Directory => {
                 // For added directories, emit recursively (includes DIR_ENTRY).
-                send_dir_recursive(dev, vol_child, omap_child, entry.inode_id, &entry.name, &mut cw, 0)?;
+                send_dir_recursive(dev, alloc, vol_child, omap_child, entry.inode_id, &entry.name, &mut cw, 0)?;
             }
             InodeType::File => {
-                send_file(dev, vol_child, omap_child, &inode, &entry.name, &mut cw)?;
+                send_file(dev, alloc, vol_child, omap_child, &inode, &entry.name, &mut cw)?;
             }
             InodeType::Symlink => {
-                send_symlink(dev, vol_child, omap_child, &inode, &entry.name, &mut cw)?;
+                send_symlink(dev, alloc, vol_child, omap_child, &inode, &entry.name, &mut cw)?;
             }
         }
         // Emit DIR_ENTRY to link added inode to its parent.
@@ -1065,7 +1071,7 @@ pub fn send_incremental<W: Write>(
         let inode = vol_child.get_inode_with_omap(dev, omap_child, entry.inode_id)?;
 
         // Re-send full data.
-        send_data_chunks(dev, vol_child, omap_child, &inode, &mut cw)?;
+        send_data_chunks(dev, alloc, vol_child, omap_child, &inode, &mut cw)?;
 
         // Re-send xattrs.
         send_xattrs(dev, vol_child, omap_child, inode.id, &mut cw)?;
@@ -1622,7 +1628,7 @@ mod tests {
 
         // Send full.
         let mut stream_buf = Vec::new();
-        let bytes = send_full(&dev, &src_vol, &src_omap, "snap1", 1, &mut stream_buf).unwrap();
+        let bytes = send_full(&dev, &alloc, &src_vol, &src_omap, "snap1", 1, &mut stream_buf).unwrap();
         assert!(bytes > 0);
         assert_eq!(stream_buf.len(), bytes as usize);
 
@@ -1637,7 +1643,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "hello.txt");
 
-        let recv_data = dst_vol.read_at_with_omap(&dev, &dst_omap, entries[0].inode_id, 0, data.len() as u64).unwrap();
+        let recv_data = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, entries[0].inode_id, 0, data.len() as u64).unwrap();
         assert_eq!(&recv_data, data);
 
         // Verify xattr.
@@ -1668,7 +1674,7 @@ mod tests {
 
         // Send full → receive full.
         let mut stream_buf = Vec::new();
-        send_full(&dev, &src_vol, &src_omap, "snap_tree", 1, &mut stream_buf).unwrap();
+        send_full(&dev, &alloc, &src_vol, &src_omap, "snap_tree", 1, &mut stream_buf).unwrap();
 
         let report = receive_full(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
             std::io::Cursor::new(&stream_buf)).unwrap();
@@ -1690,19 +1696,19 @@ mod tests {
         assert!(sub_names.contains(&"link"));
 
         let nested_entry = sub_entries.iter().find(|e| e.name == "nested.txt").unwrap();
-        let nested_data = dst_vol.read_at_with_omap(&dev, &dst_omap, nested_entry.inode_id, 0, 14).unwrap();
+        let nested_data = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, nested_entry.inode_id, 0, 14).unwrap();
         assert_eq!(&nested_data, b"nested content");
 
         // Verify symlink.
         let link_entry = sub_entries.iter().find(|e| e.name == "link").unwrap();
         let link_inode = dst_vol.get_inode_with_omap(&dev, &dst_omap, link_entry.inode_id).unwrap();
         assert!(link_inode.is_symlink());
-        let link_target = dst_vol.read_at_with_omap(&dev, &dst_omap, link_entry.inode_id, 0, link_inode.size).unwrap();
+        let link_target = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, link_entry.inode_id, 0, link_inode.size).unwrap();
         assert_eq!(&link_target, b"/target");
 
         // Verify top file.
         let top_entry = root_entries.iter().find(|e| e.name == "top.txt").unwrap();
-        let top_data = dst_vol.read_at_with_omap(&dev, &dst_omap, top_entry.inode_id, 0, 14).unwrap();
+        let top_data = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, top_entry.inode_id, 0, 14).unwrap();
         assert_eq!(&top_data, b"top level file");
     }
 
@@ -1730,7 +1736,7 @@ mod tests {
 
         // Send full to dest (establish base state).
         let mut stream1 = Vec::new();
-        send_full(&dev, &src_vol, &src_omap, "snap_base", 1, &mut stream1).unwrap();
+        send_full(&dev, &alloc, &src_vol, &src_omap, "snap_base", 1, &mut stream1).unwrap();
         receive_full(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
             std::io::Cursor::new(&stream1)).unwrap();
 
@@ -1761,7 +1767,7 @@ mod tests {
 
         // Send incremental.
         let mut stream2 = Vec::new();
-        send_incremental(&dev, &src_vol, &src_omap, "snap_base", "snap_new", 1, &diff, &mut stream2).unwrap();
+        send_incremental(&dev, &alloc, &src_vol, &src_omap, "snap_base", "snap_new", 1, &diff, &mut stream2).unwrap();
 
         // Receive incremental.
         dst_omap.flush(&dev, &mut alloc).unwrap();
@@ -1778,7 +1784,7 @@ mod tests {
         assert!(names.contains(&"new.txt"));
 
         let new_entry = entries.iter().find(|e| e.name == "new.txt").unwrap();
-        let new_data = dst_vol.read_at_with_omap(&dev, &dst_omap, new_entry.inode_id, 0, 8).unwrap();
+        let new_data = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, new_entry.inode_id, 0, 8).unwrap();
         assert_eq!(&new_data, b"new data");
     }
 
@@ -1825,7 +1831,7 @@ mod tests {
         let inode = dst_vol.get_inode_with_omap(&dev, &dst_omap, victim.id).unwrap();
         assert_eq!(inode.size, 36,
             "a stream truncated a file it had no claim to (result: {:?})", result.is_ok());
-        let back = dst_vol.read_at_with_omap(&dev, &dst_omap, victim.id, 0, 36).unwrap();
+        let back = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, victim.id, 0, 36).unwrap();
         assert_eq!(&back, b"the only copy of something important");
     }
 
@@ -1965,7 +1971,7 @@ mod tests {
             .list_dir_entries_with_omap(&dev, &dst_omap, ROOT_INODE).unwrap()
             .into_iter().map(|e| e.name).collect();
         assert!(names.iter().any(|n| n == "Documents"), "Documents must survive");
-        let back = dst_vol.read_at_with_omap(&dev, &dst_omap, child.id, 0, 7).unwrap();
+        let back = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, child.id, 0, 7).unwrap();
         assert_eq!(&back, b"payroll");
     }
 
@@ -2017,7 +2023,7 @@ mod tests {
 
         // Send full to dest.
         let mut stream1 = Vec::new();
-        send_full(&dev, &src_vol, &src_omap, "snap_old", 1, &mut stream1).unwrap();
+        send_full(&dev, &alloc, &src_vol, &src_omap, "snap_old", 1, &mut stream1).unwrap();
         receive_full(&dev, &mut alloc, &mut dst_vol, &mut dst_omap,
             std::io::Cursor::new(&stream1)).unwrap();
 
@@ -2039,7 +2045,7 @@ mod tests {
 
         // Send incremental.
         let mut stream2 = Vec::new();
-        send_incremental(&dev, &src_vol, &src_omap, "snap_old", "snap_new", 1, &diff, &mut stream2).unwrap();
+        send_incremental(&dev, &alloc, &src_vol, &src_omap, "snap_old", "snap_new", 1, &diff, &mut stream2).unwrap();
 
         // Receive incremental.
         dst_omap.flush(&dev, &mut alloc).unwrap();
@@ -2051,7 +2057,7 @@ mod tests {
         // Verify: doc.txt has new content.
         let entries = dst_vol.list_dir_entries_with_omap(&dev, &dst_omap, ROOT_INODE).unwrap();
         let doc_entry = entries.iter().find(|e| e.name == "doc.txt").unwrap();
-        let doc_data = dst_vol.read_at_with_omap(&dev, &dst_omap, doc_entry.inode_id, 0, 13).unwrap();
+        let doc_data = dst_vol.read_at_with_omap(&dev, &alloc, &dst_omap, doc_entry.inode_id, 0, 13).unwrap();
         assert_eq!(&doc_data, b"new content!!");
     }
     /// A stream from another machine declares its own record lengths. An

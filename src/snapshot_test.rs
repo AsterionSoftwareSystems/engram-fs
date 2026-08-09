@@ -372,7 +372,7 @@ fn snapshot_open_reads_file_content() {
 
     // Open snapshot and read file
     let (snap_omap, snap_vol) = snapshot_open(&rec, 0);
-    let data = snap_vol.read_at_with_omap(&mut dev, &snap_omap, file.id, 0, 14).unwrap();
+    let data = snap_vol.read_at_with_omap(&mut dev, &alloc, &snap_omap, file.id, 0, 14).unwrap();
     assert_eq!(&data, b"hello snapshot");
 }
 
@@ -395,12 +395,12 @@ fn snapshot_open_sees_pre_modification_data() {
     omap.flush(&mut dev, &mut alloc).unwrap();
 
     // Live volume sees v2
-    let live_data = vol.read_at_with_omap(&mut dev, &omap, file.id, 0, 8).unwrap();
+    let live_data = vol.read_at_with_omap(&mut dev, &alloc, &omap, file.id, 0, 8).unwrap();
     assert_eq!(&live_data, b"version2");
 
     // Snapshot still sees v1
     let (snap_omap, snap_vol) = snapshot_open(&rec, 0);
-    let snap_data = snap_vol.read_at_with_omap(&mut dev, &snap_omap, file.id, 0, 8).unwrap();
+    let snap_data = snap_vol.read_at_with_omap(&mut dev, &alloc, &snap_omap, file.id, 0, 8).unwrap();
     assert_eq!(&snap_data, b"version1");
 }
 
