@@ -24,6 +24,7 @@ use super::args::{Ctx, Invocation};
 use super::diag::{lib, CtlError};
 use super::image::{self, Image, LockGuard, LockState};
 use super::json::JsonValue;
+use super::secret;
 use super::table::{addr_string, rfc3339_from_ns, Column, Table};
 use super::CmdOutput;
 
@@ -274,6 +275,16 @@ fn create(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let quota = inv.flags.blocks("quota")?.unwrap_or(0);
     let reserve = inv.flags.blocks("reserve")?.unwrap_or(0);
 
+    // A passphrase from any of the four sources means encrypt; --encrypt on
+    // its own means encrypt too and takes the TTY-prompt path, so nobody has
+    // to put the secret in argv.
+    let want_encrypt = inv.flags.present("encrypt");
+    let passphrase = if want_encrypt {
+        Some(secret::resolve_required(ctx, &inv.flags, "", "Passphrase for the new volume")?)
+    } else {
+        secret::resolve(ctx, &inv.flags, "", "Passphrase for the new volume")?
+    };
+
     if !ctx.dry_run {
         refuse_when_locked(path)?;
     }
@@ -314,6 +325,7 @@ fn create(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
             ("name", JsonValue::s(name)),
             ("quota_blocks", JsonValue::u(quota)),
             ("reserve_blocks", JsonValue::u(reserve)),
+            ("encrypted", JsonValue::b(passphrase.is_some())),
         ]);
         let data = JsonValue::obj(vec![
             ("image", JsonValue::s(&img.path)),
@@ -326,6 +338,7 @@ fn create(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         table.pair("volume_id", format!("{}", next_id));
         table.pair("quota_blocks", quota_cell(quota));
         table.pair("reserve_blocks", format!("{}", reserve));
+        table.pair("encrypted", bool_cell(passphrase.is_some()));
         img.close();
         return Ok(CmdOutput::new(data, table));
     }
@@ -334,8 +347,11 @@ fn create(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     // closed first; the lock stays held across the call.
     img.close();
     let guard = take_lock(ctx, path)?;
-    let outcome = crate::fuse_fs::volume_create(path, name, quota, reserve, None);
+    let outcome = crate::fuse_fs::volume_create(
+        path, name, quota, reserve,
+        passphrase.as_ref().map(|p| p.as_bytes()));
     drop(guard);
+    drop(passphrase);
     outcome.map_err(|e| {
         lib("ENG-E-0205", "create volume", e).ctx("volume", JsonValue::s(name))
     })?;
@@ -350,6 +366,8 @@ fn create(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
         ("name", JsonValue::s(&record.name)),
         ("quota_blocks", JsonValue::u(record.quota_blocks)),
         ("reserve_blocks", JsonValue::u(record.reserve_blocks)),
+        ("encrypted", JsonValue::b(record.encrypted)),
+        ("encryption_mode", JsonValue::s(encryption_mode(&record))),
         ("volume_count", JsonValue::u(volumes.len() as u64)),
     ]);
     let mut table = Table::kv(Some(&format!("Volume: {}", record.name)));
@@ -358,6 +376,7 @@ fn create(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     table.pair("volume_id", format!("{}", record.volume_id));
     table.pair("quota_blocks", quota_cell(record.quota_blocks));
     table.pair("reserve_blocks", format!("{}", record.reserve_blocks));
+    table.pair("encrypted", bool_cell(record.encrypted));
     table.pair("volume_count", format!("{}", volumes.len()));
     Ok(CmdOutput::new(data, table))
 }
@@ -376,6 +395,24 @@ fn delete(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let volumes = sorted_volumes(&img)?;
     let record = find_volume(&volumes, name)?;
     let volume_id = record.volume_id;
+    // Deleting an encrypted volume walks its trees to confirm it is empty,
+    // which needs its key. Resolve the passphrase from any of the four
+    // sources; a plaintext volume needs none.
+    let passphrase = if record.is_volume_wide_encrypted() {
+        Some(secret::resolve_required(ctx, &inv.flags, "", "Passphrase for the volume")?)
+    } else {
+        secret::resolve(ctx, &inv.flags, "", "Passphrase for the volume")?
+    };
+    // The emptiness check below reads the volume's trees through this RO
+    // handle, so an encrypted volume must be unlocked into it first — or the
+    // walk reads ciphertext and reports a fletcher64 mismatch. The passphrase
+    // is validated here, before the destructive delegation.
+    if record.is_volume_wide_encrypted() {
+        let pass = passphrase.as_ref().expect("required for an encrypted volume");
+        crate::fuse_fs::unlock_volume(&img.dev, &record, pass.as_bytes())
+            .map_err(|e| lib("ENG-E-0803", "unlock volume", e)
+                .ctx("volume", JsonValue::s(name)))?;
+    }
     if volumes.len() <= 1 {
         return Err(CtlError::new(
             "ENG-E-0203",
@@ -420,8 +457,10 @@ fn delete(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
 
     img.close();
     let guard = take_lock(ctx, path)?;
-    let outcome = crate::fuse_fs::volume_delete(path, name, None);
+    let outcome = crate::fuse_fs::volume_delete(
+        path, name, passphrase.as_ref().map(|p| p.as_bytes()));
     drop(guard);
+    drop(passphrase);
     outcome.map_err(|e| {
         lib("ENG-E-0203", "delete volume", e).ctx("volume", JsonValue::s(name))
     })?;

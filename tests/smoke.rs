@@ -5069,3 +5069,140 @@ fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
         assert_eq!(&data, b"plaintext data");
     }
 }
+
+/// Two encrypted siblings, one unlocked, are not corruption.
+///
+/// With one key slot an fsck session can install only ONE sibling's VEK. The
+/// per-volume walk already skipped the other by receipt — but the RETAINED
+/// generation's legacy mirror and any SNAPSHOT of the un-keyed sibling were
+/// still read on the wrong slot (the retained legacy mirror names it),
+/// and a healthy multi-vault image came back
+/// ERRORS DETECTED, exit 1, with `--repair` refusing forever and no passphrase
+/// able to clear it. A missing key is not damage: the verdict is CLEAN with
+/// warnings, real corruption is still an Error, and repair refuses because the
+/// reachable set is genuinely short — not because it found rot.
+#[test]
+fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("two-vaults.img");
+    let path_str = path.to_str().unwrap();
+
+    // Plaintext container; two encrypted vaults, each its own key. Give vlt1 a
+    // file and a snapshot, so the retained mirror and the snapshot catalog both
+    // name an encrypted volume.
+    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vlt1", 0, 0, Some(b"pp1")).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vlt2", 0, 0, Some(b"pp2")).unwrap();
+
+    // Session on vlt1: write, snapshot, commit (this leaves a retained gen).
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vlt1", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"pp1").unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+
+        let mut omap = omap;
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x5Au8; 20000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "held.bin", f.id, InodeType::File).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
+        cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.volume_catalog_root = cat.root();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        // Legacy mirror names vlt1 (the last committer) — the retained trap.
+        sb.omap_root = vol.record.omap_root;
+        sb.volume_root = vol.record.inode_tree_root;
+        sb.next_oid = vol.record.next_oid;
+        sb.next_inode_id = vol.record.next_inode_id;
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // A second commit so the vlt1 generation above is the RETAINED one.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        alloc.flush(&mut dev).unwrap();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // fsck with ONLY vlt2 unlocked: vlt1 (volume + snapshot + retained mirror)
+    // is un-keyed. Every finding about it must be a Warning, never an Error.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (v2rec, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vlt2", false).unwrap();
+    engram_fs::fuse_fs::unlock_volume(&dev, &v2rec, b"pp2").unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    if sb.cab_start != 0 && sb.cab_block_count > 0 {
+        alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+    }
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    let errors = report.count(fsck::Severity::Error) + report.count(fsck::Severity::Critical);
+    assert_eq!(errors, 0,
+        "a healthy two-vault image with one key installed reported corruption:\n{}",
+        report);
+    assert!(report.reachable_incomplete,
+        "the un-keyed sibling must leave the reachable set marked incomplete");
+    assert!(report.findings.iter().any(|f| f.category == "unverified"),
+        "the un-keyed sibling must be named unverified:\n{}", report);
+
+    // Repair refuses: the set is short, even though nothing is corrupt.
+    let mut sb2 = sb.clone();
+    let r = engram_fs::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb2);
+    assert!(r.is_err() && r.unwrap_err().contains("refusing to repair"),
+        "repair must refuse while a sibling is unverified");
+
+    // Control: real corruption in the KEYED sibling is still an Error. Zero
+    // vlt2's whole omap root block so the node is unparseable no matter how
+    // XTS decrypts it — the downgrade must not have swallowed a keyed
+    // volume's damage.
+    let v2_omap_root = v2rec.omap_root;
+    assert!(v2_omap_root != 0, "vlt2 has no omap root to corrupt");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(v2_omap_root * 4096)).unwrap();
+        f.write_all(&[0u8; 4096]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (v2rec, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vlt2", false).unwrap();
+    engram_fs::fuse_fs::unlock_volume(&dev, &v2rec, b"pp2").unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert!(report.count(fsck::Severity::Error) + report.count(fsck::Severity::Critical) > 0,
+        "corrupting the KEYED sibling's inode root must still be an Error:\n{}", report);
+}

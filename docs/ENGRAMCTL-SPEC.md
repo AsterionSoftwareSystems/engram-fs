@@ -225,8 +225,8 @@ recovery, and reports `orphans_reclaimed`.
 |---|---|---|---|
 | `volume list` | `<IMAGE>` | — | RO |
 | `volume show` | `<IMAGE>` `<NAME>` | — | RO |
-| `volume create` | `<IMAGE>` `<NAME>` | `--quota <blocks\|size>`, `--reserve <blocks\|size>` | M |
-| `volume delete` | `<IMAGE>` `<NAME>` | — | M, D |
+| `volume create` | `<IMAGE>` `<NAME>` | `--quota <blocks\|size>`, `--reserve <blocks\|size>`, `--encrypt`, PASS | M |
+| `volume delete` | `<IMAGE>` `<NAME>` | PASS | M, D |
 | `volume rename` | `<IMAGE>` `<OLD>` `<NEW>` | — | M |
 | `volume set` | `<IMAGE>` `<NAME>` | `--quota <blocks\|size>`, `--reserve <blocks\|size>` | M |
 
@@ -235,6 +235,15 @@ recovery, and reports `orphans_reclaimed`.
 "no reserve" for reserve. `volume set` with neither flag is `ENG-E-0005`.
 `volume delete` refuses the last remaining volume and non-empty volumes — the
 library enforces this; surface its message as `ENG-E-0203`.
+
+`volume create --encrypt` (or any `--passphrase*` source, which implies it)
+gives the new volume its own VEK under a fresh keybag: mode-3 volume-wide v2.
+Two volumes created with the same passphrase get different VEKs — the
+credential opens a keyslot, not a volume. `--encrypt` with no passphrase
+source prompts on a TTY and fails non-interactively (`ENG-E-0802`); the
+`data`/`planned` object reports `encrypted`. `volume delete` of an encrypted
+volume needs its passphrase to walk the volume for emptiness — resolved from
+any of the four sources, `ENG-E-0802` if absent, `ENG-E-0803` if wrong.
 
 ### 2.4 `snapshot`
 

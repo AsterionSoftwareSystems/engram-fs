@@ -527,3 +527,113 @@ fn text_output_never_carries_trailing_whitespace() {
         assert_eq!(line, line.trim_end(), "trailing whitespace in {:?}", line);
     }
 }
+
+// ------------------------------------------------------- create --encrypt --
+
+/// The volume record after `volume create`, read straight from the catalog.
+fn record_of(path: &str, name: &str) -> crate::volume::VolumeRecord {
+    let mut dev = crate::block::BlockDevice::open(std::path::Path::new(path)).expect("open");
+    let sb = crate::checkpoint::checkpoint_recover(&mut dev).expect("recover");
+    let (record, _omap) = crate::fuse_fs::load_volume(&dev, &sb, name, false).expect("load");
+    record
+}
+
+#[test]
+fn create_encrypt_gives_the_volume_its_own_key() {
+    let (_dir, path) = fixture();
+    let ctx = mkctx("volume create");
+    let output = ok_of(
+        run(&ctx, "create", &[&path, "vault"],
+            &[("encrypt", None), ("passphrase", Some("vault-pass"))]),
+        "volume create --encrypt",
+    );
+    assert_eq!(key(&output.data, "encrypted"), &JsonValue::b(true));
+    assert_eq!(key(&output.data, "encryption_mode"), &JsonValue::s("volume"));
+
+    // The record really is volume-wide v2, distinct from the plaintext root.
+    let vault = record_of(&path, "vault");
+    assert!(vault.is_volume_wide_encrypted());
+    assert_eq!(vault.encryption_mode, 3);
+    let root = record_of(&path, "root");
+    assert!(!root.encrypted);
+    assert_ne!(vault.volume_uuid, [0u8; 16]);
+
+    // A mixed container is fsck-clean: the vault reports unverified (a
+    // warning), never an error. assert_fsck_clean counts only errors.
+    assert_fsck_clean(&path);
+    assert_eq!(image::lock_state(&path), image::LockState::Unlocked);
+}
+
+#[test]
+fn create_encrypt_dry_run_plans_encrypted_and_writes_nothing() {
+    let (_dir, path) = fixture();
+    let mut ctx = mkctx("volume create");
+    ctx.dry_run = true;
+    let output = ok_of(
+        run(&ctx, "create", &[&path, "vault"],
+            &[("encrypt", None), ("passphrase", Some("vault-pass"))]),
+        "volume create --encrypt --dry-run",
+    );
+    let planned = key(&output.data, "planned");
+    assert_eq!(planned.get("encrypted"), Some(&JsonValue::b(true)));
+    assert_eq!(volume_count(&path), 1, "dry run created a volume");
+}
+
+#[test]
+fn create_encrypt_without_a_passphrase_source_is_refused() {
+    let (_dir, path) = fixture();
+    let ctx = mkctx("volume create");
+    // No passphrase flag, and the test harness has no TTY, so the required
+    // resolver fails rather than silently creating a plaintext volume.
+    let err = err_of(
+        run(&ctx, "create", &[&path, "vault"], &[("encrypt", None)]),
+        "encrypt without a passphrase",
+    );
+    assert_eq!(err.code, "ENG-E-0802");
+    assert_eq!(volume_count(&path), 1);
+}
+
+// ------------------------------------------------- delete --passphrase --
+
+#[test]
+fn delete_encrypted_volume_needs_its_passphrase() {
+    let (_dir, path) = fixture();
+    let ctx = mkctx("volume create");
+    ok_of(
+        run(&ctx, "create", &[&path, "vault"],
+            &[("encrypt", None), ("passphrase", Some("vault-pass"))]),
+        "create vault",
+    );
+
+    // No passphrase: refused before the destructive delegation.
+    let mut ctx = mkctx("volume delete");
+    ctx.yes = true;
+    let err = err_of(
+        run(&ctx, "delete", &[&path, "vault"], &[]),
+        "delete encrypted without passphrase",
+    );
+    assert_eq!(err.code, "ENG-E-0802");
+    assert_eq!(volume_count(&path), 2, "the vault was removed without its key");
+
+    // Wrong passphrase: refused at unlock, nothing deleted.
+    let mut ctx = mkctx("volume delete");
+    ctx.yes = true;
+    let err = err_of(
+        run(&ctx, "delete", &[&path, "vault"],
+            &[("passphrase", Some("wrong"))]),
+        "delete encrypted with wrong passphrase",
+    );
+    assert_eq!(err.code, "ENG-E-0803");
+    assert_eq!(volume_count(&path), 2);
+
+    // Right passphrase: gone.
+    let mut ctx = mkctx("volume delete");
+    ctx.yes = true;
+    ok_of(
+        run(&ctx, "delete", &[&path, "vault"],
+            &[("passphrase", Some("vault-pass"))]),
+        "delete encrypted with the right passphrase",
+    );
+    assert_eq!(volume_count(&path), 1);
+    assert_fsck_clean(&path);
+}

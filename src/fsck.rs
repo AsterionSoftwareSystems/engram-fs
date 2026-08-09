@@ -103,6 +103,15 @@ pub struct FsckReport {
     /// How many of the suppressed findings were Error or Critical. Kept
     /// separately so a truncated report can never be mistaken for a clean one.
     pub suppressed_errors: u64,
+    /// Set when the reachable set is known to be short: a volume, snapshot,
+    /// retained generation or container structure could not be walked in full,
+    /// whether because it is damaged (an Error finding) or because its key was
+    /// not installed (a Warning "unverified"). This is the exact condition that
+    /// suspends the orphan direction of the bitmap check, and the condition
+    /// `--repair` must refuse on — freeing a block the walk never reached is a
+    /// use-after-free. Keying repair on severity alone missed the key-absent
+    /// case, which reports as a warning yet leaves the set just as short.
+    pub reachable_incomplete: bool,
 }
 
 /// Findings retained in a single report before only the count is kept.
@@ -210,6 +219,7 @@ impl FsckReport {
         // filesystem printed "Superblock: ERRORS", and a genuine superblock
         // error was indistinguishable from the noise.
         self.has_omap = self.has_omap || other.has_omap;
+        self.reachable_incomplete = self.reachable_incomplete || other.reachable_incomplete;
         self.data_checksum_errors += other.data_checksum_errors;
         self.root_checksum_errors += other.root_checksum_errors;
         self.cib_errors += other.cib_errors;
@@ -410,6 +420,9 @@ struct VolumeWalkResult {
     has_omap: bool,
     /// The volume's name, so an unverified volume is named, not numbered.
     name: String,
+    /// The volume's id, so a snapshot of an unverified volume can be skipped
+    /// by the same receipt the volume was.
+    volume_id: u64,
     /// Whether this volume's trees were walked in full. False means its
     /// blocks never made it into `reachable`, so "used but unreachable"
     /// stops implying orphan for the whole image.
@@ -465,7 +478,10 @@ pub fn checkpoint_missing_blocks(
     alloc: &Allocator,
 ) -> (Vec<BlockAddress>, Vec<String>) {
     let mut blocks: HashSet<BlockAddress> = HashSet::new();
-    let unwalked = collect_checkpoint_blocks_split(dev, sb, &mut blocks, None);
+    // The rollback gate must refuse on ANY incomplete walk — a retained
+    // generation whose key is absent is as unsafe to roll over as a corrupt
+    // one, because the "missing" set it produces is short either way.
+    let unwalked = collect_checkpoint_blocks_split(dev, sb, &mut blocks, None).all();
     let mut missing: Vec<BlockAddress> = blocks
         .into_iter()
         .filter(|&b| !alloc.is_used(b).unwrap_or(true))
@@ -490,13 +506,40 @@ pub fn checkpoint_missing_blocks(
 /// them apart. Handing it the whole set makes it call every retained volume
 /// node a container block that will not read; handing it nothing makes it call
 /// every retained container node a leak. Both were observed.
+/// The walks a checkpoint sweep could not complete, split by cause.
+///
+/// `errors` are genuine failures over structures stored in the clear
+/// (refcount/checksum/container trees) — a checksum failure there is real
+/// corruption. `unverified` are the benign ones the retained legacy mirror
+/// introduces in a multi-volume container: the mirror shadows the last
+/// committer, and that volume may be encrypted with a key this session did
+/// not install, or may have been deleted so the mirror dangles at freed
+/// blocks. Reading either yields AES noise, which is not corruption — it is
+/// the absence of a key. Both halves leave the retained set short, so the
+/// caller sets `reachable_incomplete` regardless; the split only decides
+/// whether fsck's verdict says ERROR or unverified.
+#[derive(Default)]
+struct RetainedUnwalked {
+    errors: Vec<String>,
+    unverified: Vec<String>,
+}
+
+impl RetainedUnwalked {
+    /// The union, for callers (the rollback gate) that must refuse on ANY
+    /// incomplete walk regardless of cause.
+    fn all(&self) -> Vec<String> {
+        self.errors.iter().chain(self.unverified.iter()).cloned().collect()
+    }
+}
+
 fn collect_checkpoint_blocks_split(
     dev: &BlockDevice,
     sb: &Superblock,
     out: &mut HashSet<BlockAddress>,
     mut container_out: Option<&mut HashSet<BlockAddress>>,
-) -> Vec<String> {
+) -> RetainedUnwalked {
     let mut unwalked: Vec<String> = Vec::new();
+    let mut unverified: Vec<String> = Vec::new();
     macro_rules! container {
         ($nodes:expr) => {
             if let Some(c) = container_out.as_deref_mut() { c.extend($nodes.iter().copied()); }
@@ -564,20 +607,69 @@ fn collect_checkpoint_blocks_split(
         // them on the default slot then reports intact nodes as checksum
         // failures, and this whole generation as unwalkable. The owner is
         // findable: the record whose omap_root is this exact address, in
-        // THIS checkpoint's catalog. No match keeps the default, which is
-        // every pre-mixed image unchanged.
-        let legacy_key = (|| {
-            if sb.volume_catalog_root == 0 { return crate::block::KEY_VOLUME_DEFAULT }
+        // THIS checkpoint's catalog.
+        let owner = if sb.volume_catalog_root != 0 {
             let cont = crate::fuse_fs::load_container_omap(sb);
             let catalog = crate::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
-            match catalog.list(dev, &cont) {
-                Ok(vols) => vols.iter()
-                    .find(|r| r.omap_root == sb.omap_root)
-                    .map(|r| r.key_slot())
-                    .unwrap_or(crate::block::KEY_VOLUME_DEFAULT),
-                Err(_) => crate::block::KEY_VOLUME_DEFAULT,
+            catalog.list(dev, &cont).ok()
+                .and_then(|vols| vols.into_iter().find(|r| r.omap_root == sb.omap_root))
+        } else {
+            None
+        };
+
+        // In a multi-volume container the legacy mirror is a shadow, not an
+        // authority: every volume's own retained trees are walked through the
+        // catalog above, and this mirror only re-walks whichever volume last
+        // committed. Two of its failures are the ABSENCE OF A KEY, not damage,
+        // and reporting them as corruption is the wrong-key-decrypt bug the
+        // per-volume walk already guards against:
+        //   (a) the mirror's owner is a v2 volume-wide volume whose VEK is not
+        //       on slot 1 — this fsck session unlocked a different sibling, so
+        //       reading its nodes yields AES noise. Checked by receipt (the
+        //       keybag's vek_id names the key without unwrapping it), exactly
+        //       as the current-checkpoint walk does.
+        //   (b) no current volume owns this omap_root — the mirrored volume was
+        //       deleted, so the mirror dangles at freed blocks.
+        // Both leave the retained set short, so `reachable_incomplete` is set
+        // by the caller either way and orphan freeing stays suspended; the
+        // only thing decided here is unverified (a warning) versus a corruption
+        // Error on a healthy image. A legacy single-volume image (no catalog)
+        // keeps the old authoritative behaviour: a failure there is real.
+        let skip: Option<String> = if sb.volume_catalog_root != 0 {
+            match &owner {
+                None => Some(format!(
+                    "retained legacy mirror at {} belongs to no current volume \
+                     (deleted); its blocks are unverifiable without its key",
+                    sb.omap_root)),
+                Some(r) if r.is_volume_wide_encrypted()
+                    && r.encryption_mode >= 3
+                    && r.keybag_block != 0 =>
+                {
+                    let held = crate::fuse_fs::read_volume_keybag(
+                            dev, r.keybag_block, r.vkb_mirror)
+                        .ok()
+                        .and_then(|vkb| dev.find_volume_key(
+                            &vkb.volume_uuid, &vkb.vek_id));
+                    if held != Some(crate::block::KEY_VOLUME_DEFAULT) {
+                        Some(format!(
+                            "retained trees of volume '{}' — its key is not \
+                             installed in this session", r.name))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             }
-        })();
+        } else {
+            None
+        };
+
+        if let Some(reason) = skip {
+            unverified.push(reason);
+        } else {
+        let legacy_key = owner.as_ref()
+            .map(|r| r.key_slot())
+            .unwrap_or(crate::block::KEY_VOLUME_DEFAULT);
         let omap_tree = BTree::with_root(sb.omap_root).keyed(legacy_key);
         let mut nodes: Vec<BlockAddress> = Vec::new();
         match omap_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())) {
@@ -613,8 +705,9 @@ fn collect_checkpoint_blocks_split(
             }
             out.extend(nodes);
         }
+        }
     }
-    unwalked
+    RetainedUnwalked { errors: unwalked, unverified }
 }
 
 /// `retained` is the previous checkpoint the allocator deliberately keeps
@@ -631,6 +724,12 @@ pub(crate) fn fsck_inner_with_retained(
     // orphan direction of the bitmap check: their blocks never entered the
     // reachable set, so "used but unreachable" stops meaning anything.
     let mut unverified_volumes: u32 = 0;
+    // Volume ids whose key is not installed on slot 1 (encrypted siblings the
+    // session did not unlock). A snapshot froze its parent's trees on its
+    // parent's slot, so a snapshot of one of these reads as AES noise too —
+    // the snapshot walk skips it as unverified rather than branding the image
+    // corrupt, the same receipt the per-volume walk applied.
+    let mut locked_volume_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // Same meaning for walks outside the per-volume machinery (the retained
     // generation, the container omap, the legacy volume omap): a walk that
     // failed leaves `reachable` short, and "used but unreachable" stops
@@ -677,14 +776,29 @@ pub(crate) fn fsck_inner_with_retained(
             collect_checkpoint_blocks_split(dev, prev, &mut prev_blocks, Some(&mut prev_container));
         // A retained generation that could not be walked in full contributes
         // a short reachable set, and every block it still holds reads as an
-        // orphan — the exact set --repair then frees. Name the failure; the
-        // finding's category is one the repair gate refuses on, and the flag
+        // orphan — the exact set --repair then frees. Either way the flag
         // suppresses the orphan direction of the bitmap check, whose premise
-        // (reachable is complete) no longer holds.
-        if !unwalked.is_empty() {
+        // (reachable is complete) no longer holds, so no live block is freed.
+        //
+        // But WHY the walk fell short decides the verdict. A genuine failure
+        // over cleartext structures is corruption (Error). A retained volume
+        // encrypted with a key this session did not install — or one deleted
+        // out from under a dangling legacy mirror — is UNVERIFIED, not damaged:
+        // an offline fsck with the wrong sibling's passphrase (or none) used to
+        // brand a perfectly healthy multi-vault image ERRORS DETECTED, exit 1,
+        // with `--repair` then refusing forever and no passphrase able to clear
+        // it. That is a warning, and the image is clean.
+        if !unwalked.errors.is_empty() {
             report.add(Severity::Error, "retained", format!(
                 "retained checkpoint could not be walked in full ({}); the blocks \
-                 it holds cannot be told from orphans", unwalked.join("; ")));
+                 it holds cannot be told from orphans", unwalked.errors.join("; ")));
+            reachable_incomplete = true;
+        }
+        if !unwalked.unverified.is_empty() {
+            report.add(Severity::Warning, "unverified", format!(
+                "retained checkpoint partially unverified ({}); orphan detection \
+                 stays suspended, but this is a missing key, not damage",
+                unwalked.unverified.join("; ")));
             reachable_incomplete = true;
         }
         // Retention is best-effort: a one-shot CLI command commits with the
@@ -882,6 +996,7 @@ pub(crate) fn fsck_inner_with_retained(
                             reachable: HashSet::new(),
                             has_omap: false,
                             name: vol_rec.name.clone(),
+                            volume_id: vol_rec.volume_id,
                             walked: true,
                             locked: false,
                         };
@@ -994,6 +1109,7 @@ pub(crate) fn fsck_inner_with_retained(
                     report.has_omap = report.has_omap || vr.has_omap;
                     if !vr.walked {
                         if vr.locked {
+                            locked_volume_ids.insert(vr.volume_id);
                             report.add(Severity::Warning, "unverified", format!(
                                 "volume '{}' is encrypted and no key for it was \
                                  supplied; skipped (unverified) — orphan detection \
@@ -1119,8 +1235,15 @@ pub(crate) fn fsck_inner_with_retained(
     if sb.snapshot_catalog_root != 0
         && sb.snapshot_catalog_root != BLOCK_ADDR_INVALID
     {
-        check_snapshot_catalog(dev, sb, &container_omap, &mut report, &mut computed_refs, &mut reachable,
-            &mut container_nodes, &known_volume_ids);
+        let snap_unverified = check_snapshot_catalog(
+            dev, sb, &container_omap, &mut report, &mut computed_refs, &mut reachable,
+            &mut container_nodes, &known_volume_ids, &locked_volume_ids);
+        if snap_unverified {
+            // A snapshot skipped or unwalkable for a missing key leaves
+            // reachable short, the same as the volume it froze; keep the
+            // orphan direction suspended so --repair frees nothing it holds.
+            reachable_incomplete = true;
+        }
     }
 
     // Every block is either container metadata, stored in the clear, or volume
@@ -1145,6 +1268,11 @@ pub(crate) fn fsck_inner_with_retained(
     );
     report.merge(refcount_report);
     report.merge(bitmap_report);
+    // The same condition that suspended the orphan direction above, recorded
+    // so `--repair` refuses on it directly rather than inferring it from
+    // finding severity — a key-absent volume is a warning but leaves the
+    // reachable set exactly as short as a corrupt one.
+    report.reachable_incomplete = unverified_volumes > 0 || reachable_incomplete;
 
     // Fragmentation summary (informational).
     if report.fragmented_file_count > 0 {
@@ -2161,9 +2289,15 @@ fn check_snapshot_catalog(
     reachable: &mut HashSet<BlockAddress>,
     container_nodes: &mut HashSet<BlockAddress>,
     known_volume_ids: &HashMap<u64, crate::block::KeyId>,
-) {
+    locked_volume_ids: &HashSet<u64>,
+) -> bool {
     use crate::snapshot::SnapshotRecord;
     use crate::inode::{Inode, InodeType, collect_overflow_blocks};
+
+    // Set when a snapshot could not be verified for want of a key — its parent
+    // volume is locked or gone. The caller suspends orphan detection, the same
+    // as for a locked volume: the snapshot's blocks never entered `reachable`.
+    let mut any_unverified = false;
 
     // Through the catalog, so this walk reads it in the class the catalog
     // declares — and tolerates an older image that holds it in the other one.
@@ -2185,7 +2319,7 @@ fn check_snapshot_catalog(
     if let Err(e) = walk_result {
         report.add(Severity::Error, "snapshot",
             format!("snapshot catalog tree walk failed: {}", e));
-        return;
+        return any_unverified;
     }
     for addr in &cat_nodes {
         reachable.insert(*addr);
@@ -2215,6 +2349,22 @@ fn check_snapshot_catalog(
             continue;
         }
 
+        // A snapshot froze its parent volume's trees on the parent's slot. If
+        // that parent is an encrypted sibling whose key this session did not
+        // install, the snapshot reads as AES noise for the same reason the
+        // volume did — a missing key, not damage. The per-volume walk already
+        // named the volume unverified and suspended orphan detection; walking
+        // its snapshot anyway would re-report the identical wrong-key decrypt
+        // as fletcher64 corruption and flip a healthy image to ERRORS. Skip it
+        // with the same warning instead.
+        if locked_volume_ids.contains(&rec.volume_id) {
+            any_unverified = true;
+            report.add(Severity::Warning, "unverified", format!(
+                "snapshot '{}' froze volume {}, whose key is not installed; \
+                 skipped (unverified)", rec.name, rec.volume_id));
+            continue;
+        }
+
         // A snapshot's trees froze its parent volume's, so they live on the
         // parent's slot. Reading a plaintext volume's auto-snapshot through
         // an encrypted sibling's key reported every one of its nodes as a
@@ -2222,6 +2372,20 @@ fn check_snapshot_catalog(
         // refcount comparison then flagged the whole image.
         let snap_key = known_volume_ids.get(&rec.volume_id).copied()
             .unwrap_or(crate::block::KEY_VOLUME_DEFAULT);
+
+        // If the parent volume is GONE (deleted out from under the snapshot),
+        // its key is unknowable. A plaintext orphan still walks on the default
+        // slot and is counted; but if the walk FAILS we cannot tell a missing
+        // key from real damage, and asserting corruption on data we cannot
+        // prove we are reading is the wrong-key-decrypt bug again. Such a
+        // failure is unverified, not an Error. A known, keyed parent keeps the
+        // Error severity — there a fletcher64 mismatch is genuine corruption.
+        let parent_key_unknown = !known_volume_ids.contains_key(&rec.volume_id);
+        let (snap_sev, snap_cat) = if parent_key_unknown {
+            (Severity::Warning, "unverified")
+        } else {
+            (Severity::Error, "snapshot")
+        };
 
         // Walk snapshot's omap B-tree
         let snap_omap_tree = BTree::with_root(rec.omap_root).keyed(snap_key);
@@ -2234,7 +2398,8 @@ fn check_snapshot_catalog(
                 }
             }
             Err(e) => {
-                report.add(Severity::Error, "snapshot",
+                if parent_key_unknown { any_unverified = true; }
+                report.add(snap_sev, snap_cat,
                     format!("snapshot '{}': omap tree walk failed: {}", rec.name, e));
                 continue;
             }
@@ -2250,7 +2415,8 @@ fn check_snapshot_catalog(
             snap_phys.push(phys);
             true
         }) {
-            report.add(Severity::Error, "snapshot", format!(
+            if parent_key_unknown { any_unverified = true; }
+            report.add(snap_sev, snap_cat, format!(
                 "snapshot '{}' omap entry walk failed, so the blocks it maps \
                  cannot be counted: {}", rec.name, e));
         }
@@ -2304,7 +2470,8 @@ fn check_snapshot_catalog(
                 Ok(())
             });
             if let Err(e) = snap_inode_walk {
-                report.add(Severity::Error, "snapshot", format!(
+                if parent_key_unknown { any_unverified = true; }
+                report.add(snap_sev, snap_cat, format!(
                     "snapshot '{}' inode tree walk failed, so the blocks it holds \
                      cannot be counted: {}", rec.name, e));
             }
@@ -2324,7 +2491,8 @@ fn check_snapshot_catalog(
                 let dir_tree = BTree::with_root(dir_root).keyed(snap_key);
                 let mut dir_nodes: Vec<BlockAddress> = Vec::new();
                 if let Err(e) = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(())) {
-                    report.add(Severity::Error, "snapshot", format!(
+                    if parent_key_unknown { any_unverified = true; }
+                    report.add(snap_sev, snap_cat, format!(
                         "snapshot '{}' directory tree at {} could not be walked, so \
                          the blocks it holds cannot be counted: {}", rec.name, dir_root, e));
                 }
@@ -2338,7 +2506,8 @@ fn check_snapshot_catalog(
                 let xattr_tree = BTree::with_root(xattr_root).keyed(snap_key);
                 let mut xattr_nodes: Vec<BlockAddress> = Vec::new();
                 if let Err(e) = xattr_tree.walk_all_with_omap(dev, &snap_omap, &mut xattr_nodes, |_k, _v| Ok(())) {
-                    report.add(Severity::Error, "snapshot", format!(
+                    if parent_key_unknown { any_unverified = true; }
+                    report.add(snap_sev, snap_cat, format!(
                         "snapshot '{}' xattr tree at {} could not be walked, so \
                          the blocks it holds cannot be counted: {}", rec.name, xattr_root, e));
                 }
@@ -2366,6 +2535,7 @@ fn check_snapshot_catalog(
             }
         }
     }
+    any_unverified
 }
 
 // ── Scrub ───────────────────────────────────────────────────────────
@@ -3216,6 +3386,21 @@ pub fn fsck_repair(
         ..Default::default()
     };
 
+    // Incompleteness is checked BEFORE cleanliness. A walk that fell short —
+    // a volume, snapshot or retained generation whose key was not installed —
+    // produces no Error findings, so the report reads "clean", but the
+    // reachable set is short and any freeing would be blind. Returning "clean,
+    // nothing to do" there would be a verdict about half the image; refuse so
+    // the operator supplies the missing key (or repairs per volume) instead.
+    if repair_report.initial_report.reachable_incomplete {
+        return Err(
+            "refusing to repair: the reachable set is incomplete (a volume, \
+             snapshot or retained generation could not be walked in full — most \
+             often a missing key), so anything freed as an orphan may be live. \
+             Supply every volume's passphrase, or recover from a checkpoint."
+            .to_string());
+    }
+
     // If already clean, nothing to repair.
     if repair_report.initial_report.is_clean() {
         repair_report.post_repair_clean = true;
@@ -3230,6 +3415,10 @@ pub fn fsck_repair(
     // The failure this closes is not hypothetical in shape: an unreadable
     // snapshot catalog used to contribute nothing and take every block its
     // snapshots held down with it.
+    // Error-level walk failures (real corruption) that also leave the set
+    // short. The key-absent case is already handled above by
+    // `reachable_incomplete`; this catches genuine damage that reports as an
+    // Error without necessarily setting that flag.
     let incomplete: Vec<&str> = repair_report.initial_report.findings.iter()
         .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
         .filter(|f| matches!(f.category,
