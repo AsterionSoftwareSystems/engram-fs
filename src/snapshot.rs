@@ -595,6 +595,56 @@ pub fn snapshot_delete(
     container_omap: &mut ObjectMap,
     name: &str,
 ) -> Result<SnapshotDeleteReport, SnapshotError> {
+    // The default slot. Correct for a plaintext volume (no key installed, so
+    // every read is plaintext) and for the mount's own auto-pruning, which
+    // holds the volume unlocked on slot 1. A snapshot of an encrypted volume
+    // whose key is NOT on slot 1 must use `snapshot_delete_keyed`.
+    snapshot_delete_keyed(dev, alloc, catalog, container_omap, name,
+        crate::block::KEY_VOLUME_DEFAULT)
+}
+
+/// Whether a snapshot's frozen trees decrypt under `key` — i.e. whether it
+/// really belongs to the volume that owns that key.
+///
+/// `volume_id` is reused (`next_volume_id` is max-live + 1) and a
+/// `SnapshotRecord` carries no `volume_uuid`, so a snapshot record left orphaned
+/// by an older `volume_delete` that did not cascade can share the numeric id of
+/// a later, unrelated volume. Its trees are ciphertext under the ORIGINAL
+/// volume's key, so a walk under the new volume's key fails the btree checksum.
+/// A caller sweeping snapshots by id uses this to tell "mine" from "a stranger
+/// that recycled my id": a genuine snapshot's omap root walks clean under the
+/// key; the stranger's does not. Plaintext volumes have no key, so every read
+/// is plaintext and this is trivially true — which is correct, a same-id
+/// plaintext orphan is safe to reclaim.
+pub fn snapshot_decrypts_under(
+    dev: &BlockDevice,
+    record: &SnapshotRecord,
+    key: crate::block::KeyId,
+) -> bool {
+    if record.omap_root == 0 || record.omap_root == BLOCK_ADDR_INVALID {
+        return true;
+    }
+    let omap_tree = BTree::with_root(record.omap_root).keyed(key);
+    let mut nodes: Vec<BlockAddress> = Vec::new();
+    omap_tree.walk_all(dev, &mut nodes, |_k, _v| Ok(())).is_ok()
+}
+
+/// [`snapshot_delete`] on the parent volume's key slot.
+///
+/// Freeing a snapshot's blocks means walking its frozen trees to find them,
+/// and on an encrypted volume those trees are ciphertext under the volume's
+/// key. Reading them on the wrong slot does not just fail — it can decrypt to
+/// plausible garbage and hand `unref_block` addresses that belong to something
+/// else. The key is the caller's to supply because only it knows which volume
+/// this snapshot froze and which slot that volume was unlocked onto.
+pub fn snapshot_delete_keyed(
+    dev: &BlockDevice,
+    alloc: &mut Allocator,
+    catalog: &mut SnapshotCatalog,
+    container_omap: &mut ObjectMap,
+    name: &str,
+    key: crate::block::KeyId,
+) -> Result<SnapshotDeleteReport, SnapshotError> {
     // The one chokepoint. Every delete path — the CLI, engramctl, and the
     // mount's own auto-pruning — comes through here, so the check belongs here
     // rather than in each caller, where the next caller would forget it.
@@ -616,11 +666,8 @@ pub fn snapshot_delete(
         return Ok(report);
     }
 
-    // Reconstruct the frozen omap for walking the snapshot's trees
-    let snap_omap = ObjectMap::with_root(omap_root, record.next_oid);
-
-    // Collect all blocks referenced by this snapshot
-    let blocks = collect_all_referenced_blocks(dev, &snap_omap, &record)?;
+    // Collect all blocks referenced by this snapshot, on the parent's key.
+    let blocks = collect_all_referenced_blocks(dev, &record, key)?;
 
     // Unref omap tree nodes
     for addr in &blocks.omap_nodes {
@@ -676,8 +723,10 @@ pub fn snapshot_exclusive_space(
         return Ok((0, 0));
     }
 
-    let snap_omap = ObjectMap::with_root(omap_root, record.next_oid);
-    let blocks = collect_all_referenced_blocks(dev, &snap_omap, &record)?;
+    // Exclusive-space accounting keeps the historical default slot; a keyed
+    // variant would follow the same pattern as `snapshot_delete_keyed` if a
+    // caller ever needs the cost of an encrypted snapshot off the mount path.
+    let blocks = collect_all_referenced_blocks(dev, &record, crate::block::KEY_VOLUME_DEFAULT)?;
 
     let mut exclusive = 0u64;
     for addr in blocks.all_addrs() {
@@ -710,10 +759,18 @@ impl ReferencedBlocks {
 }
 
 /// Collect all blocks referenced by a snapshot's frozen state.
+///
+/// `key` is the slot the snapshot's parent volume lives on. A snapshot froze
+/// its parent's trees, so on an encrypted volume every node here is ciphertext
+/// under that key; reading them on the default slot returns AES noise, and the
+/// walk then either fails outright or — worse — silently collects garbage
+/// addresses to unref. Threaded explicitly rather than assumed from the
+/// ambient ring: "which key" is a property of the volume, never of where the
+/// caller happened to install one.
 fn collect_all_referenced_blocks(
     dev: &BlockDevice,
-    snap_omap: &ObjectMap,
     record: &SnapshotRecord,
+    key: crate::block::KeyId,
 ) -> Result<ReferencedBlocks, SnapshotError> {
     let mut blocks = ReferencedBlocks {
         omap_nodes: Vec::new(),
@@ -721,19 +778,21 @@ fn collect_all_referenced_blocks(
         data_blocks: Vec::new(),
     };
 
+    let snap_omap = ObjectMap::with_root(record.omap_root, record.next_oid).keyed(key);
+
     // Omap B-tree nodes
-    let omap_tree = BTree::with_root(record.omap_root);
+    let omap_tree = BTree::with_root(record.omap_root).keyed(key);
     omap_tree.walk_all(dev, &mut blocks.omap_nodes, |_k, _v| Ok(()))?;
 
     // Inode tree: walk_all_with_omap collects physical node addresses
     // (same blocks that omap entries map to) — no separate omap entry walk needed.
     if record.volume_root != BLOCK_ADDR_INVALID {
-        let inode_tree = BTree::with_root(record.volume_root);
+        let inode_tree = BTree::with_root(record.volume_root).keyed(key);
         let mut dir_roots: Vec<BlockAddress> = Vec::new();
         let mut xattr_roots: Vec<BlockAddress> = Vec::new();
         let mut overflow_addrs: Vec<BlockAddress> = Vec::new();
 
-        inode_tree.walk_all_with_omap(dev, snap_omap, &mut blocks.omap_phys, |_key, value| {
+        inode_tree.walk_all_with_omap(dev, &snap_omap, &mut blocks.omap_phys, |_key, value| {
             if let Ok((inode, ov_addr)) = Inode::from_bytes_ext(value) {
                 match inode.inode_type {
                     InodeType::File | InodeType::Symlink => {
@@ -766,24 +825,24 @@ fn collect_all_referenced_blocks(
 
         // Directory B-tree nodes
         for dir_root in dir_roots {
-            let dir_tree = BTree::with_root(dir_root);
+            let dir_tree = BTree::with_root(dir_root).keyed(key);
             let mut dir_node_blocks: Vec<BlockAddress> = Vec::new();
-            dir_tree.walk_all_with_omap(dev, snap_omap, &mut dir_node_blocks, |_k, _v| Ok(()))?;
+            dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_node_blocks, |_k, _v| Ok(()))?;
             blocks.data_blocks.extend(dir_node_blocks);
         }
 
         // Xattr B-tree nodes
         for xattr_root in xattr_roots {
-            let xattr_tree = BTree::with_root(xattr_root);
+            let xattr_tree = BTree::with_root(xattr_root).keyed(key);
             let mut xattr_node_blocks: Vec<BlockAddress> = Vec::new();
-            xattr_tree.walk_all_with_omap(dev, snap_omap, &mut xattr_node_blocks, |_k, _v| Ok(()))?;
+            xattr_tree.walk_all_with_omap(dev, &snap_omap, &mut xattr_node_blocks, |_k, _v| Ok(()))?;
             blocks.data_blocks.extend(xattr_node_blocks);
         }
 
-        // Overflow chains — slot 1, same reach and same ceiling as the walk
-        // in `ref_all_blocks` above.
+        // Overflow chains — the parent volume's key, same reach and same
+        // ceiling as the walk in `ref_all_blocks` above.
         for ov_addr in overflow_addrs {
-            if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
+            if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, key) {
                 blocks.data_blocks.extend(chain_blocks);
                 for ext in extents {
                     if ext.is_hole() { continue; }

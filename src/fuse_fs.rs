@@ -38,7 +38,7 @@ use crate::clone::{clone_blocks_to_existing_with_omap, clone_range_with_omap, re
 use crate::inode::{Inode, InodeId, InodeType};
 use crate::integrity::IntegrityState;
 use crate::omap::ObjectMap;
-use crate::snapshot::{SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_open};
+use crate::snapshot::{SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_delete_keyed, snapshot_open};
 use crate::superblock::Superblock;
 use crate::volume::{Volume, VolumeCatalog, VolumeError, VolumeRecord};
 
@@ -4576,6 +4576,65 @@ pub fn volume_delete(
             "volume '{}' is not empty ({} entries in root directory)",
             name, entries.len(),
         ));
+    }
+
+    // Take the volume's snapshots with it, in the SAME transaction as the
+    // volume. Mounting auto-creates snapshots (auto-*, unmount-*), so a volume
+    // that was ever mounted carries history that holds blocks; leaving those
+    // records behind orphans them in the catalog, pointing at a volume that no
+    // longer exists. For a plaintext volume that is only untidy — fsck warns
+    // and the refcounts still hold the blocks. For an encrypted one it is a
+    // trap: this delete frees the volume's keybag pair below, so an orphaned
+    // snapshot's key is GONE and it becomes permanently unverifiable AND
+    // undeletable, since nothing can walk its ciphertext to free its blocks.
+    // They go now, while the volume's key is still installed on `vol_key`.
+    //
+    // A LOCKED snapshot is never swept silently — the lock means "do not delete
+    // without deciding", the same contract the mount's auto-pruning and the CLI
+    // honour. Refuse and name it; nothing has been written yet, so the image is
+    // untouched.
+    if sb.snapshot_catalog_root != 0 {
+        let mut snap_catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+        let mine: Vec<_> = snap_catalog.list(&dev, &container_omap)
+            .map_err(|e| format!("list snapshots: {}", e))?
+            .into_iter()
+            .filter(|s| s.volume_id == record.volume_id)
+            .collect();
+        if let Some(locked) = mine.iter().find(|s| s.locked != 0) {
+            return Err(format!(
+                "volume '{}' has a locked snapshot '{}'; unlock it first with \
+                 `engram-fs snapshot unlock {}`, then retry the delete",
+                name, locked.name, locked.name));
+        }
+        for snap in &mine {
+            // The filter above matched by numeric volume_id, which is reused
+            // (max-live + 1) and carries no uuid on the record. A snapshot left
+            // orphaned by an OLDER `volume_delete` — one that froze a since-
+            // deleted volume whose keybag is gone — can share this id. Its trees
+            // are ciphertext under that dead key; walking them under `vol_key`
+            // would fail the btree checksum and abort the whole delete, leaving
+            // a healthy empty volume permanently undeletable. So confirm each
+            // one actually decrypts under this volume's key before touching it.
+            // A stranger is left exactly as it was (already orphaned, already
+            // unfixable — its key died with its volume); it is not ours to free.
+            if !crate::snapshot::snapshot_decrypts_under(&dev, snap, vol_key) {
+                eprintln!("volume delete: snapshot '{}' shares volume '{}'s id but \
+                           does not decrypt under its key — a stale orphan of a \
+                           reused id; left untouched.", snap.name, name);
+                continue;
+            }
+            // Keyed with the volume's slot: a snapshot froze this volume's
+            // trees, so on an encrypted volume its nodes are ciphertext under
+            // `vol_key`. All deletions land in the same in-memory allocator and
+            // container omap as the volume removal below, and nothing is durable
+            // until the one commit — so a failure here returns Err and leaves
+            // the image exactly as it was.
+            snapshot_delete_keyed(&dev, &mut alloc, &mut snap_catalog,
+                &mut container_omap, &snap.name, vol_key)
+                .map_err(|e| format!("delete snapshot '{}' of volume '{}': {}",
+                    snap.name, name, e))?;
+        }
+        sb.snapshot_catalog_root = snap_catalog.root();
     }
 
     // Volume is empty — free its inode tree nodes and omap nodes.

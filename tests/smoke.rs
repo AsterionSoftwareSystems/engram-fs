@@ -5206,3 +5206,298 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
     assert!(report.count(fsck::Severity::Error) + report.count(fsck::Severity::Critical) > 0,
         "corrupting the KEYED sibling's inode root must still be an Error:\n{}", report);
 }
+
+/// Deleting a volume takes its snapshots with it.
+///
+/// Mounting auto-creates snapshots, so a volume that was ever mounted carries
+/// history. `volume_delete` used to leave those records in the catalog naming a
+/// volume that no longer existed — untidy for a plaintext volume (fsck warned),
+/// a trap for an encrypted one (its key died with it, so the snapshot became
+/// permanently unverifiable AND undeletable). The delete now sweeps them in the
+/// same transaction, keyed with the volume's own slot.
+#[test]
+fn deleting_an_encrypted_volume_takes_its_snapshots() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_fs::snapshot::SnapshotCatalog;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cascade.img");
+    let path_str = path.to_str().unwrap();
+
+    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"pw")).unwrap();
+    let vault_id;
+
+    // Session on vault: write a file, snapshot it (the snapshot now holds real
+    // blocks), then remove the file so the volume is empty and deletable.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"pw").unwrap();
+        vault_id = record.volume_id;
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+
+        let mut omap = omap;
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x33u8; 12000]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "held.bin", f.id, InodeType::File).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
+        cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        // snapshot_create freezes from the legacy sb mirror.
+        sb.omap_root = vol.record.omap_root;
+        sb.volume_root = vol.record.inode_tree_root;
+        sb.next_oid = vol.record.next_oid;
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.used_blocks = vol.record.used_blocks;
+        let mut sc = if sb.snapshot_catalog_root != 0 {
+            SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else { SnapshotCatalog::new() };
+        engram_fs::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
+            &mut sc, &mut co, "vsnap", vault_id).unwrap();
+
+        // Now empty the volume: unlink the file and free its inode.
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "held.bin").unwrap();
+        vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, f.id).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.snapshot_catalog_root = sc.root();
+        sb.volume_catalog_root = cat.root();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        sb.omap_root = vol.record.omap_root;
+        sb.volume_root = vol.record.inode_tree_root;
+        sb.next_oid = vol.record.next_oid;
+        sb.next_inode_id = vol.record.next_inode_id;
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // The snapshot exists and belongs to the vault.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+        let all = sc.list(&dev, &co).unwrap();
+        assert!(all.iter().any(|s| s.name == "vsnap" && s.volume_id == vault_id),
+            "setup did not create the vault's snapshot");
+    }
+
+    // Delete the vault WITH its passphrase.
+    engram_fs::fuse_fs::volume_delete(path_str, "vault", Some(b"pw")).unwrap();
+
+    // The snapshot is gone, the vault is gone, and fsck is CLEAN with no
+    // "does not match any known volume" left behind.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+        let all = sc.list(&dev, &co).unwrap();
+        assert!(!all.iter().any(|s| s.volume_id == vault_id),
+            "the deleted vault's snapshots were orphaned in the catalog");
+
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        let report = fsck::fsck(&mut dev, &alloc, &sb);
+        assert_eq!(report.count(fsck::Severity::Error) + report.count(fsck::Severity::Critical), 0,
+            "fsck found errors after the cascade delete:\n{}", report);
+        assert!(!report.findings.iter().any(|f| f.message.contains("does not match any known volume")),
+            "an orphaned snapshot warning survived the cascade:\n{}", report);
+    }
+}
+
+/// A locked snapshot blocks the whole delete — atomically, naming the snapshot.
+#[test]
+fn volume_delete_refuses_a_locked_snapshot() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_fs::snapshot::{SnapshotCatalog, snapshot_set_lock};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("locked.img");
+    let path_str = path.to_str().unwrap();
+
+    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"pw")).unwrap();
+    let vault_id;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"pw").unwrap();
+        vault_id = record.volume_id;
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        sb.omap_root = record.omap_root;
+        sb.volume_root = record.inode_tree_root;
+        sb.next_oid = record.next_oid;
+        sb.next_inode_id = record.next_inode_id;
+        let _ = Volume::open_versioned(record, sb.sampling_factor);
+        let mut sc = if sb.snapshot_catalog_root != 0 {
+            SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else { SnapshotCatalog::new() };
+        engram_fs::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
+            &mut sc, &mut co, "keep", vault_id).unwrap();
+        snapshot_set_lock(&dev, &mut alloc, &mut sc, &mut co, "keep", true).unwrap();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.snapshot_catalog_root = sc.root();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    let err = engram_fs::fuse_fs::volume_delete(path_str, "vault", Some(b"pw")).unwrap_err();
+    assert!(err.contains("locked snapshot") && err.contains("keep"),
+        "delete must refuse and name the locked snapshot, got: {}", err);
+
+    // Atomic: the vault and its snapshot both survive, fsck CLEAN.
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let co = engram_fs::fuse_fs::load_container_omap(&sb);
+    let vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+    assert!(vc.lookup_by_name(&dev, &co, "vault").is_ok(), "the vault was deleted despite the refusal");
+    let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+    assert!(sc.list(&dev, &co).unwrap().iter().any(|s| s.name == "keep"),
+        "the locked snapshot was removed despite the refusal");
+}
+
+/// A stale orphaned snapshot that recycled a live volume's id must not brick
+/// that volume's deletion.
+///
+/// `volume_id` is reused (next = max_live + 1) and a snapshot record carries no
+/// volume_uuid. An older `volume_delete` that did not cascade left snapshots
+/// orphaned under a since-deleted volume's id and dead key. When a new volume
+/// recycles that id, the cascade's by-id filter matches the stranger too;
+/// walking it under the NEW key fails the btree checksum and — before the fix —
+/// aborted the whole delete, leaving a healthy empty volume permanently
+/// undeletable. The delete now confirms each candidate decrypts under the
+/// volume's own key and leaves the stranger untouched.
+#[test]
+fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_fs::snapshot::SnapshotCatalog;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("reused.img");
+    let path_str = path.to_str().unwrap();
+
+    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vaultA", 0, 0, Some(b"passA")).unwrap();
+    let orphan_id;
+
+    // Session: snapshot vaultA (frozen under VaultA's VEK), then remove vaultA
+    // from the VOLUME catalog but LEAVE its snapshot — exactly the state an
+    // older non-cascading delete left behind.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vaultA", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"passA").unwrap();
+        orphan_id = record.volume_id;
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        sb.omap_root = record.omap_root;
+        sb.volume_root = record.inode_tree_root;
+        sb.next_oid = record.next_oid;
+        sb.next_inode_id = record.next_inode_id;
+        let _ = Volume::open_versioned(record.clone(), sb.sampling_factor);
+        let mut sc = if sb.snapshot_catalog_root != 0 {
+            SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+        } else { SnapshotCatalog::new() };
+        engram_fs::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
+            &mut sc, &mut co, "orphan", orphan_id).unwrap();
+        // Drop vaultA from the volume catalog, freeing its id. The snapshot
+        // stays. (An old delete also freed the keybag; not needed here — vaultB
+        // gets a fresh VEK regardless, which is what makes the orphan foreign.)
+        let mut vc = VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.delete(&dev, &mut alloc, &mut co, orphan_id).unwrap();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.snapshot_catalog_root = sc.root();
+        sb.volume_catalog_root = vc.root();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // A new encrypted volume recycles the freed id.
+    engram_fs::fuse_fs::volume_create(path_str, "vaultB", 0, 0, Some(b"passB")).unwrap();
+    let vault_b_id = {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (r, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vaultB", false).unwrap();
+        r.volume_id
+    };
+    assert_eq!(vault_b_id, orphan_id, "test needs vaultB to recycle vaultA's id");
+
+    // The empty vaultB, with its correct passphrase, MUST delete — the stranger
+    // must not block it.
+    engram_fs::fuse_fs::volume_delete(path_str, "vaultB", Some(b"passB"))
+        .expect("a healthy empty volume was bricked by a stale same-id orphan");
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let co = engram_fs::fuse_fs::load_container_omap(&sb);
+    let vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+    assert!(vc.lookup_by_name(&dev, &co, "vaultB").is_err(), "vaultB was not deleted");
+    // The stranger is left exactly as it was — not swept under the wrong key.
+    let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
+    assert!(sc.list(&dev, &co).unwrap().iter().any(|s| s.name == "orphan"),
+        "the stale orphan was wrongly swept under vaultB's key");
+
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    if sb.cab_start != 0 && sb.cab_block_count > 0 {
+        alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+    }
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    let report = fsck::fsck(&mut dev, &alloc, &sb);
+    assert_eq!(report.count(fsck::Severity::Error) + report.count(fsck::Severity::Critical), 0,
+        "fsck errored after deleting vaultB past the orphan:\n{}", report);
+}
