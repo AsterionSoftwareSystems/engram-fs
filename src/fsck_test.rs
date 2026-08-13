@@ -683,6 +683,7 @@ fn scrub_state_serialize_roundtrip() {
         complete: false,
         started_ns: 1_700_000_000_000_000_000,
         last_checkpoint_ns: 1_700_000_001_000_000_000,
+        last_volume_id: 7,
     };
     let bytes = state.to_bytes();
     assert_eq!(bytes.len(), SCRUB_STATE_SIZE);
@@ -716,6 +717,7 @@ fn scrub_state_save_load() {
         complete: false,
         started_ns: 123456789,
         last_checkpoint_ns: 123456790,
+        last_volume_id: 3,
     };
     state.save(&sidecar).unwrap();
 
@@ -2801,4 +2803,51 @@ fn ckb_audit_an_unreadable_primary_reports_the_mirrors_condition() {
         "the message must say the mirror is gone too: {}",
         report2.findings[0].message);
     drop(dir);
+}
+
+/// A resumed scrub must not forget the keyed walk's unsampled I/O errors.
+///
+/// The keyless backbone recomputes recorded-checksum rot fresh every run, but a
+/// block with NO recorded checksum that will not read (a bad sector, an
+/// out-of-range extent) is detectable ONLY by the per-volume walk — and the
+/// walk skips already-verified inodes on resume. So that error count must ride
+/// the sidecar across the interrupt, or a scrub resumed past the bad inode
+/// reports CLEAN over rot a fresh scrub flags. This pins that: a resume state
+/// carrying `checksum_errors` (exactly what a periodic checkpoint persists) is
+/// added back to the verdict.
+#[test]
+fn resumed_scrub_preserves_the_keyed_walks_io_errors() {
+    let (_dir, mut dev, mut alloc) = setup(500);
+    reserve_meta(&mut alloc);
+
+    let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+    let f = vol.create_entry(&mut dev, &mut alloc, ROOT_INODE, "f.bin", InodeType::File).unwrap();
+    vol.write_at(&mut dev, &mut alloc, f.id, 0, &vec![0x11; BLOCK_SIZE]).unwrap();
+    alloc.flush(&mut dev).unwrap();
+
+    let mut sb = make_sb(500, vol.inode_tree_root());
+    sb.sampling_factor = 0; // empty checksum tree — the backbone is inert here
+
+    // A fresh scrub of this clean image is CLEAN.
+    let fresh = scrub_resumable(&mut dev, &sb, false, None, None);
+    assert!(fresh.is_clean(), "clean image must scrub clean:\n{}", fresh);
+
+    // Simulate the sidecar a periodic checkpoint writes after the fresh pass
+    // had found one unsampled I/O error and advanced past every inode. `last_
+    // inode_id` = u64::MAX skips the whole tree on resume, so the ONLY way the
+    // count can survive is the seed — not a re-scan.
+    let interrupted = ScrubState {
+        last_inode_id: u64::MAX,
+        last_volume_id: 1,
+        checksum_errors: 1,
+        affected_inodes: 1,
+        blocks_scanned: 1,
+        blocks_verified: 0,
+        complete: false,
+        ..Default::default()
+    };
+    let resumed = scrub_resumable(&mut dev, &sb, false, Some(interrupted), None);
+    assert_eq!(resumed.checksum_errors, 1,
+        "resume dropped the keyed walk's I/O error — false CLEAN over rot:\n{}", resumed);
+    assert!(!resumed.is_clean(), "verdict must stay ERRORS DETECTED across resume");
 }

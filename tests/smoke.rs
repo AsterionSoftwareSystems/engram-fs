@@ -488,6 +488,7 @@ fn smoke_g_resumable_scrub() {
         complete: false,
         started_ns: ScrubState::now_ns(),
         last_checkpoint_ns: 0,
+        last_volume_id: 1,
     };
     partial_state.save(&sidecar).unwrap();
 
@@ -5500,4 +5501,106 @@ fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
     let report = fsck::fsck(&mut dev, &alloc, &sb);
     assert_eq!(report.count(fsck::Severity::Error) + report.count(fsck::Severity::Critical), 0,
         "fsck errored after deleting vaultB past the orphan:\n{}", report);
+}
+
+/// Scrub detects rot in a volume whose key is NOT the one it walks.
+///
+/// The bug: `scrub_resumable` walked only the legacy single-volume superblock
+/// mirror, so on a mixed container a passphrase for one volume made scrub scan
+/// that volume and report CLEAN over another's rot — the integrity oracle
+/// blind to exactly the data it exists to guard. The keyless checksum-tree
+/// backbone now runs unconditionally: rot is detected across every volume with
+/// no key at all, and a per-volume keyed walk only attributes it on top.
+#[test]
+fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
+    use engram_fs::volume::{Volume, VolumeCatalog};
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("scrub-mixed.img");
+    let path_str = path.to_str().unwrap();
+
+    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
+
+    // Write a checksummed file into the encrypted vault. sampling_factor = 1
+    // records a checksum for every block; the checksum covers the STORED
+    // (ciphertext) bytes, which is what lets a keyless scrub verify it.
+    let data_addr;
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        sb.sampling_factor = 1;
+        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"vault-pass").unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+
+        let mut omap = omap;
+        let mut vol = Volume::open_versioned(record, 1); // sampling_factor = 1
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x6Cu8; 8192]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "secret.bin", f.id, InodeType::File).unwrap();
+        data_addr = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap().extents[0].start;
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
+        cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.volume_catalog_root = cat.root();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        assert_ne!(sb.checksum_tree_root, 0, "no checksums were recorded");
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        dev.sync().unwrap();
+    }
+
+    // Control: a fresh open with NO key scrubs clean (the checksum covers the
+    // ciphertext, so a keyless pass verifies it without decrypting).
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let report = fsck::scrub(&mut dev, &sb, true);
+        assert_eq!(report.checksum_errors, 0,
+            "clean mixed image must scrub clean without a key:\n{}", report);
+        assert!(report.blocks_checksummed > 0, "the vault's checksums were not seen");
+    }
+
+    // Corrupt the vault's data block on disk (ciphertext; the recorded checksum
+    // covers these very bytes).
+    {
+        use std::io::{Seek, SeekFrom, Write, Read};
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(data_addr * 4096)).unwrap();
+        let mut b = [0u8; 4096];
+        f.read_exact(&mut b).unwrap();
+        b[123] ^= 0xFF;
+        f.seek(SeekFrom::Start(data_addr * 4096)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Scrub with NO key installed — the legacy mirror names the PLAINTEXT root,
+    // so the old attributed-only walk never looked at the vault. The backbone
+    // must catch the rot regardless.
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let report = fsck::scrub(&mut dev, &sb, true);
+        assert!(report.checksum_errors >= 1,
+            "scrub reported CLEAN over real rot in an unwalked encrypted volume:\n{}", report);
+        assert!(!report.is_clean(), "verdict must be ERRORS DETECTED");
+    }
 }

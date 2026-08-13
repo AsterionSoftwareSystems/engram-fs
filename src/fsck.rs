@@ -2618,16 +2618,19 @@ impl std::fmt::Display for ScrubReport {
 
 // ── Scrub State (resumable) ─────────────────────────────────────────
 
-/// Serialized size of ScrubState (9 × u64 = 72 bytes).
-pub const SCRUB_STATE_SIZE: usize = 72;
+/// Serialized size of ScrubState (10 × u64 = 80 bytes).
+pub const SCRUB_STATE_SIZE: usize = 80;
 
 /// Persistent state for resumable scrub operations.
 ///
 /// Saved to a `<image>.scrub` sidecar file. Tracks the last verified
-/// inode ID so that a scrub can be resumed from where it left off.
+/// (volume, inode) so that a scrub across N volumes can be resumed from where
+/// it left off. A sidecar written by an older single-volume build is a
+/// different size and is rejected on load, which restarts the scrub — a scrub
+/// carries no durable data, so a restart costs time, never correctness.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScrubState {
-    /// Resume cursor: last fully verified inode ID.
+    /// Resume cursor: last fully verified inode ID within `last_volume_id`.
     pub last_inode_id: u64,
     /// Cumulative inodes verified so far.
     pub inodes_verified: u64,
@@ -2645,10 +2648,16 @@ pub struct ScrubState {
     pub started_ns: u64,
     /// Timestamp of last checkpoint save (nanos since epoch).
     pub last_checkpoint_ns: u64,
+    /// Resume cursor: the volume whose walk `last_inode_id` belongs to.
+    /// Volumes with a smaller id are already done; within this one, inodes up
+    /// to `last_inode_id` are done. 0 means "no volume cursor yet" — apply
+    /// `last_inode_id` to the first/only volume, which is how a single-volume
+    /// resume behaves.
+    pub last_volume_id: u64,
 }
 
 impl ScrubState {
-    /// Serialize to 72 bytes (little-endian).
+    /// Serialize to 80 bytes (little-endian).
     pub fn to_bytes(&self) -> [u8; SCRUB_STATE_SIZE] {
         let mut buf = [0u8; SCRUB_STATE_SIZE];
         buf[0..8].copy_from_slice(&self.last_inode_id.to_le_bytes());
@@ -2660,10 +2669,11 @@ impl ScrubState {
         buf[48..56].copy_from_slice(&(self.complete as u64).to_le_bytes());
         buf[56..64].copy_from_slice(&self.started_ns.to_le_bytes());
         buf[64..72].copy_from_slice(&self.last_checkpoint_ns.to_le_bytes());
+        buf[72..80].copy_from_slice(&self.last_volume_id.to_le_bytes());
         buf
     }
 
-    /// Deserialize from 72 bytes (little-endian).
+    /// Deserialize from 80 bytes (little-endian).
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
         if data.len() < SCRUB_STATE_SIZE {
             return Err(format!("ScrubState too short: {} bytes", data.len()));
@@ -2678,6 +2688,7 @@ impl ScrubState {
             complete: u64::from_le_bytes(data[48..56].try_into().unwrap()) != 0,
             started_ns: u64::from_le_bytes(data[56..64].try_into().unwrap()),
             last_checkpoint_ns: u64::from_le_bytes(data[64..72].try_into().unwrap()),
+            last_volume_id: u64::from_le_bytes(data[72..80].try_into().unwrap()),
         })
     }
 
@@ -2723,71 +2734,6 @@ pub fn scrub(
     scrub_resumable(dev, sb, full, None, None)
 }
 
-/// Resumable scrub — verify CRC32C checksums on data blocks.
-///
-/// If `state` is Some, resumes from where the previous scrub left off
-/// (skipping inodes with id <= state.last_inode_id).
-/// If `sidecar_path` is Some, saves progress every 1000 inodes.
-///
-/// Online-safe: on CRC32C mismatch, re-reads the block once. If the
-/// re-read passes, it's counted as a transient (not an error).
-/// Look up a block's recorded CRC32C in the out-of-band checksum tree.
-fn checksum_lookup(
-    dev: &BlockDevice,
-    tree: &BTree,
-    addr: BlockAddress,
-    report: &mut ScrubReport,
-) -> Option<u32> {
-    if tree.is_empty() {
-        return None;
-    }
-    match tree.search(dev, &addr.to_le_bytes()) {
-        Ok(Some(v)) if v.len() >= 4 => Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]])),
-        Ok(_) => None, // genuinely unsampled
-        Err(_) => {
-            // Corrupt tree: count it — swallowing this used to let a broken
-            // checksum tree pass every scrub as "clean".
-            report.checksum_lookup_errors += 1;
-            None
-        }
-    }
-}
-
-/// Read a data block and compare it with its recorded checksum, if it has one.
-/// Returns true when the block is bad (unreadable, or mismatching twice).
-fn scrub_data_block(
-    dev: &BlockDevice,
-    tree: &BTree,
-    addr: BlockAddress,
-    report: &mut ScrubReport,
-) -> bool {
-    // Raw, deliberately: the recorded checksum covers the bytes ON DISK —
-    // ciphertext for an encrypted volume — which is what lets an image be
-    // verified for rot without being unlockable. Reading through the
-    // volume-class path would decrypt first and compare plaintext against a
-    // ciphertext CRC, reporting every intact sampled block as corrupt.
-    let mut block = crate::block::zero_block();
-    if dev.read_block_stored(addr, &mut block).is_err() {
-        return true;
-    }
-    report.blocks_verified += 1;
-    let expected = match checksum_lookup(dev, tree, addr, report) {
-        Some(c) => c,
-        None => return false, // sampling: most blocks carry no checksum
-    };
-    report.blocks_checksummed += 1;
-    if crate::checksum::crc32c(&block) == expected {
-        return false;
-    }
-    // Re-read once: a transient glitch should not be reported as corruption.
-    let mut retry = crate::block::zero_block();
-    if dev.read_block_stored(addr, &mut retry).is_ok() && crate::checksum::crc32c(&retry) == expected {
-        report.transient_retries += 1;
-        return false;
-    }
-    true
-}
-
 /// Verify every recorded data checksum against the raw bytes on disk, with
 /// no credential and no tree walk beyond the checksum tree itself.
 ///
@@ -2797,8 +2743,41 @@ fn scrub_data_block(
 /// owns a corrupt block takes the volume\'s own trees and therefore its key.
 pub fn scrub_recorded_checksums(dev: &BlockDevice, sb: &Superblock) -> ScrubReport {
     let mut report = ScrubReport::default();
+    scrub_checksum_tree(dev, sb, &mut report, true);
+    report
+}
+
+/// The keyless completeness backbone: verify EVERY recorded data checksum
+/// against the raw bytes on disk, across every volume, with no key.
+///
+/// This is the authority for the scrub verdict's `checksum_errors`. The
+/// checksum tree is container metadata keyed by physical block address, and its
+/// entries cover the STORED bytes — ciphertext for an encrypted volume — so rot
+/// is detectable with no credential and regardless of which volume owns the
+/// block. A keyed per-volume walk can only ADD attribution and deep checks on
+/// top; it must never be the sole detector, or a locked or non-mirror volume's
+/// rot goes unseen (the bug this closes: scrub-with-a-passphrase walked one
+/// volume and reported CLEAN over another's rot).
+///
+/// `own_scan_counters` controls the informational block counters: standalone
+/// (the keyless CLI path) it sets blocks_scanned/blocks_verified so the report
+/// reflects what it read; as the backbone inside `scrub_resumable` it does NOT,
+/// because the per-volume walk there owns those counters and would otherwise
+/// double-count the blocks it also reads. Either way this owns
+/// `checksum_errors`, `blocks_checksummed` and `transient_retries` — the
+/// per-volume walk never touches them, so there is no double-counting of rot.
+///
+/// Returns the set of block addresses that FAILED, so the keyed walk can
+/// attribute each to the inode that holds it.
+fn scrub_checksum_tree(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    report: &mut ScrubReport,
+    own_scan_counters: bool,
+) -> std::collections::HashSet<BlockAddress> {
+    let mut bad: std::collections::HashSet<BlockAddress> = std::collections::HashSet::new();
     if sb.checksum_tree_root == 0 || sb.checksum_tree_root == BLOCK_ADDR_INVALID {
-        return report;
+        return bad;
     }
     let tree = BTree::with_root(sb.checksum_tree_root).plain();
     let mut nodes: Vec<BlockAddress> = Vec::new();
@@ -2809,9 +2788,12 @@ pub fn scrub_recorded_checksums(dev: &BlockDevice, sb: &Superblock) -> ScrubRepo
         let mut block = crate::block::zero_block();
         if dev.read_block_stored(addr, &mut block).is_err() {
             report.checksum_errors += 1;
+            bad.insert(addr);
             return Ok(());
         }
-        report.blocks_verified += 1;
+        if own_scan_counters {
+            report.blocks_verified += 1;
+        }
         report.blocks_checksummed += 1;
         if crate::checksum::crc32c(&block) != expected {
             let mut retry = crate::block::zero_block();
@@ -2821,15 +2803,57 @@ pub fn scrub_recorded_checksums(dev: &BlockDevice, sb: &Superblock) -> ScrubRepo
                 report.transient_retries += 1;
             } else {
                 report.checksum_errors += 1;
+                bad.insert(addr);
             }
         }
-        report.blocks_scanned += 1;
+        if own_scan_counters {
+            report.blocks_scanned += 1;
+        }
         Ok(())
     });
     if walk.is_err() {
+        // A checksum tree we cannot walk is one recorded-vs-stored comparison we
+        // cannot make — count it rather than silently pass every scrub.
         report.checksum_errors += 1;
     }
-    report
+    bad
+}
+
+/// Read one data block for readability + attribution.
+///
+/// The keyless backbone (`scrub_checksum_tree`) owns rot DETECTION and has
+/// already verified every block that carries a recorded checksum. This owns the
+/// informational `blocks_scanned`/`blocks_verified` counters and attributes a
+/// known-bad block to the inode that holds it. Returns true when this block
+/// makes its inode "affected".
+///
+/// A block that the backbone flagged (`bad`) is attributed without re-counting
+/// the error. A block with NO recorded checksum that fails to read is an
+/// unsampled I/O failure the backbone could not have seen — it is counted here,
+/// since nothing else will.
+fn scrub_attribute_block(
+    dev: &BlockDevice,
+    addr: BlockAddress,
+    bad: &std::collections::HashSet<BlockAddress>,
+    report: &mut ScrubReport,
+    attributed_errors: &mut u64,
+) -> bool {
+    report.blocks_scanned += 1;
+    let mut block = crate::block::zero_block();
+    if dev.read_block_stored(addr, &mut block).is_err() {
+        // An unsampled block with no recorded checksum that will not read is an
+        // I/O failure ONLY this keyed walk can see — the backbone never touches
+        // it. It is counted here AND tallied into the resumable accumulator, so
+        // an interrupt-then-resume past this inode does not silently drop it and
+        // report CLEAN over a bad sector the fresh pass flagged.
+        if !bad.contains(&addr) {
+            report.checksum_errors += 1;
+            *attributed_errors += 1;
+        }
+        return true;
+    }
+    report.blocks_verified += 1;
+    bad.contains(&addr)
 }
 
 pub fn scrub_resumable(
@@ -2843,242 +2867,314 @@ pub fn scrub_resumable(
 
     let mut report = ScrubReport::default();
 
-    // Out-of-band data checksums. Root 0 means "no tree yet" — with_root(0)
-    // would treat block 0 (the superblock) as a node and count every lookup
-    // as a tree-corruption error.
-    let checksum_tree = if sb.checksum_tree_root != 0
-        && sb.checksum_tree_root != BLOCK_ADDR_INVALID
-    {
-        BTree::with_root(sb.checksum_tree_root).plain()
-    } else {
-        BTree::new()
-    };
+    // Root double-checksums (container-level, key-independent).
+    verify_root_crc32c(dev, sb, &mut report);
 
-    // Initialize or resume state.
+    // The keyless completeness backbone: every recorded checksum vs the stored
+    // bytes, across EVERY volume, no key. This is the authority for the
+    // verdict's checksum_errors. The per-volume walk below only attributes and
+    // deep-checks on top — it can never subtract from what this found, which is
+    // what makes scrub complete no matter which one volume a passphrase
+    // happened to unlock.
+    let bad = scrub_checksum_tree(dev, sb, &mut report, false);
+
     let mut scrub_state = state.unwrap_or_else(|| ScrubState {
         started_ns: ScrubState::now_ns(),
         ..Default::default()
     });
 
-    // Verify double-checksum on root nodes (always, even when resuming).
-    verify_root_crc32c(dev, sb, &mut report);
-
-    // Walk inode tree to find all data extents.
-    if sb.volume_root == BLOCK_ADDR_INVALID {
-        scrub_state.complete = true;
-        if let Some(path) = sidecar_path {
-            let _ = scrub_state.save(path);
-        }
-        return report;
+    // The volumes to attribute against. A multi-volume container is walked one
+    // volume at a time on ITS key: a plaintext volume on the container slot, a
+    // volume-wide-encrypted volume on slot 1 only when its VEK is actually
+    // installed there (checked by the keybag's vek_id receipt, exactly as
+    // fsck's per-volume walk does). A volume whose key is not installed is
+    // skipped — its rot was already found by the backbone. A legacy
+    // single-volume image has no catalog and is walked through the superblock
+    // mirror on the default slot, as before.
+    struct ScrubVol {
+        inode_root: BlockAddress,
+        omap_root: BlockAddress,
+        next_oid: u64,
+        key: crate::block::KeyId,
+        volume_id: u64,
     }
+    let volumes: Vec<ScrubVol> = if sb.volume_catalog_root != 0
+        && sb.volume_catalog_root != BLOCK_ADDR_INVALID
+    {
+        let container_omap = crate::fuse_fs::load_container_omap(sb);
+        let cat = crate::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        match cat.list(dev, &container_omap) {
+            Ok(mut vols) => {
+                vols.sort_by_key(|r| r.volume_id);
+                vols.into_iter()
+                    .filter_map(|r| {
+                        if r.is_volume_wide_encrypted()
+                            && r.encryption_mode >= 3
+                            && r.keybag_block != 0
+                        {
+                            let held = crate::fuse_fs::read_volume_keybag(
+                                    dev, r.keybag_block, r.vkb_mirror)
+                                .ok()
+                                .and_then(|vkb| dev.find_volume_key(
+                                    &vkb.volume_uuid, &vkb.vek_id));
+                            if held != Some(crate::block::KEY_VOLUME_DEFAULT) {
+                                return None;
+                            }
+                        }
+                        if r.inode_tree_root == BLOCK_ADDR_INVALID {
+                            return None;
+                        }
+                        Some(ScrubVol {
+                            inode_root: r.inode_tree_root,
+                            omap_root: r.omap_root,
+                            next_oid: r.next_oid,
+                            key: r.key_slot(),
+                            volume_id: r.volume_id,
+                        })
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
+    } else if sb.volume_root != BLOCK_ADDR_INVALID {
+        vec![ScrubVol {
+            inode_root: sb.volume_root,
+            omap_root: sb.omap_root,
+            next_oid: sb.next_oid,
+            key: crate::block::KEY_VOLUME_DEFAULT,
+            volume_id: 1,
+        }]
+    } else {
+        Vec::new()
+    };
 
-    let inode_tree = BTree::with_root(sb.volume_root);
-    let has_omap = sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID;
-
-    let mut node_blocks: Vec<BlockAddress> = Vec::new();
-
-    // Merge cumulative counters from previous state. Done before the walk
-    // because the walk now updates `report` as it goes.
+    // Seed the cumulative ATTRIBUTED counters from resumed state. The backbone
+    // above already recomputed the checksum-tree errors fresh and complete, so
+    // seeding those would double-count — but the keyed walk detects one class
+    // the backbone cannot (unsampled blocks that will not read), and THAT
+    // contribution is resumable and must be carried across. `scrub_state
+    // .checksum_errors` holds exactly that keyed-walk tally, so it is added on
+    // top of the fresh backbone count and grows in place as the walk finds more.
     report.blocks_scanned = scrub_state.blocks_scanned;
     report.blocks_verified = scrub_state.blocks_verified;
-    report.checksum_errors = scrub_state.checksum_errors;
     report.affected_inodes = scrub_state.affected_inodes;
+    report.checksum_errors += scrub_state.checksum_errors;
 
-    let resume_after = scrub_state.last_inode_id;
+    let resume_volume = scrub_state.last_volume_id;
+    let resume_inode = scrub_state.last_inode_id;
     let checkpoint_interval = 1000u64;
-    let mut inodes_since_checkpoint = 0u64;
+    let mut any_walk_failed = false;
 
-    // Scrub each inode inside the walk callback. Buffering every (key, value)
-    // pair first held a copy of the whole inode tree in RAM — two heap
-    // allocations per inode — only to replay it in the order the walk already
-    // produced it. The block reads below share `dev` with the walk, which is
-    // why it is reborrowed as a shared reference here.
-    let dev: &BlockDevice = dev;
-    let mut visit = |key: &[u8], value: &[u8]| -> Result<(), crate::btree::BTreeError> {
-        // Parse inode ID from key.
-        if key.len() < 8 {
-            return Ok(());
+    let dev_ref: &BlockDevice = dev;
+
+    for vol in &volumes {
+        // Resume: whole volumes before the cursor are already done.
+        if resume_volume != 0 && vol.volume_id < resume_volume {
+            continue;
         }
-        let inode_id = u64::from_le_bytes(key[..8].try_into().unwrap());
-
-        // Skip already-verified inodes when resuming.
-        if inode_id <= resume_after {
-            return Ok(());
-        }
-
-        let (inode, overflow_addr) = match Inode::from_bytes_ext(value) {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
+        // Within the cursor volume (or when the cursor is the legacy 0), skip
+        // inodes already verified; volumes past the cursor start from the top.
+        let resume_after = if resume_volume == 0 || vol.volume_id == resume_volume {
+            resume_inode
+        } else {
+            0
         };
 
-        if inode.is_dir() {
-            scrub_state.last_inode_id = inode_id;
-            scrub_state.inodes_verified += 1;
-            return Ok(());
-        }
+        let has_omap = vol.omap_root != 0 && vol.omap_root != BLOCK_ADDR_INVALID;
+        let inode_tree = BTree::with_root(vol.inode_root).keyed(vol.key);
+        let walk_omap = if has_omap {
+            Some(ObjectMap::with_root(vol.omap_root, vol.next_oid).keyed(vol.key))
+        } else {
+            None
+        };
 
-        let mut inode_has_error = false;
-        let is_compressed = inode.is_compressed();
+        let vol_key = vol.key;
+        let vol_id = vol.volume_id;
+        let vol_omap_root = vol.omap_root;
+        let vol_next_oid = vol.next_oid;
+        let mut inodes_since_checkpoint = 0u64;
 
-        // Layer 1: CRC32C on physical data blocks.
-        // Skip for compressed inodes — their blocks hold compressed data
-        // without CRC32C footers. Layer 2 (chunk CRC32C) handles them instead.
-        if !is_compressed {
-            // Check inline extents.
-            for ext in &inode.extents {
-                if ext.is_hole() { continue; }
-                for b in 0..ext.count {
-                    let addr = ext.start + b;
-                    report.blocks_scanned += 1;
-                    if scrub_data_block(dev, &checksum_tree, addr, &mut report) {
-                        report.checksum_errors += 1;
-                        inode_has_error = true;
-                    }
-                }
+        let mut visit = |key: &[u8], value: &[u8]| -> Result<(), crate::btree::BTreeError> {
+            if key.len() < 8 {
+                return Ok(());
             }
-        }
-
-        // Check overflow extents (only for non-compressed inodes).
-        if !is_compressed {
-            if let Some(ov_addr) = overflow_addr {
-                if ov_addr != 0 && ov_addr != BLOCK_ADDR_INVALID {
-                    if let Ok((_chain_blocks, extents)) = crate::inode::collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
-                        for ext in extents {
-                            if ext.is_hole() { continue; }
-                            for b in 0..ext.count {
-                                let addr = ext.start + b;
-                                report.blocks_scanned += 1;
-                                if scrub_data_block(dev, &checksum_tree, addr, &mut report) {
-                                    report.checksum_errors += 1;
-                                    inode_has_error = true;
-                                }
-                            }
-                        }
-                    }
-                }
+            let inode_id = u64::from_le_bytes(key[..8].try_into().unwrap());
+            if inode_id <= resume_after {
+                return Ok(());
             }
-        }
 
-        // Layer 2 deep check: for compressed files in full-scrub mode,
-        // decompress each chunk and verify uncompressed_crc32c.
-        if full && inode.is_compressed() {
-            let xattr_data = if has_omap {
-                let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
-                let store = if inode.xattr_tree_root != 0 {
-                    XattrStore::with_root(inode.xattr_tree_root)
-                } else {
-                    XattrStore::new()
-                };
-                store.get_with_omap(dev, &omap, COMPRESSION_XATTR_NAME).ok().flatten()
-            } else {
-                let store = if inode.xattr_tree_root != 0 {
-                    XattrStore::with_root(inode.xattr_tree_root)
-                } else {
-                    XattrStore::new()
-                };
-                store.get(dev, COMPRESSION_XATTR_NAME).ok().flatten()
+            let (inode, overflow_addr) = match Inode::from_bytes_ext(value) {
+                Ok(r) => r,
+                Err(_) => return Ok(()),
             };
 
-            if let Some(xattr_data) = xattr_data {
-                if let Ok(table) = block_table_from_bytes(&xattr_data) {
-                    for (ci, entry) in table.chunks.iter().enumerate() {
-                        let chunk_start_offset = ci as u64 * crate::compress::COMPRESSION_CHUNK_SIZE as u64;
-                        let chunk_uncompressed_size = std::cmp::min(
-                            crate::compress::COMPRESSION_CHUNK_SIZE as u64,
-                            table.header.uncompressed_size.saturating_sub(chunk_start_offset),
-                        ) as usize;
+            if inode.is_dir() {
+                scrub_state.last_inode_id = inode_id;
+                scrub_state.last_volume_id = vol_id;
+                scrub_state.inodes_verified += 1;
+                return Ok(());
+            }
 
-                        // Read compressed data from physical blocks
-                        let num_blocks = blocks_needed(entry.compressed_size as u64);
-                        let mut compressed_data = Vec::with_capacity(num_blocks as usize * crate::block::BLOCK_SIZE);
-                        let mut read_ok = true;
-                        for b in 0..num_blocks {
-                            let block_addr = entry.physical_start + b;
-                            let mut buf = crate::block::zero_block();
-                            // Volume-class compressed data on the device
-                            // default slot. Correct while every volume is slot
-                            // 1; when fsck's per-volume walk hands out real
-                            // slots this must take the walked volume's key, or
-                            // it decrypts one volume's data with another's.
-                            if dev.read_block(block_addr, &mut buf).is_err() {
-                                read_ok = false;
-                                break;
-                            }
-                            compressed_data.extend_from_slice(&buf);
-                        }
-                        if !read_ok {
-                            continue;
-                        }
-                        compressed_data.truncate(entry.compressed_size as usize);
+            let mut inode_has_error = false;
+            let is_compressed = inode.is_compressed();
 
-                        // Decompress (or treat as raw if stored uncompressed)
-                        let decompressed = if entry.compressed_size as usize == chunk_uncompressed_size {
-                            compressed_data
-                        } else {
-                            match crate::compress::decompress_chunk(&compressed_data, chunk_uncompressed_size) {
-                                Ok(d) => d,
-                                Err(_) => {
-                                    report.compressed_chunk_errors += 1;
-                                    inode_has_error = true;
-                                    continue;
-                                }
-                            }
-                        };
-
-                        // Verify CRC32C of decompressed data
-                        let actual_crc = crate::checksum::crc32c(&decompressed);
-                        report.compressed_chunks_verified += 1;
-                        if actual_crc != entry.uncompressed_crc32c {
-                            report.compressed_chunk_errors += 1;
+            // Layer 1: readability + attribution of physical data blocks.
+            // Compressed inodes hold no per-block CRC footer; layer 2 handles
+            // them instead, so their blocks are only read here for readability.
+            if !is_compressed {
+                for ext in &inode.extents {
+                    if ext.is_hole() {
+                        continue;
+                    }
+                    for b in 0..ext.count {
+                        if scrub_attribute_block(dev_ref, ext.start + b, &bad, &mut report, &mut scrub_state.checksum_errors) {
                             inode_has_error = true;
                         }
                     }
                 }
+                if let Some(ov_addr) = overflow_addr {
+                    if ov_addr != 0 && ov_addr != BLOCK_ADDR_INVALID {
+                        // Overflow chain on the volume's own key.
+                        if let Ok((_chain, extents)) =
+                            crate::inode::collect_overflow_blocks(dev_ref, ov_addr, vol_key)
+                        {
+                            for ext in extents {
+                                if ext.is_hole() {
+                                    continue;
+                                }
+                                for b in 0..ext.count {
+                                    if scrub_attribute_block(dev_ref, ext.start + b, &bad, &mut report, &mut scrub_state.checksum_errors) {
+                                        inode_has_error = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
 
-        if inode_has_error {
-            report.affected_inodes += 1;
-        }
+            // Layer 2 deep check: decompress each chunk on the VOLUME's key and
+            // verify its recorded uncompressed CRC32C. Reading a volume's
+            // compressed data on another volume's slot would decrypt garbage —
+            // this is the deferred keying the per-volume walk finally supplies.
+            if full && is_compressed {
+                let xattr_data = if has_omap {
+                    let omap = ObjectMap::with_root(vol_omap_root, vol_next_oid).keyed(vol_key);
+                    let store = if inode.xattr_tree_root != 0 {
+                        XattrStore::with_root(inode.xattr_tree_root).keyed(vol_key)
+                    } else {
+                        XattrStore::new()
+                    };
+                    store.get_with_omap(dev_ref, &omap, COMPRESSION_XATTR_NAME).ok().flatten()
+                } else {
+                    let store = if inode.xattr_tree_root != 0 {
+                        XattrStore::with_root(inode.xattr_tree_root).keyed(vol_key)
+                    } else {
+                        XattrStore::new()
+                    };
+                    store.get(dev_ref, COMPRESSION_XATTR_NAME).ok().flatten()
+                };
 
-        scrub_state.last_inode_id = inode_id;
-        scrub_state.inodes_verified += 1;
-        inodes_since_checkpoint += 1;
+                if let Some(xattr_data) = xattr_data {
+                    if let Ok(table) = block_table_from_bytes(&xattr_data) {
+                        for (ci, entry) in table.chunks.iter().enumerate() {
+                            let chunk_start_offset =
+                                ci as u64 * crate::compress::COMPRESSION_CHUNK_SIZE as u64;
+                            let chunk_uncompressed_size = std::cmp::min(
+                                crate::compress::COMPRESSION_CHUNK_SIZE as u64,
+                                table.header.uncompressed_size.saturating_sub(chunk_start_offset),
+                            ) as usize;
 
-        // Periodic checkpoint save.
-        if let Some(path) = sidecar_path {
-            if inodes_since_checkpoint >= checkpoint_interval {
-                scrub_state.blocks_scanned = report.blocks_scanned;
-                scrub_state.blocks_verified = report.blocks_verified;
-                scrub_state.checksum_errors = report.checksum_errors;
-                scrub_state.affected_inodes = report.affected_inodes;
-                scrub_state.last_checkpoint_ns = ScrubState::now_ns();
-                let _ = scrub_state.save(path);
-                inodes_since_checkpoint = 0;
+                            let num_blocks = blocks_needed(entry.compressed_size as u64);
+                            let mut compressed_data =
+                                Vec::with_capacity(num_blocks as usize * crate::block::BLOCK_SIZE);
+                            let mut read_ok = true;
+                            for b in 0..num_blocks {
+                                let block_addr = entry.physical_start + b;
+                                let mut buf = crate::block::zero_block();
+                                if dev_ref.read_block_keyed(block_addr, &mut buf, vol_key).is_err() {
+                                    read_ok = false;
+                                    break;
+                                }
+                                compressed_data.extend_from_slice(&buf);
+                            }
+                            if !read_ok {
+                                continue;
+                            }
+                            compressed_data.truncate(entry.compressed_size as usize);
+
+                            let decompressed = if entry.compressed_size as usize
+                                == chunk_uncompressed_size
+                            {
+                                compressed_data
+                            } else {
+                                match crate::compress::decompress_chunk(
+                                    &compressed_data, chunk_uncompressed_size)
+                                {
+                                    Ok(d) => d,
+                                    Err(_) => {
+                                        report.compressed_chunk_errors += 1;
+                                        inode_has_error = true;
+                                        continue;
+                                    }
+                                }
+                            };
+
+                            let actual_crc = crate::checksum::crc32c(&decompressed);
+                            report.compressed_chunks_verified += 1;
+                            if actual_crc != entry.uncompressed_crc32c {
+                                report.compressed_chunk_errors += 1;
+                                inode_has_error = true;
+                            }
+                        }
+                    }
+                }
             }
+
+            if inode_has_error {
+                report.affected_inodes += 1;
+            }
+
+            scrub_state.last_inode_id = inode_id;
+            scrub_state.last_volume_id = vol_id;
+            scrub_state.inodes_verified += 1;
+            inodes_since_checkpoint += 1;
+
+            if let Some(path) = sidecar_path {
+                if inodes_since_checkpoint >= checkpoint_interval {
+                    scrub_state.blocks_scanned = report.blocks_scanned;
+                    scrub_state.blocks_verified = report.blocks_verified;
+                    scrub_state.affected_inodes = report.affected_inodes;
+                    scrub_state.last_checkpoint_ns = ScrubState::now_ns();
+                    let _ = scrub_state.save(path);
+                    inodes_since_checkpoint = 0;
+                }
+            }
+            Ok(())
+        };
+
+        let mut node_blocks: Vec<BlockAddress> = Vec::new();
+        let walk_result = if let Some(ref om) = walk_omap {
+            inode_tree.walk_all_with_omap(dev_ref, om, &mut node_blocks, &mut visit)
+        } else {
+            inode_tree.walk_all(dev_ref, &mut node_blocks, &mut visit)
+        };
+        // A keyed walk that fails (a torn tree, or a wrong key we did not catch)
+        // costs only this volume's ATTRIBUTION; detection stays complete via the
+        // backbone. Note it so the state is not marked complete, and move on.
+        if walk_result.is_err() {
+            any_walk_failed = true;
         }
-        Ok(())
-    };
-
-    let walk_result = if has_omap {
-        let omap = ObjectMap::with_root(sb.omap_root, sb.next_oid);
-        inode_tree.walk_all_with_omap(dev, &omap, &mut node_blocks, &mut visit)
-    } else {
-        inode_tree.walk_all(dev, &mut node_blocks, &mut visit)
-    };
-
-    // A broken tree stops the scrub where it broke; the counters keep whatever
-    // was verified before that point rather than reporting nothing at all.
-    if walk_result.is_err() {
-        return report;
     }
 
-    // Final state save.
-    scrub_state.complete = true;
+    scrub_state.complete = !any_walk_failed;
     scrub_state.blocks_scanned = report.blocks_scanned;
     scrub_state.blocks_verified = report.blocks_verified;
-    scrub_state.checksum_errors = report.checksum_errors;
     scrub_state.affected_inodes = report.affected_inodes;
+    // NOT `scrub_state.checksum_errors = report.checksum_errors`: report holds
+    // backbone + keyed-walk errors, but the sidecar must carry ONLY the keyed-
+    // walk tally so the next resume adds it to a freshly recomputed backbone.
+    // The accumulator was maintained in place by scrub_attribute_block.
     scrub_state.last_checkpoint_ns = ScrubState::now_ns();
     if let Some(path) = sidecar_path {
         let _ = scrub_state.save(path);
