@@ -1163,9 +1163,11 @@ fn f9_rescue_never_writes_through_image_symlinks() {
             outside.to_str().unwrap().as_bytes()).unwrap();
         vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
             "lost+found", l.id, InodeType::Symlink).unwrap();
-        // Several unlinked inodes, so at least one is likely extracted after
-        // the symlink (HashMap order).
-        for _ in 0..8 {
+        // One unlinked inode. Rescue walks a HashMap, so the symlink comes
+        // before the orphan in about half of the runs; without the fix each
+        // such run writes the orphan outside. 40 runs: a miss is 2^-40
+        // (it was 8 orphans x 10 runs, about 31% misses; Jim, PR #7).
+        for _ in 0..1 {
             let o = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
             vol.write_file_with_omap(&dev, &mut alloc, &mut omap, o.id, b"PWNED\n").unwrap();
         }
@@ -1178,7 +1180,7 @@ fn f9_rescue_never_writes_through_image_symlinks() {
         dev.sync().unwrap();
     }
     let mut escaped = 0;
-    for attempt in 0..10 {
+    for attempt in 0..40 {
         let out = dir.path().join(format!("out{}", attempt));
         let rep = crate::rescue::rescue(&path, &out, &crate::rescue::RescueOptions::default());
         if attempt == 0 { eprintln!("AUDIT rescue result: {:?}", rep.as_ref().map(|r| r.files_written));
