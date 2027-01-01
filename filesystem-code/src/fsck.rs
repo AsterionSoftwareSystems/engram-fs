@@ -3581,6 +3581,26 @@ fn repair_namespace(
     Ok(total)
 }
 
+/// Categories of Error or Critical findings that mean a walk fell short, so
+/// the set of reachable blocks is incomplete and anything freed as an orphan
+/// may be live. Sorted, without duplicates.
+fn incomplete_walk_categories(report: &FsckReport) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = report.findings.iter()
+        .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
+        .filter(|f| matches!(f.category,
+            "snapshot" | "container_omap" | "volume_catalog" | "omap"
+            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
+            | "unverified" | "cross_volume" | "retained"
+            // A live inode, overflow chain, directory or xattr tree that could
+            // not be read leaves the blocks behind it unwalked too (#3).
+            | "overflow" | "inode" | "directory" | "xattr"))
+        .map(|f| f.category)
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
+}
+
 /// Run fsck, then repair detected issues.
 ///
 /// Repairs:
@@ -3641,21 +3661,9 @@ pub fn fsck_repair(
     // short. The key-absent case is already handled above by
     // `reachable_incomplete`; this catches genuine damage that reports as an
     // Error without necessarily setting that flag.
-    let incomplete: Vec<&str> = repair_report.initial_report.findings.iter()
-        .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
-        .filter(|f| matches!(f.category,
-            "snapshot" | "container_omap" | "volume_catalog" | "omap"
-            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
-            | "unverified" | "cross_volume" | "retained"
-            // A live inode, overflow chain, directory or xattr tree that could
-            // not be read leaves the blocks behind it unwalked too (#3).
-            | "overflow" | "inode" | "directory" | "xattr"))
-        .map(|f| f.category)
-        .collect();
+    let incomplete = incomplete_walk_categories(&repair_report.initial_report);
     if !incomplete.is_empty() {
-        let mut kinds: Vec<&str> = incomplete.clone();
-        kinds.sort_unstable();
-        kinds.dedup();
+        let kinds = incomplete;
         return Err(format!(
             "refusing to repair: {} could not be walked in full ({}), so the set \
              of reachable blocks is short and anything freed as an orphan may be \
@@ -3704,13 +3712,35 @@ pub fn fsck_repair(
     // a filesystem that no longer exists: the rebuild allocated new directory
     // trees and abandoned the damaged ones. Freeing against the stale set would
     // reclaim the blocks the rebuild just wrote.
-    let (computed_refs, reachable) = if namespace.is_empty() && repair_report.usage_corrected == 0 {
-        (computed_refs, reachable)
+    //
+    // Everything reachable at the start (the durable checkpoint S, whose
+    // sequence `sb` still carries, and the retained S-1) stays allocated
+    // until this repair's own commit (t-2148/t-2153 #16). The re-detect
+    // retains only S-1, so the blocks the rebuild replaced, which S still
+    // references, were force-freed and the bitmap was flushed before the new
+    // slot was written. A crash in between recovered S with live blocks
+    // free. After the commit S is the retained generation, so its blocks
+    // are kept anyway, and the ones only S holds are released the ordinary
+    // way later.
+    let (computed_refs, reachable, durable) = if namespace.is_empty() && repair_report.usage_corrected == 0 {
+        (computed_refs, reachable, None)
     } else {
         let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
-        let (_r, refs, reach) = fsck_inner_with_retained(
+        let (recheck, refs, reach) = fsck_inner_with_retained(
             dev, alloc as &Allocator, sb as &Superblock, retained.as_ref());
-        (refs, reach)
+        // The re-check used to be discarded (`_r`). If the rebuilt state
+        // cannot be walked in full, freeing against it is as unsafe as it
+        // was in Phase 1. Nothing is committed yet, so refusing here leaves
+        // the image as it was found.
+        let short = incomplete_walk_categories(&recheck);
+        if !short.is_empty() {
+            return Err(format!(
+                "refusing to repair: after the namespace rebuild {} could not be \
+                 walked in full ({}); nothing was committed.",
+                if short.len() == 1 { "a structure" } else { "structures" },
+                short.join(", ")));
+        }
+        (refs, reach, Some(reachable))
     };
 
     // Phase 4b: Free blocks nothing reaches — now including the abandoned
@@ -3718,7 +3748,8 @@ pub fn fsck_repair(
     for addr in 0..sb.block_count {
         let used = alloc.is_used(addr)
             .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
-        if used && !reachable.contains(&addr) {
+        let held_at_start = durable.as_ref().map_or(false, |d| d.contains(&addr));
+        if used && !reachable.contains(&addr) && !held_at_start {
             alloc.force_free(addr)
                 .map_err(|e| format!("repair: force_free orphan block {}: {}", addr, e))?;
             repair_report.orphans_freed += 1;
