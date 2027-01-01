@@ -34,7 +34,7 @@ use log::{debug, error, info, warn};
 use crate::allocator::Allocator;
 use crate::block::{BlockAddress, BlockDevice, BLOCK_SIZE};
 use crate::checkpoint;
-use crate::clone::{clone_blocks_to_existing_with_omap, clone_range_with_omap, release_file_blocks};
+use crate::clone::{clone_blocks_to_existing_with_omap, clone_range_with_omap};
 use crate::inode::{Inode, InodeId, InodeType};
 use crate::integrity::IntegrityState;
 use crate::omap::ObjectMap;
