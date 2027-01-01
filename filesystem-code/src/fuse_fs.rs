@@ -1113,6 +1113,31 @@ impl EngramFs {
 
 // ── Filesystem trait implementation (read-only) ─────────────────────
 
+/// Longest directory entry name, in bytes: what statfs advertises (namelen).
+pub const MAX_NAME_LEN: usize = 255;
+
+/// A name a handler is about to CREATE (create, mkdir, symlink, link, the new
+/// name of rename). The kernel's FUSE layer passes names up to 1024 bytes
+/// (FUSE_NAME_MAX), not the 255 this filesystem advertises, so the limit is
+/// enforced here (t-2148 H1).
+///
+/// Only for new names: a longer name that already exists (created before the
+/// limit) must stay reachable, so lookup, unlink, rmdir and the old name of
+/// rename take `existing_name`. Refusing those stranded the file: listed by
+/// readdir, but impossible to open, rename or remove.
+pub(crate) fn entry_name(name: &OsStr) -> Result<&str, i32> {
+    let s = name.to_str().ok_or(libc::EINVAL)?;
+    if s.len() > MAX_NAME_LEN {
+        return Err(libc::ENAMETOOLONG);
+    }
+    Ok(s)
+}
+
+/// A name that refers to an entry that may already exist: no length limit.
+pub(crate) fn existing_name(name: &OsStr) -> Result<&str, i32> {
+    name.to_str().ok_or(libc::EINVAL)
+}
+
 impl Filesystem for EngramFs {
     fn init(
         &mut self,
@@ -1176,12 +1201,9 @@ impl Filesystem for EngramFs {
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+        let name_str = match existing_name(name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
 
         debug!("lookup: parent={} name={:?}", parent, name_str);
@@ -1403,7 +1425,7 @@ impl Filesystem for EngramFs {
             0,                  // total inodes (0 = not tracked)
             0,                  // free inodes
             BLOCK_SIZE as u32,  // block size
-            255,                // max name length
+            MAX_NAME_LEN as u32, // max name length
             BLOCK_SIZE as u32,  // fragment size
         );
     }
@@ -1537,9 +1559,9 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let name_str = match entry_name(name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         debug!("create: parent={} name={:?} flags={:#x} mode={:#o}", parent, name_str, flags, mode);
 
@@ -1738,9 +1760,9 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let name_str = match entry_name(name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         debug!("mkdir: parent={} name={:?} mode={:#o}", parent, name_str, mode);
 
@@ -1794,9 +1816,9 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let name_str = match existing_name(name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         debug!("unlink: parent={} name={:?}", parent, name_str);
 
@@ -1907,9 +1929,9 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match name.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let name_str = match existing_name(name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         debug!("rmdir: parent={} name={:?}", parent, name_str);
 
@@ -1992,13 +2014,13 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let old_name = match name.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let old_name = match existing_name(name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
-        let new_name = match newname.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let new_name = match entry_name(newname) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         debug!("rename: {}/{} → {}/{}", parent, old_name, newparent, new_name);
 
@@ -2242,9 +2264,9 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match link_name.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let name_str = match entry_name(link_name) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         let target_bytes = target.as_os_str().as_encoded_bytes();
         if target_bytes.is_empty() {
@@ -2345,9 +2367,9 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let new_name_str = match newname.to_str() {
-            Some(s) => s,
-            None => { reply.error(libc::EINVAL); return; }
+        let new_name_str = match entry_name(newname) {
+            Ok(s) => s,
+            Err(e) => { reply.error(e); return; }
         };
         debug!("link: ino={} newparent={} newname={:?}", ino, newparent, new_name_str);
 
