@@ -1,0 +1,20 @@
+# Build artifacts
+*.o
+*.ko
+*.ko.cmd
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+modules.order
+Module.symvers
+.module-common.o
+.tmp_versions/
+
+# Userspace test binaries
+tests/test_formats
+
+# Signing keys (NEVER commit private keys)
+signing/*.priv
+signing/*.pem
+signing/*.der
