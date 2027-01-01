@@ -14,7 +14,11 @@ name = "engram-winfsp"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-winfsp = "0.13"
+# "system" makes winfsp_init() also try WinFsp's registry-recorded install
+# path (HKLM\SOFTWARE\WinFsp\InstallDir) when a bare LoadLibraryW("winfsp-x64.dll")
+# fails -- without it, `choco install winfsp` alone isn't enough for the DLL
+# to actually be found at runtime, since its bin/ directory isn't on PATH.
+winfsp = { version = "0.13", features = ["system"] }
 widestring = "1"
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
