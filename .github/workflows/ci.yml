@@ -94,3 +94,69 @@ jobs:
       - name: make format-test
         working-directory: engram-driver
         run: make format-test
+
+  winfsp:
+    name: Windows / WinFsp toolchain spike (t-2149)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: filesystem-code/engram-winfsp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-11
+        with:
+          toolchain: stable
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            filesystem-code/engram-winfsp/target
+          key: ${{ runner.os }}-cargo-winfsp-${{ hashFiles('filesystem-code/engram-winfsp/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-winfsp-
+
+      - name: Install WinFsp (runtime/mount driver only -- the build itself uses winfsp-sys's bundled import lib, and bindgen's libclang already ships on this runner image, same as winfsp-rs's own memfs.yml)
+        run: choco install winfsp -y
+
+      - name: cargo build --verbose
+        run: cargo build --verbose
+
+      - name: Mount the trivial read-only volume and read hello.txt back
+        shell: pwsh
+        run: |
+          # -NoNewWindow + redirected stdout/stderr: Start-Process otherwise opens a
+          # separate window for the child, so a panic or early exit would be invisible
+          # in the Actions log (winfsp-rs's own memfs.yml sidesteps this entirely by
+          # launching from cmd with `start /b`, which keeps the console).
+          $proc = Start-Process -FilePath "target\debug\engram-winfsp.exe" -ArgumentList "M:" -PassThru -NoNewWindow -RedirectStandardOutput "mount-stdout.log" -RedirectStandardError "mount-stderr.log"
+          try {
+            # winfsp-rs's own memfs.yml test step waits a full 45s before the mount
+            # point is expected to be usable on a fresh runner.
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Test-Path "M:\hello.txt") -and (Get-Date) -lt $deadline) {
+              if ($proc.HasExited) {
+                throw "engram-winfsp.exe exited early with code $($proc.ExitCode)"
+              }
+              Start-Sleep -Seconds 1
+            }
+            if (-not (Test-Path "M:\hello.txt")) {
+              throw "M:\hello.txt never appeared within 60s -- mount failed"
+            }
+            $content = Get-Content -Raw "M:\hello.txt"
+            $expected = "hello from engram-winfsp (t-2149 toolchain spike)`n"
+            if ($content -ne $expected) {
+              throw "unexpected file content. expected: [$expected] got: [$content]"
+            }
+            Write-Host "OK: mounted M: and read back: $content"
+          } finally {
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "--- engram-winfsp.exe stdout ---"
+            Get-Content "mount-stdout.log" -ErrorAction SilentlyContinue
+            Write-Host "--- engram-winfsp.exe stderr ---"
+            Get-Content "mount-stderr.log" -ErrorAction SilentlyContinue
+          }
