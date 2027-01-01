@@ -2684,6 +2684,8 @@ fn run_rekey(image: &str, old_passphrase: &str, new_passphrase: &str) -> Result<
     checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
 
     eprintln!("Passphrase changed successfully. Data is unchanged (same VEK).");
+    eprintln!("Note: rekey does not rotate the volume key. Anyone who already holds the key, or an \
+               older copy of the image and its old passphrase, keeps access.");
     Ok(())
 }
 
@@ -2815,6 +2817,8 @@ fn run_rekey_v2(
     checkpoint_commit(dev, sb, alloc).map_err(|e| format!("commit: {}", e))?;
 
     eprintln!("Passphrase changed successfully. Data is unchanged (same VEK).");
+    eprintln!("Note: rekey does not rotate the volume key. Anyone who already holds the key, or an \
+               older copy of the image and its old passphrase, keeps access.");
     Ok(())
 }
 
@@ -2960,6 +2964,12 @@ fn run_migrate(image: &str, passphrase: &str) -> Result<(), String> {
     // image is fully v2 and re-migrate would be refused, so a janitorial
     // failure is reported as success-with-a-warning, not "migrate failed".
     let release_old_keybag = (|| -> Result<(), String> {
+        // Zeroed before it is freed, in the same commit (t-2153, #18). A
+        // freed block keeps its bytes until it is reused, and a v1 keybag
+        // still unwraps the VEK with the old passphrase, even after a rekey
+        // has revoked it in the v2 keybag.
+        dev.write_block_plain(record.keybag_block, &engram_fs::block::zero_block())
+            .map_err(|e| format!("zero v1 keybag block: {}", e))?;
         alloc.unref_block(record.keybag_block)
             .map_err(|e| format!("release v1 keybag block: {}", e))?;
         alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
