@@ -1102,6 +1102,57 @@ fn prepare_outdir(outdir: &Path, opts: &RescueOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Create `outdir/rel` one component at a time without following symlinks.
+///
+/// The image decides every name below `outdir`, and rescue is often run as
+/// root on someone else's image. `create_dir_all` and `File::create` follow
+/// symlinks, so an image that planted a symlink named like a directory
+/// (`lost+found -> /etc`), or two names that collide after sanitising, steered
+/// writes outside the output directory (t-2148 #9). Any component that exists
+/// and is not a real directory is refused.
+fn ensure_dir_nofollow(outdir: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = outdir.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(c) => cur.push(c),
+            other => return Err(format!("refusing path component {:?} in {}", other, rel.display())),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Err(format!(
+                "refusing to write through symlink {}", cur.display())),
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{} exists and is not a directory", cur.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur).map_err(|e| format!("create {}: {}", cur.display(), e))?;
+            }
+            Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
+        }
+    }
+    Ok(())
+}
+
+/// `ensure_dir_nofollow` for the parent of `target`, which lies under `outdir`.
+fn ensure_parent_nofollow(outdir: &Path, target: &Path) -> Result<(), String> {
+    let parent = target.parent().unwrap_or(outdir);
+    let rel = parent.strip_prefix(outdir)
+        .map_err(|_| format!("{} is outside {}", target.display(), outdir.display()))?;
+    ensure_dir_nofollow(outdir, rel)
+}
+
+/// A root-level name for orphans that no entry of the image's root uses, so an
+/// image cannot pre-plant (or symlink) the directory orphans are written into.
+fn lost_found_name(paths: &HashMap<InodeId, Vec<String>>) -> String {
+    let taken = |n: &str| paths.values().flatten()
+        .any(|p| p.split('/').next() == Some(n));
+    let mut name = "lost+found".to_string();
+    let mut i = 0;
+    while taken(&name) {
+        i += 1;
+        name = format!("lost+found.rescue{}", i);
+    }
+    name
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_volume(
     dev: &BlockDevice,
@@ -1113,6 +1164,10 @@ fn extract_volume(
     report: &mut RescueReport,
 ) -> Result<(), String> {
     let paths = resolve_paths(tree);
+    let lost_found = lost_found_name(&paths);
+    // Symlinks are recreated last, once every file and directory is written,
+    // so none of them can be a path component of a later write.
+    let mut symlinks: Vec<(std::path::PathBuf, Vec<u8>, String, InodeId, u64)> = Vec::new();
     // Several volumes reuse the same inode ids for unrelated files, so their
     // trees only stay distinct if each gets its own subdirectory.
     let base = if prefix_volume {
@@ -1137,8 +1192,8 @@ fn extract_volume(
     dirs.sort_by_key(|p| p.len());
     for rel in dirs {
         let target = if rel.is_empty() { base.clone() } else { base.join(rel) };
-        std::fs::create_dir_all(&target)
-            .map_err(|e| format!("create {:?}: {}", target, e))?;
+        let rel_out = target.strip_prefix(outdir).map_err(|e| e.to_string())?;
+        ensure_dir_nofollow(outdir, rel_out)?;
         report.dirs_created += 1;
     }
 
@@ -1148,7 +1203,7 @@ fn extract_volume(
         }
         let (names, orphan) = match paths.get(id) {
             Some(p) if !p.is_empty() => (p.clone(), false),
-            _ => (vec![format!("lost+found/inode-{}", id)], true),
+            _ => (vec![format!("{}/inode-{}", lost_found, id)], true),
         };
 
         if let Some(why) = unextractable(inode) {
@@ -1178,23 +1233,15 @@ fn extract_volume(
             // used to abort the run, losing every file after it AND the
             // manifest that would have said what happened.
             let outcome: Result<Option<String>, String> = (|| {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("create {}: {}", parent.display(), e))?;
+                if inode.inode_type == InodeType::Symlink {
+                    // Recreated byte for byte, but only after everything else.
+                    let raw = read_link_target(dev, inode);
+                    symlinks.push((target.clone(), raw.to_vec(),
+                        manifest_path(dir_name, rel, prefix_volume), *id, inode.size));
+                    return Ok(Some(String::new()));
                 }
 
-                if inode.inode_type == InodeType::Symlink {
-                    let raw = read_link_target(dev, inode);
-                    // Recreate the target byte for byte. Decoding it as UTF-8
-                    // and replacing what does not fit silently rewrites the
-                    // link to point somewhere else.
-                    let link_target: &std::ffi::OsStr =
-                        std::os::unix::ffi::OsStrExt::from_bytes(&raw[..]);
-                    let _ = std::fs::remove_file(&target);
-                    std::os::unix::fs::symlink(link_target, &target)
-                        .map_err(|e| format!("symlink {}: {}", target.display(), e))?;
-                    return Ok(None);
-                }
+                ensure_parent_nofollow(outdir, &target)?;
 
                 if let Some(ref src) = first_written {
                     let _ = std::fs::remove_file(&target);
@@ -1208,14 +1255,23 @@ fn extract_volume(
                     };
                 }
 
-                let mut file = std::fs::File::create(&target)
-                    .map_err(|e| format!("create {}: {}", target.display(), e))?;
+                // O_NOFOLLOW: the last component must not be a symlink either.
+                let mut file = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&target)
+                        .map_err(|e| format!("create {}: {}", target.display(), e))?
+                };
                 let note = write_file_content(dev, inode, *overflow, sums, &mut verify, &mut file)?;
                 first_written = Some(target.clone());
                 Ok(note)
             })();
 
             let full = manifest_path(dir_name, rel, prefix_volume);
+            if matches!(&outcome, Ok(Some(n)) if n.is_empty()) {
+                continue; // a deferred symlink, reported below
+            }
             match outcome {
                 Err(why) => {
                     report.skipped.push(Skipped { what: full.clone(), why: why.clone() });
@@ -1243,6 +1299,31 @@ fn extract_volume(
                     report.manifest.push(format!(
                         "{}\t{}\t{}\t{}\t{}", status, full, id, inode.size, detail));
                 }
+            }
+        }
+    }
+
+    for (target, raw, full, id, size) in symlinks {
+        let made = ensure_parent_nofollow(outdir, &target).and_then(|()| {
+            if let Ok(m) = std::fs::symlink_metadata(&target) {
+                if m.is_dir() {
+                    return Err(format!("{} is a directory", target.display()));
+                }
+                let _ = std::fs::remove_file(&target);
+            }
+            let link_target: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(&raw[..]);
+            std::os::unix::fs::symlink(link_target, &target)
+                .map_err(|e| format!("symlink {}: {}", target.display(), e))
+        });
+        match made {
+            Ok(()) => {
+                report.files_written += 1;
+                report.bytes_written += size;
+                report.manifest.push(format!("OK\t{}\t{}\t{}\tsymlink recreated", full, id, size));
+            }
+            Err(why) => {
+                report.skipped.push(Skipped { what: full.clone(), why: why.clone() });
+                report.manifest.push(format!("FAILED\t{}\t{}\t{}\t{}", full, id, size, why));
             }
         }
     }

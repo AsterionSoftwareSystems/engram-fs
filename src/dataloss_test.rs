@@ -1117,3 +1117,53 @@ mod f8 {
         assert!(done, "Allocator::load (mount path) with a DAG refcount tree did not finish in 20s");
     }
 }
+
+// ── #9 ─────────────────────────────────────────────────────────────
+
+/// #9: rescue wrote orphans through a `lost+found` symlink the image planted,
+/// outside its output directory.
+#[test]
+fn f9_rescue_never_writes_through_image_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let outside = dir.path().join("OUTSIDE");
+    std::fs::create_dir_all(&outside).unwrap();
+    let path = dir.path().join("evil.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let l = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::Symlink).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, l.id,
+            outside.to_str().unwrap().as_bytes()).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "lost+found", l.id, InodeType::Symlink).unwrap();
+        // Several unlinked inodes, so at least one is likely extracted after
+        // the symlink (HashMap order).
+        for _ in 0..8 {
+            let o = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+            vol.write_file_with_omap(&dev, &mut alloc, &mut omap, o.id, b"PWNED\n").unwrap();
+        }
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        // Destroy the ring (the rescue precondition).
+        let zero = zero_block();
+        for slot in 0..crate::checkpoint::CHECKPOINT_AREA_BLOCKS {
+            dev.write_block(slot, &zero).unwrap();
+        }
+        dev.sync().unwrap();
+    }
+    let mut escaped = 0;
+    for attempt in 0..10 {
+        let out = dir.path().join(format!("out{}", attempt));
+        let rep = crate::rescue::rescue(&path, &out, &crate::rescue::RescueOptions::default());
+        if attempt == 0 { eprintln!("AUDIT rescue result: {:?}", rep.as_ref().map(|r| r.files_written));
+            eprintln!("AUDIT manifest:\n{}", std::fs::read_to_string(out.join("MANIFEST.tsv")).unwrap_or_default()); }
+        escaped = std::fs::read_dir(&outside).unwrap().count();
+        if escaped > 0 { break; }
+    }
+    let names: Vec<_> = std::fs::read_dir(&outside).unwrap()
+        .map(|e| e.unwrap().file_name()).collect();
+    eprintln!("AUDIT files written OUTSIDE the output dir: {:?}", names);
+    assert_eq!(escaped, 0, "rescue wrote {} file(s) outside its output directory", escaped);
+}
