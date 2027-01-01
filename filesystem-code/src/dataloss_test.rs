@@ -404,6 +404,114 @@ mod h1 {
         assert!(clean);
     }
 
+    /// H1 review (Jim): the 255-byte limit is for NEW names only. A longer
+    /// name that already exists must stay reachable: the handlers for
+    /// lookup, unlink, rmdir and rename's old name take `existing_name`, and
+    /// the volume can look such an entry up, rename it short and remove it.
+    #[test]
+    fn h1_existing_long_name_stays_reachable() {
+        use std::ffi::OsStr;
+        let long = n(300, 'L');
+        assert_eq!(crate::fuse_fs::existing_name(OsStr::new(&long)), Ok(long.as_str()));
+        assert_eq!(crate::fuse_fs::entry_name(OsStr::new(&long)), Err(libc::ENAMETOOLONG));
+
+        let (_d, path) = fixture("h1x");
+        let mut s = S::open(&path);
+        let id = s.mk(ROOT_INODE, &long).unwrap(); // as created before the limit
+        assert_eq!(s.lookup(ROOT_INODE, &long), id);
+        {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+            vol.rename_dir_entry_with_omap(dev, alloc, omap, ROOT_INODE, &long, "short").unwrap();
+        }
+        assert_eq!(s.lookup(ROOT_INODE, "short"), id);
+        {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+            vol.remove_dir_entry_with_omap(dev, alloc, omap, ROOT_INODE, "short").unwrap();
+        }
+        assert!(!s.list(ROOT_INODE).0.contains(&"short".to_string()));
+    }
+
+    /// H1 review (Jim, reasoned): after a leaf split has remapped the node's
+    /// OID to its left half, running out of space for the parent (here the
+    /// new root) used to drop the right half. Insert into a full one-leaf
+    /// directory with k free blocks, for every k up to a success: a failed
+    /// insert must leave every existing entry listed.
+    #[test]
+    fn h1e_enospc_during_split_keeps_entries() {
+        let name = |i: usize| format!("{:03}{}", i, n(197, 'e'));
+        let (_d, path) = fixture("h1e");
+        let dir = {
+            let mut s = S::open(&path);
+            let dir = s.mkdir(ROOT_INODE, "d");
+            // 19 entries of 213 bytes (+16 header) fill a 4064-byte node; the
+            // 20th splits it, and the split leaf is the root.
+            for i in 0..19 { s.mk(dir, &name(i)).unwrap(); }
+            s.commit();
+            dir
+        };
+        let mut failures = 0;
+        for k in 0..80u64 {
+            let p = path.with_extension(format!("k{}.img", k));
+            std::fs::copy(&path, &p).unwrap();
+            let mut s = S::open(&p);
+            while s.alloc.free_count() > k { s.alloc.alloc().unwrap(); }
+            let (before, _) = s.list(dir);
+            let r: Result<(), String> = {
+                let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+                vol.create_inode_with_omap(dev, alloc, omap, InodeType::File)
+                    .map_err(|e| e.to_string())
+                    .and_then(|i| vol.add_dir_entry_with_omap(dev, alloc, omap, dir, &name(99),
+                        i.id, InodeType::File).map_err(|e| e.to_string()))
+            };
+            let (after, dmg) = s.list(dir);
+            std::fs::remove_file(&p).ok();
+            if r.is_ok() {
+                assert!(after.contains(&name(99)), "insert reported Ok but the entry is missing");
+                assert!(s.vol.lookup_dir_entry_with_omap(&s.dev, &s.omap, dir, &name(0)).is_ok());
+                break;
+            }
+            failures += 1;
+            let lost: Vec<_> = before.iter().filter(|x| !after.contains(x)).collect();
+            assert!(lost.is_empty(), "{} free: failed insert ({:?}) lost {} entries; damage {}",
+                k, r.err(), lost.len(), dmg);
+        }
+        assert!(failures > 0, "the insert never ran out of space");
+    }
+
+    /// The same hazard one layer down, where no volume pre-check stands in
+    /// front: a B-tree insert that splits the root leaf with k free blocks,
+    /// for every k up to a success. A failure must leave every key readable.
+    #[test]
+    fn h1e_btree_enospc_during_split_keeps_keys() {
+        let (_d, path) = fixture("h1f");
+        let key = |i: usize| format!("{:03}{}", i, n(197, 'k')).into_bytes();
+        let mut failures = 0;
+        for k in 0..40u64 {
+            let mut s = S::open(&path);
+            let mut tree = crate::btree::BTree::new_versioned();
+            for i in 0..19 {
+                let S { ref dev, ref mut alloc, ref mut omap, .. } = s;
+                tree.insert_with_omap(dev, alloc, omap, key(i), vec![1u8; 9]).unwrap();
+            }
+            while s.alloc.free_count() > k { s.alloc.alloc().unwrap(); }
+            let r = {
+                let S { ref dev, ref mut alloc, ref mut omap, .. } = s;
+                tree.insert_with_omap(dev, alloc, omap, key(99), vec![1u8; 9])
+            };
+            let mut seen = Vec::new();
+            let walk = tree.for_each_with_omap(&s.dev, &s.omap, |kk, _| { seen.push(kk.to_vec()); true });
+            if r.is_ok() {
+                assert!(seen.contains(&key(99)));
+                break;
+            }
+            failures += 1;
+            let lost = (0..19).filter(|&i| !seen.contains(&key(i))).count();
+            assert!(walk.is_ok() && lost == 0, "{} free: failed insert ({:?}) lost {} keys (walk {:?})",
+                k, r.err(), lost, walk.err());
+        }
+        assert!(failures > 0, "the insert never ran out of space");
+    }
+
     /// H1 part 2: the FUSE handlers refuse names over the advertised 255.
     #[test]
     fn h1_fuse_names_over_255_are_enametoolong() {
@@ -713,4 +821,299 @@ fn f5_retained_generation_covers_every_volume() {
         eprintln!("AUDIT checkpoint_rollback(c2) failed: {:?}", c2.err());
     }
     assert_eq!(freed, 0, "repair freed {} blocks the retained generation holds", freed);
+}
+
+// ── #6 ─────────────────────────────────────────────────────────────
+
+/// #6: truncate released the tail blocks before its fallible steps; on a
+/// full container the failed truncate left the inode pointing at rc-0 blocks.
+#[test]
+fn f6_truncate_enospc_keeps_inode_blocks_referenced() {
+    let (_d, path) = fixture("f6");
+    let (mut dev, mut alloc, mut sb) = open(&path);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![7u8; 20 * BLOCK_SIZE]).unwrap();
+    vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "big.bin", f.id, InodeType::File).unwrap();
+    // Commit so the file's blocks belong to a durable checkpoint (tail CoW must relocate).
+    vol.sync_record();
+    omap.flush(&dev, &mut alloc).unwrap();
+    alloc.flush(&mut dev).unwrap();
+    sb.volume_root = vol.inode_tree_root();
+    sb.omap_root = omap.root();
+    checkpoint_commit_retaining(&mut dev, &mut sb, &mut alloc).unwrap();
+
+    // Container full (metadata allocations are not reserve-limited).
+    let mut n = 0;
+    while alloc.alloc().is_ok() { n += 1; }
+    eprintln!("exhausted pool with {} allocations, free={}", n, alloc.free_count());
+
+    let before = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+    let r = vol.truncate_with_omap(&dev, &mut alloc, &mut omap, f.id, 5 * BLOCK_SIZE as u64 + 100);
+    eprintln!("truncate result: {:?}", r.as_ref().err().map(|e| e.to_string()));
+    assert!(r.is_err());
+    let after = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+    let dangling: Vec<_> = after.all_block_addrs()
+        .filter(|a| alloc.refcount(*a).unwrap() == 0).collect();
+    eprintln!("stored inode size {}->{}; {} referenced blocks now have refcount 0",
+        before.size, after.size, dangling.len());
+    assert!(dangling.is_empty(), "failed truncate left {} reachable blocks at rc=0", dangling.len());
+}
+
+
+// ── #6b ────────────────────────────────────────────────────────────
+// The audit's SUSPECTED sites of the same release-before-persist order. Each
+// test faults the Nth device write of one operation on committed data, for
+// every N up to a run that succeeds, and checks the inodes that must still be
+// readable for a block whose refcount is gone.
+//
+// Faultdev cannot reach these: operations write into the block cache and
+// the device sees nothing until commit. Running out of space can: every
+// allocation inside an operation is a point where it may stop.
+
+/// ENOSPC sweep: run `op` on a fresh copy of the committed image with exactly
+/// k blocks left, for k = 0, 1, 2... until it succeeds. After each failure the
+/// inodes `still_linked` returns must reference no rc-0 block.
+fn fault_sweep(
+    tag: &str,
+    setup: impl FnOnce(&std::path::Path) -> Vec<crate::inode::InodeId>,
+    mut op: impl FnMut(&mut BlockDevice, &mut Allocator, &Superblock, &[crate::inode::InodeId])
+        -> (Result<(), String>, Volume, crate::omap::ObjectMap),
+    mut still_linked: impl FnMut(&BlockDevice, &Volume, &crate::omap::ObjectMap, crate::inode::InodeId)
+        -> Option<crate::inode::Inode>,
+) -> (u64, Vec<String>) {
+    let (_d, path) = fixture(tag);
+    let ids = setup(&path);
+    let mut failures = 0;
+    let mut bad = Vec::new();
+    for k in 0..200u64 {
+        let p = path.with_extension(format!("k{}.img", k));
+        std::fs::copy(&path, &p).unwrap();
+        let (mut dev, mut alloc, sb) = open(&p);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        while alloc.free_count() > k {
+            alloc.alloc().unwrap();
+        }
+        // The check reads through the volume and omap the operation left in
+        // memory: that, with `alloc`, is the state the next commit writes.
+        let (r, vol, omap) = op(&mut dev, &mut alloc, &sb, &ids);
+        if r.is_ok() { std::fs::remove_file(&p).ok(); break; }
+        failures += 1;
+        for &id in &ids {
+            if let Some(ino) = still_linked(&dev, &vol, &omap, id) {
+                let dangling: Vec<_> = ino.all_block_addrs()
+                    .filter(|a| alloc.refcount(*a).unwrap() == 0).collect();
+                if !dangling.is_empty() {
+                    bad.push(format!("{} free: failed ({:?}), inode {} keeps {} rc-0 blocks {:?} of {:?}",
+                        k, r.as_ref().err(), id, dangling.len(), dangling,
+                        ino.extents.iter().map(|e| (e.start, e.count)).collect::<Vec<_>>()));
+                }
+            }
+        }
+        std::fs::remove_file(&p).ok();
+    }
+    (failures, bad)
+}
+
+/// A committed file of `blocks` blocks filled with `fill`, linked at `name`.
+fn committed_file(path: &std::path::Path, name: &str, blocks: usize, fill: u8) -> crate::inode::InodeId {
+    let (mut dev, mut alloc, mut sb) = open(path);
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![fill; blocks * BLOCK_SIZE]).unwrap();
+    vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, name, f.id, InodeType::File).unwrap();
+    crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    f.id
+}
+
+fn root_vol(dev: &BlockDevice, sb: &Superblock) -> (Volume, crate::omap::ObjectMap) {
+    let (record, omap) = crate::fuse_fs::load_volume(dev, sb, "root", false).unwrap();
+    (Volume::open_versioned(record, sb.sampling_factor), omap)
+}
+
+fn inode_of(dev: &BlockDevice, vol: &Volume, omap: &crate::omap::ObjectMap, id: crate::inode::InodeId)
+    -> Option<crate::inode::Inode>
+{
+    vol.get_inode_with_omap(dev, omap, id).ok()
+}
+
+fn report_6b(site: &str, failures: u64, bad: &[String]) {
+    eprintln!("AUDIT 6b {}: {} failed runs, {} with rc-0 blocks {:?}", site, failures, bad.len(),
+        bad.iter().take(3).collect::<Vec<_>>());
+    assert!(failures > 0, "{}: it never ran out of space", site);
+    assert!(bad.is_empty(), "{}: a failed operation left a linked inode at rc-0 blocks", site);
+}
+
+/// 6b write_data_bulk: overwriting committed blocks CoWs each one, releasing
+/// the old block at once, and stores the inode only after the loop. Did NOT
+/// reproduce on 972580c (every failure left the inode consistent), so the
+/// code is unchanged; kept as a guard.
+#[test]
+fn f6b_overwrite_write_enospc_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("w6b",
+        |p| vec![committed_file(p, "w.bin", 12, 3)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let r = vol.write_at_with_omap(dev, alloc, &mut omap, ids[0], 0, &vec![9u8; 12 * BLOCK_SIZE])
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("write_data_bulk", f, &bad);
+}
+
+/// 6b clone.rs:197: reflinking onto a file that has data released the
+/// destination's blocks before storing its new extents.
+#[test]
+fn f6b_reflink_onto_existing_enospc_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("c6b",
+        |p| vec![committed_file(p, "src.bin", 6, 1), committed_file(p, "dst.bin", 6, 2)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let r = crate::clone::clone_blocks_to_existing_with_omap(dev, alloc, &mut vol, &mut omap, ids[0], ids[1])
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("clone_blocks_to_existing", f, &bad);
+}
+
+/// 6b clone.rs:342: a range clone unrefs each replaced destination block
+/// before the inode update that drops it.
+#[test]
+fn f6b_clone_range_enospc_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("r6b",
+        |p| vec![committed_file(p, "src.bin", 6, 1), committed_file(p, "dst.bin", 6, 2)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let r = crate::clone::clone_range_with_omap(dev, alloc, &mut vol, &mut omap, ids[0], ids[1],
+                0, 0, 4 * BLOCK_SIZE as u64, sb.sampling_factor)
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("clone_range", f, &bad);
+}
+
+/// 6b volume.rs cross-volume move: the source's blocks were released before
+/// its directory entry was removed. Did NOT reproduce on 972580c under
+/// ENOSPC (no failure lands between the two), so the code is unchanged; kept
+/// as a guard.
+#[test]
+fn f6b_cross_volume_move_enospc_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("m6b",
+        |p| {
+            crate::fuse_fs::volume_create(p.to_str().unwrap(), "B", 0, 0, None).unwrap();
+            vec![committed_file(p, "mv.bin", 6, 4)]
+        },
+        |dev, alloc, sb, ids| {
+            let (mut sv, mut so) = root_vol(dev, sb);
+            let (brec, mut bo) = crate::fuse_fs::load_volume(dev, sb, "B", false).unwrap();
+            let mut bv = Volume::open_versioned(brec, sb.sampling_factor);
+            let r = crate::volume::move_file_cross_volume(dev, alloc, &mut sv, &mut so, &mut bv, &mut bo,
+                ROOT_INODE, "mv.bin", ROOT_INODE, "mv.bin")
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, sv, so)
+        },
+        // Only a file still linked in the source must stay readable.
+        |dev, vol, omap, id| {
+            let linked = vol.lookup_dir_entry_with_omap(dev, omap, ROOT_INODE, "mv.bin").ok().flatten();
+            linked.filter(|e| e.inode_id == id).and_then(|_| vol.get_inode_with_omap(dev, omap, id).ok())
+        });
+    report_6b("move_file_cross_volume", f, &bad);
+}
+
+/// #6 ordering: truncate a committed file with k free blocks, every k. Its
+/// tail CoW released the old block at once and the removed blocks came first.
+#[test]
+fn f6_truncate_enospc_sweep_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("t6",
+        |p| vec![committed_file(p, "t.bin", 20, 7)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let r = vol.truncate_with_omap(dev, alloc, &mut omap, ids[0], 5 * BLOCK_SIZE as u64 + 100)
+                .map_err(|e| e.to_string());
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("truncate", f, &bad);
+}
+
+// ── #8 ─────────────────────────────────────────────────────────────
+// Jim's fs-d repros: a 41-block DAG (every level's 16 children are the
+// same node) passes checksum, ordering and count checks, and the walk visited
+// 16^40 leaves. Reached from mount (Allocator::load) and fsck.
+mod f8 {
+    use crate::allocator::Allocator;
+    use crate::block::BlockDevice;
+    use crate::btree::{BTree, BTreeNode};
+    use crate::checkpoint::FIRST_DATA_BLOCK;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// Build `levels` internal levels, each a single node whose `fanout` children
+    /// all point at the next level's single node; bottom is one leaf. 0 cycles,
+    /// passes checksums, ordering and child-count checks.
+    fn build_dag(dev: &BlockDevice, base: u64, levels: u64, fanout: usize) -> u64 {
+        let leaf_addr = base + levels;
+        let mut leaf = BTreeNode::new_leaf();
+        leaf.keys.push(7u64.to_le_bytes().to_vec());
+        leaf.values.push(3u32.to_le_bytes().to_vec());
+        dev.write_block_plain(leaf_addr, &leaf.to_block().unwrap()).unwrap();
+        for lvl in (0..levels).rev() {
+            let addr = base + lvl;
+            let child = addr + 1;
+            let mut n = BTreeNode::new_internal();
+            for k in 1..fanout {
+                n.keys.push((k as u64).to_be_bytes().to_vec());
+            }
+            n.children = vec![child; fanout];
+            dev.write_block_plain(addr, &n.to_block().unwrap()).unwrap();
+        }
+        dev.sync().unwrap();
+        base
+    }
+
+    fn finishes_within<F: FnOnce() + Send + 'static>(secs: u64, f: F) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { f(); let _ = tx.send(()); });
+        rx.recv_timeout(Duration::from_secs(secs)).is_ok()
+    }
+
+    #[test]
+    fn f8_btree_dag_for_each_terminates() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dag.img");
+        let dev = BlockDevice::create(&path, 200).unwrap();
+        let root = build_dag(&dev, 100, 40, 16);
+        drop(dev);
+        let done = finishes_within(20, move || {
+            let dev = BlockDevice::open(&path).unwrap();
+            let mut n = 0u64;
+            let r = BTree::with_root(root).plain().for_each(&dev, |_k, _v| { n += 1; true });
+            eprintln!("for_each returned {:?} after {} leaf visits", r.is_ok(), n);
+            let _ = dir;
+        });
+        assert!(done, "BTree::for_each on a 41-block DAG did not finish in 20s (16^40 leaf visits)");
+    }
+
+    #[test]
+    fn f8_allocator_load_dag_refcount_tree_terminates() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dag2.img");
+        let total = 400u64;
+        let dev = BlockDevice::create(&path, total).unwrap();
+        let root = build_dag(&dev, 300, 40, 16);
+        drop(dev);
+        let done = finishes_within(20, move || {
+            let mut dev = BlockDevice::open(&path).unwrap();
+            let r = Allocator::load(&mut dev, 1, FIRST_DATA_BLOCK, root, total, 0);
+            eprintln!("Allocator::load returned ok={}", r.is_ok());
+            let _ = dir;
+        });
+        assert!(done, "Allocator::load (mount path) with a DAG refcount tree did not finish in 20s");
+    }
 }
