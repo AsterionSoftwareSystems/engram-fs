@@ -308,9 +308,14 @@ fn commit_inner(
     // Safety: these blocks were freed during transaction N-1, so only
     // checkpoints N-2 and older reference them. Checkpoint N-1 (the rollback
     // target) does not, and neither does the checkpoint about to be written.
-    if alloc.end_transaction() > 0 {
+    //
+    // Only once per durable commit: a retry after a failed attempt must not
+    // rotate again, or it would release blocks the newest durable checkpoint
+    // still references (`begin_commit_rotation`).
+    if alloc.begin_commit_rotation() {
         alloc.flush(dev).map_err(|e| CheckpointError::Recovery(
             format!("flush after releasing retained blocks: {}", e)))?;
+        alloc.rotation_flushed();
     }
 
     // The allocator owns these two trees, and flushing them rewrites their
