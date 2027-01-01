@@ -17,6 +17,7 @@
 #include <linux/mpage.h>
 #include <linux/xattr.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include "engram.h"
 #include "engram_parse.h"
 #include "btree.h"
@@ -182,11 +183,20 @@ static int engram_load_overflow_extents(struct super_block *sb,
 			return -EINVAL;
 		}
 
-		for (i = 0; i < oh.count && loaded < total_count; i++) {
-			size_t off = ENGRAM_OVERFLOW_OFF_EXTENTS + i * ENGRAM_EXTENT_SIZE;
+		/* Rust refuses a block claiming more than fits (inode.rs
+		 * "extent count exceeds"); serving a prefix would read the
+		 * rest of the file as holes. */
+		if (oh.count > ENGRAM_EXTENTS_PER_OVERFLOW ||
+		    oh.count > total_count - loaded) {
+			pr_err("engram: overflow block %llu: bad extent count %u\n",
+			       addr, oh.count);
+			brelse(bh);
+			kvfree(extents);
+			return -EUCLEAN;
+		}
 
-			if (off + ENGRAM_EXTENT_SIZE > ENGRAM_FLETCHER64_OFFSET)
-				break;
+		for (i = 0; i < oh.count; i++) {
+			size_t off = ENGRAM_OVERFLOW_OFF_EXTENTS + i * ENGRAM_EXTENT_SIZE;
 
 			engram_parse_extent(data + off, &extents[loaded]);
 			loaded++;
@@ -196,8 +206,43 @@ static int engram_load_overflow_extents(struct super_block *sb,
 		brelse(bh);
 	}
 
+	if (loaded != total_count) {
+		pr_err("engram: overflow chain ended after %u of %u extents\n",
+		       loaded, total_count);
+		kvfree(extents);
+		return -EUCLEAN;
+	}
+
 	*out_extents = extents;
 	*out_count = loaded;
+	return 0;
+}
+
+/*
+ * Port of Rust validate_extents() (inode.rs): a file or symlink extent must
+ * neither wrap the address space nor run past the container. Directories keep
+ * an OID in extents[0].start, which is not a block address, and holes have no
+ * physical storage.
+ */
+static int engram_validate_extents(u8 type, const struct engram_extent *ext,
+				   u32 n, u64 total_blocks)
+{
+	u32 i;
+
+	if (type == ENGRAM_INODE_TYPE_DIR)
+		return 0;
+	for (i = 0; i < n; i++) {
+		u64 end;
+
+		if (ext[i].start == 0)
+			continue;
+		if (check_add_overflow(ext[i].start, ext[i].count, &end) ||
+		    end > total_blocks) {
+			pr_err("engram: extent %u out of range: start=%llu count=%llu total=%llu\n",
+			       i, ext[i].start, ext[i].count, total_blocks);
+			return -EUCLEAN;
+		}
+	}
 	return 0;
 }
 
@@ -307,6 +352,11 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 			ei->num_extents = 0;
 		}
 	}
+
+	err = engram_validate_extents(disk_ino.inode_type, ei->extents,
+				      ei->num_extents, sbi->esb.block_count);
+	if (err)
+		goto fail;
 
 	/* Set VFS inode fields */
 	inode->i_ino = ino;
