@@ -432,9 +432,13 @@ static int btree_for_each_impl(struct super_block *sb,
 	struct btree_stack st = { .sp = 0, .cap = BTREE_STACK_INIT };
 	int err = 0;
 	/* A child-pointer cycle keeps the stack SHALLOW (pop A, push B, pop B,
-	 * push A ...) so the stack bound alone cannot terminate it. Cap total
-	 * node visits: 4M nodes = 16 GB of pure B-tree — beyond any sane tree. */
-	u32 visited = 0;
+	 * push A ...) and a DAG (every child pointing at the same next node)
+	 * multiplies visits per level, so the stack bound alone cannot end
+	 * either. A real tree cannot have more nodes than the container has
+	 * blocks: cap total visits there (and at 4M for huge containers), so a
+	 * crafted image costs at most one pass over the device, not hours. */
+	u64 visited = 0;
+	u64 visit_cap = min_t(u64, ENGRAM_SB(sb)->esb.block_count, 4u << 20);
 
 	if (tree->root == 0)
 		return 0;
@@ -459,7 +463,7 @@ static int btree_for_each_impl(struct super_block *sb,
 		 * detector before the visit cap ends it. */
 		cond_resched();
 
-		if (++visited > (4u << 20)) {
+		if (++visited > visit_cap) {
 			pr_err("engram: btree: node visit cap exceeded — cycle in child pointers?\n");
 			err = -ELOOP;
 			goto out;
