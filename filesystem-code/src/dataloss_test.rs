@@ -1,0 +1,538 @@
+//! t-2148 regression tests for the data-loss findings of the t-2140 core
+//! audit (research/engram-fs/audit-core-jim.md). Each test fails on 972580c
+//! and passes with its fix. Repros adapted from Jim's zz_audit_test.rs.
+
+use crate::allocator::Allocator;
+use crate::block::{BlockDevice, zero_block};
+use crate::checkpoint::{checkpoint_commit_retaining, checkpoint_recover};
+use crate::faultdev::{Armed, Fault};
+use crate::inode::{InodeType, ROOT_INODE};
+use crate::block::BLOCK_SIZE;
+use crate::superblock::Superblock;
+use crate::volume::Volume;
+use tempfile::TempDir;
+
+fn fixture(name: &str) -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(format!("{}.img", name));
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
+    crate::fuse_fs::populate_test_data(img).unwrap();
+    (dir, path)
+}
+
+fn open(path: &std::path::Path) -> (BlockDevice, Allocator, Superblock) {
+    let mut dev = BlockDevice::open(path).unwrap();
+    let sb = checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(
+        &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    (dev, alloc, sb)
+}
+
+/// F1: a commit that fails, followed by a retry, releases blocks the last
+/// DURABLE checkpoint still references (deferred-free rotation is not undone
+/// on failure). Reallocating one and crashing leaves hello.txt with foreign
+/// content after recovery.
+#[test]
+fn f1_failed_commit_retry_keeps_durable_checkpoint_blocks() {
+    let (_d, path) = fixture("f1");
+    let durable_seq;
+    let victim;
+    {
+        let (mut dev, mut alloc, mut sb) = open(&path);
+        durable_seq = sb.checkpoint_seq;
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let hello = vol.lookup_dir_entry_with_omap(&dev, &omap, ROOT_INODE, "hello.txt").unwrap().unwrap();
+        let inode = vol.get_inode_with_omap(&dev, &omap, hello.inode_id).unwrap();
+        victim = inode.extents.iter().find(|e| !e.is_hole()).unwrap().start;
+
+        // Delete hello.txt in the current transaction (its block is deferred).
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "hello.txt").unwrap();
+        crate::clone::release_file_blocks(&mut alloc, &mut vol, &inode).unwrap();
+        vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, hello.inode_id).unwrap();
+        omap.flush(&dev, &mut alloc).unwrap();
+        alloc.flush(&mut dev).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+
+        // Attempt 1 fails at its first physical write.
+        {
+            let _a = Armed::new(1, Fault::Fail);
+            let r = checkpoint_commit_retaining(&mut dev, &mut sb, &mut alloc);
+            eprintln!("attempt 1: {:?}", r.as_ref().err().map(|e| e.to_string()));
+            assert!(r.is_err());
+        }
+        assert!(alloc.is_used(victim).unwrap(), "attempt 1 already released victim");
+        // Attempt 2 (the retry) also fails.
+        let mut sb2 = sb.clone();
+        {
+            let _a = Armed::new(1, Fault::Fail);
+            let r = checkpoint_commit_retaining(&mut dev, &mut sb2, &mut alloc);
+            eprintln!("attempt 2: {:?}", r.as_ref().err().map(|e| e.to_string()));
+        }
+        let on_disk_seq = checkpoint_recover(&dev).unwrap().checkpoint_seq;
+        eprintln!("durable seq before={} after two failed commits={} victim={} victim_used={}",
+            durable_seq, on_disk_seq, victim, alloc.is_used(victim).unwrap());
+        assert_eq!(on_disk_seq, durable_seq);
+        assert!(alloc.is_used(victim).unwrap(),
+            "the retry released a block the durable checkpoint still references");
+
+        // The allocator now hands the victim to someone else.
+        let mut got = false;
+        for _ in 0..4000 {
+            match alloc.alloc() { Ok(a) if a == victim => { got = true; break; } Ok(_) => {}, Err(_) => break }
+        }
+        eprintln!("victim reallocated: {}", got);
+        if got {
+            let mut junk = zero_block();
+            junk.iter_mut().for_each(|b| *b = b'X');
+            dev.write_block(victim, &junk).unwrap();
+            dev.sync().unwrap();
+        }
+        // crash: drop without committing
+    }
+    let (dev, alloc, sb) = open(&path);
+    eprintln!("recovered seq={}", sb.checkpoint_seq);
+    let (record, omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let vol = Volume::open_versioned(record, sb.sampling_factor);
+    let hello = vol.lookup_dir_entry_with_omap(&dev, &omap, ROOT_INODE, "hello.txt").unwrap()
+        .expect("hello.txt exists in the recovered checkpoint");
+    let inode = vol.get_inode_with_omap(&dev, &omap, hello.inode_id).unwrap();
+    let data = vol.read_at_with_omap(&dev, &alloc, &omap, hello.inode_id, 0, inode.size).unwrap();
+    eprintln!("hello.txt after recovery = {:?}", String::from_utf8_lossy(&data));
+    assert_eq!(data, b"Hello from engram-fs!\n", "recovered checkpoint reads foreign content");
+}
+
+
+fn load(dev: &BlockDevice, sb: &Superblock) -> (Volume, crate::omap::ObjectMap) {
+    let (record, omap) = crate::fuse_fs::load_volume(dev, sb, "root", false).unwrap();
+    (Volume::open_versioned(record, sb.sampling_factor), omap)
+}
+
+/// #2: ObjectMap::flush drained `pending` before inserting; an error partway
+/// lost the remaining mappings and the next commit made the loss durable.
+#[test]
+fn f2_omap_flush_error_keeps_pending_mappings() {
+    let (_d, path) = fixture("omapflush");
+    let (mut dev, mut alloc, mut sb) = open(&path);
+    let (mut vol, mut omap) = load(&dev, &sb);
+    for i in 0..40u8 {
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![i; BLOCK_SIZE]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("n{}.bin", i), f.id, InodeType::File).unwrap();
+    }
+    let pending_before = omap.pending_count();
+    // Exhaust the container (ENOSPC).
+    let mut held = Vec::new();
+    while let Ok(b) = alloc.alloc() { held.push(b); }
+    let r = omap.flush(&dev, &mut alloc);
+    let pending_after_err = omap.pending_count();
+    eprintln!("AUDIT F6: pending before={} flush#1={:?} pending after failed flush={}",
+        pending_before, r.as_ref().err().map(|e| e.to_string()), pending_after_err);
+    assert!(r.is_err(), "flush did not hit ENOSPC");
+    for b in held { alloc.unref_block(b).unwrap(); }
+    // Space is back; the session's next checkpoint goes through.
+    crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    drop(dev);
+    let (mut dev, mut alloc, sb) = open(&path);
+    let (vol, omap) = load(&dev, &sb);
+    let listed = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).map(|v| v.len());
+    let report = crate::fsck::fsck(&mut dev, &mut alloc, &sb);
+    eprintln!("AUDIT F6: after retry+commit: root listing = {:?}; fsck clean = {}\n{}",
+        listed.as_ref().map_err(|e| e.to_string()), report.is_clean(),
+        format!("{}", report).lines().take(12).collect::<Vec<_>>().join("\n"));
+    assert!(pending_after_err > 0 || r.is_ok(), "AUDIT F6 CONFIRMED: failed flush dropped {} pending mappings", pending_before);
+    assert!(report.is_clean() && listed.is_ok(), "AUDIT F6 CONFIRMED: committed image is damaged");
+}
+
+// ── H1 ─────────────────────────────────────────────────────────────
+// Jim's t-2150 repros (fs-a zz_t2150_hazards.rs), in their own module so
+// their helpers do not collide with the ones above.
+mod h1 {
+
+    use crate::allocator::Allocator;
+    use crate::block::BlockDevice;
+    use crate::checkpoint::{checkpoint_commit, checkpoint_recover};
+    use crate::fuse_fs::{load_container_omap, load_volume};
+    use crate::inode::{InodeId, InodeType, ROOT_INODE};
+    use crate::omap::ObjectMap;
+    use crate::superblock::Superblock;
+    use crate::volume::{Volume, VolumeCatalog};
+    use tempfile::TempDir;
+
+    /// 4096 - 8 (fletcher) - 24 (trailer) - 16 (header) - 4 (kl+vl) - 9 (value).
+    const MAX_FIT_NAME: usize = 4035;
+
+    struct S {
+        dev: BlockDevice,
+        alloc: Allocator,
+        sb: Superblock,
+        vol: Volume,
+        omap: ObjectMap,
+    }
+
+    fn open_alloc(path: &std::path::Path) -> (BlockDevice, Allocator, Superblock) {
+        let mut dev = BlockDevice::open(path).unwrap();
+        let sb = checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        if sb.cab_start != 0 && sb.cab_block_count > 0 {
+            alloc.load_cab(&mut dev, sb.cab_start, sb.cab_block_count).unwrap();
+        }
+        alloc.set_checksum_tree_root(sb.checksum_tree_root);
+        (dev, alloc, sb)
+    }
+
+    impl S {
+        fn open(path: &std::path::Path) -> S {
+            let (dev, mut alloc, sb) = open_alloc(path);
+            alloc.set_transaction_id(sb.checkpoint_seq + 1);
+            let (record, omap) = load_volume(&dev, &sb, "root", false).unwrap();
+            let vol = Volume::open_versioned(record, sb.sampling_factor);
+            S { dev, alloc, sb, vol, omap }
+        }
+
+        /// Same commit sequence as populate_test_data.
+        fn commit(mut self) {
+            let S { ref mut dev, ref mut alloc, ref mut sb, ref mut vol, ref mut omap } = self;
+            vol.sync_record();
+            sb.volume_root = vol.inode_tree_root();
+            sb.next_inode_id = vol.record.next_inode_id;
+            sb.used_blocks = vol.used_blocks();
+            omap.flush(dev, alloc).unwrap();
+            sb.omap_root = omap.root();
+            sb.next_oid = omap.next_oid();
+            if sb.volume_catalog_root != 0 {
+                vol.record.omap_root = omap.root();
+                vol.record.next_oid = omap.next_oid();
+                let mut co = load_container_omap(sb);
+                let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
+                cat.update(dev, alloc, &mut co, &vol.record).unwrap();
+                co.flush(dev, alloc).unwrap();
+                sb.container_omap_root = co.root();
+                sb.container_omap_next_oid = co.next_oid();
+                sb.volume_catalog_root = cat.root();
+            }
+            alloc.flush(dev).unwrap();
+            sb.refcount_tree_root = alloc.refcount_tree_root();
+            sb.checksum_tree_root = alloc.checksum_tree_root();
+            checkpoint_commit(dev, sb, alloc).unwrap();
+            dev.sync().unwrap();
+        }
+
+        fn mk(&mut self, parent: InodeId, name: &str) -> Result<InodeId, String> {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *self;
+            let i = vol.create_inode_with_omap(dev, alloc, omap, InodeType::File).unwrap();
+            match vol.add_dir_entry_with_omap(dev, alloc, omap, parent, name, i.id, InodeType::File) {
+                Ok(()) => Ok(i.id),
+                Err(e) => {
+                    let _ = vol.delete_inode_with_omap(dev, alloc, omap, i.id); // as fuse create does
+                    Err(e.to_string())
+                }
+            }
+        }
+
+        fn mkdir(&mut self, parent: InodeId, name: &str) -> InodeId {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *self;
+            let i = vol.create_inode_with_omap(dev, alloc, omap, InodeType::Directory).unwrap();
+            vol.add_dir_entry_with_omap(dev, alloc, omap, parent, name, i.id, InodeType::Directory).unwrap();
+            i.id
+        }
+
+        fn lookup(&self, parent: InodeId, name: &str) -> InodeId {
+            self.vol.lookup_dir_entry_with_omap(&self.dev, &self.omap, parent, name).unwrap().unwrap().inode_id
+        }
+
+        /// Tolerant listing: (names with their lengths, damage description).
+        fn list(&self, dir: InodeId) -> (Vec<String>, String) {
+            let (e, dmg) = self.vol.list_dir_entries_tolerant_with_omap(&self.dev, &self.omap, dir).unwrap();
+            (e.into_iter().map(|e| e.name).collect(), format!("{:?}", dmg))
+        }
+    }
+
+    fn short(names: &[String]) -> Vec<String> {
+        names.iter().map(|n| if n.len() > 12 { format!("{}..(len {})", &n[..4], n.len()) } else { n.clone() }).collect()
+    }
+
+    fn fixture(tag: &str) -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(format!("{}.img", tag));
+        crate::fuse_fs::mkfs(path.to_str().unwrap(), 4000).unwrap();
+        crate::fuse_fs::populate_test_data(path.to_str().unwrap()).unwrap();
+        (dir, path)
+    }
+
+    /// fsck the committed image; print findings; then try fsck_repair on a copy.
+    fn fsck_and_repair(path: &std::path::Path, tag: &str) -> bool {
+        let (mut dev, alloc, sb) = open_alloc(path);
+        let rep = crate::fsck::fsck(&mut dev, &alloc, &sb);
+        eprintln!("[{}] fsck clean={} findings={}", tag, rep.is_clean(), rep.findings.len());
+        for f in rep.findings.iter().take(12) {
+            eprintln!("[{}]   {:?} {}: {}", tag, f.severity, f.category, &f.message[..f.message.len().min(200)]);
+        }
+        let clean = rep.is_clean();
+        drop(dev);
+        let copy = path.with_extension("repair.img");
+        std::fs::copy(path, &copy).unwrap();
+        let (mut dev, mut alloc, mut sb) = open_alloc(&copy);
+        match crate::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb) {
+            Ok(r) => eprintln!("[{}] fsck_repair: dirs_rebuilt={} relinked={} orphans_freed={} refcounts_fixed={} post_clean={}",
+                tag, r.dirs_rebuilt, r.inodes_relinked, r.orphans_freed, r.refcounts_fixed, r.post_repair_clean),
+            Err(e) => eprintln!("[{}] fsck_repair error: {}", tag, e),
+        }
+        drop(dev);
+        let s = S::open(&copy);
+        if let Ok(Some(lf)) = s.vol.lookup_dir_entry_with_omap(&s.dev, &s.omap, ROOT_INODE, "lost+found") {
+            eprintln!("[{}] after repair lost+found: {:?}", tag, short(&s.list(lf.inode_id).0));
+        }
+        let docs = s.vol.lookup_dir_entry_with_omap(&s.dev, &s.omap, ROOT_INODE, "docs").ok().flatten();
+        if let Some(d) = docs {
+            eprintln!("[{}] after repair /docs: {:?}", tag, short(&s.list(d.inode_id).0));
+        }
+        clean
+    }
+
+    fn n(len: usize, c: char) -> String { std::iter::repeat(c).take(len).collect() }
+
+    /// H1 exact reproduction of specgen: 255, 256, 1000 then 4000 in /docs.
+    #[test]
+    fn h1a_oversized_name_keeps_prior_entries_and_fsck_clean() {
+        let (_d, path) = fixture("h1a");
+        let mut s = S::open(&path);
+        let docs = s.lookup(ROOT_INODE, "docs");
+        for len in [255usize, 256, 1000] { s.mk(docs, &n(len, 'n')).unwrap(); }
+        let (before, _) = s.list(docs);
+        let r = s.mk(docs, &n(4000, 'n'));
+        eprintln!("[h1a] 4000-byte insert result: {:?}", r.as_ref().map(|_| ()).map_err(|e| e.clone()));
+        let (after_mem, dmg) = s.list(docs);
+        eprintln!("[h1a] before={:?}\n[h1a] after (in memory)={:?} damage={}", short(&before), short(&after_mem), dmg);
+        s.commit();
+
+        let s = S::open(&path);
+        let (after, _) = s.list(docs);
+        eprintln!("[h1a] after commit+reopen={:?}", short(&after));
+        let clean = fsck_and_repair(&path, "h1a");
+
+        // Jim's repro asserted this insert must fail. It fits a node on its
+        // own (4013 of 4048 bytes), so with byte-chosen split points it now
+        // succeeds, beside readme.txt. What matters is the same either way:
+        // nothing already there is lost, and a success is really there.
+        if r.is_ok() {
+            assert!(after.contains(&n(4000, 'n')), "insert reported Ok but the entry is missing");
+        }
+        let _ = MAX_FIT_NAME;
+        for name in &before {
+            assert!(after.contains(name), "entry {:?} lost after a FAILED insert", short(&[name.clone()]));
+        }
+        assert!(clean, "fsck must be clean after a failed insert");
+    }
+
+    /// H1 control: the largest name that fits (4035) inserts and lists, in an
+    /// empty dir and in /docs beside readme.txt; 4036 is refused with nothing lost.
+    #[test]
+    fn h1b_largest_fitting_name_and_no_leak_on_refusal() {
+        let (_d, path) = fixture("h1b");
+        let mut s = S::open(&path);
+        let docs = s.lookup(ROOT_INODE, "docs");
+        let empty = s.mkdir(ROOT_INODE, "empty");
+        s.mk(empty, &n(MAX_FIT_NAME, 'm')).expect("4035 into an empty dir");
+        s.mk(docs, &n(MAX_FIT_NAME, 'm')).expect("4035 into /docs");
+        let r36 = s.mk(docs, &n(MAX_FIT_NAME + 1, 'z'));
+        eprintln!("[h1b] 4036 result: {:?}", r36);
+        s.commit();
+        let s = S::open(&path);
+        let (e, _) = s.list(empty);
+        let (d, _) = s.list(docs);
+        eprintln!("[h1b] empty={:?} docs={:?}", short(&e), short(&d));
+        assert!(e.contains(&n(MAX_FIT_NAME, 'm')));
+        assert!(d.contains(&n(MAX_FIT_NAME, 'm')) && d.contains(&"readme.txt".to_string()));
+        assert!(r36.is_err());
+        assert!(fsck_and_repair(&path, "h1b"));
+    }
+
+    /// H1 via names the kernel lets through FUSE (<= 1024 = FUSE_NAME_MAX):
+    /// three short names, three 1024-byte names, then a fourth 1024-byte name.
+    /// Count-midpoint split puts all four long entries (4164 B) in the right half.
+    #[test]
+    fn h1c_fuse_sized_1024_names_keep_siblings() {
+        let (_d, path) = fixture("h1c");
+        let mut s = S::open(&path);
+        let dir = s.mkdir(ROOT_INODE, "d");
+        for x in ["a", "b", "c"] { s.mk(dir, x).unwrap(); }
+        for c in ['w', 'x', 'y'] { s.mk(dir, &n(1024, c)).unwrap(); }
+        let (before, _) = s.list(dir);
+        let r = s.mk(dir, &n(1024, 'z'));
+        eprintln!("[h1c] 4th 1024-byte insert: {:?}", r.as_ref().map(|_| ()).map_err(|e| e.clone()));
+        s.commit();
+        let s = S::open(&path);
+        let (after, _) = s.list(dir);
+        eprintln!("[h1c] before={:?}\n[h1c] after={:?}", short(&before), short(&after));
+        let clean = fsck_and_repair(&path, "h1c");
+        for name in &before {
+            assert!(after.contains(name), "entry {:?} lost", short(&[name.clone()]));
+        }
+        assert!(r.is_ok(), "a 1024-byte name fits a node on its own; the insert should succeed");
+        assert!(clean);
+    }
+
+    /// H1 via rename (same dir): rename "d" to a 1024-byte name.
+    #[test]
+    fn h1d_rename_to_1024_name_keeps_siblings() {
+        let (_d, path) = fixture("h1d");
+        let mut s = S::open(&path);
+        let dir = s.mkdir(ROOT_INODE, "d");
+        for x in ["a", "b", "c", "d"] { s.mk(dir, x).unwrap(); }
+        for c in ['w', 'x', 'y'] { s.mk(dir, &n(1024, c)).unwrap(); }
+        let (before, _) = s.list(dir);
+        let r = {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+            vol.rename_dir_entry_with_omap(dev, alloc, omap, dir, "d", &n(1024, 'z')).map(|_| ())
+        };
+        eprintln!("[h1d] rename result: {:?}", r);
+        s.commit();
+        let s = S::open(&path);
+        let (after, _) = s.list(dir);
+        eprintln!("[h1d] before={:?}\n[h1d] after={:?}", short(&before), short(&after));
+        let clean = fsck_and_repair(&path, "h1d");
+        let expect_d = r.is_err();
+        for name in before.iter().filter(|x| expect_d || x.as_str() != "d") {
+            assert!(after.contains(name), "entry {:?} lost by rename", short(&[name.clone()]));
+        }
+        assert!(clean);
+    }
+
+    /// H1 part 2: the FUSE handlers refuse names over the advertised 255.
+    #[test]
+    fn h1_fuse_names_over_255_are_enametoolong() {
+        use std::ffi::OsStr;
+        assert_eq!(crate::fuse_fs::entry_name(OsStr::new(&n(255, 'a'))), Ok(n(255, 'a').as_str()));
+        assert_eq!(crate::fuse_fs::entry_name(OsStr::new(&n(256, 'a'))), Err(libc::ENAMETOOLONG));
+        assert_eq!(crate::fuse_fs::entry_name(OsStr::new(&n(1024, 'a'))), Err(libc::ENAMETOOLONG));
+    }
+}
+
+// ── #3 ─────────────────────────────────────────────────────────────
+
+fn open_tx(path: &std::path::Path) -> (BlockDevice, Superblock, Allocator) {
+    let (dev, alloc, sb) = open(path);
+    let mut alloc = alloc;
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
+    (dev, sb, alloc)
+}
+
+fn overflow_of(dev: &BlockDevice, root: crate::block::BlockAddress, omap: &crate::omap::ObjectMap, id: u64)
+    -> Option<crate::block::BlockAddress>
+{
+    let tree = crate::btree::BTree::with_root_versioned(root);
+    let mut nodes = Vec::new();
+    let mut found = None;
+    tree.walk_all_with_omap(dev, omap, &mut nodes, |k, v| {
+        if k.len() >= 8 && u64::from_le_bytes(k[..8].try_into().unwrap()) == id {
+            if let Ok((_, ov)) = crate::inode::Inode::from_bytes_ext(v) { found = ov; }
+        }
+        Ok(())
+    }).unwrap();
+    found
+}
+
+/// #3: a snapshot-only file whose overflow chain is torn: fsck recorded
+/// nothing, its data read as orphans, and fsck --repair freed it.
+#[test]
+fn f3_snapshot_overflow_walk_failure_blocks_repair() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapov.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 20000).unwrap();
+
+    // 1. A fragmented file (> MAX_INLINE_EXTENTS extents → overflow chain).
+    let file_id;
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        file_id = f.id;
+        for i in 0..300u64 {
+            vol.write_at_with_omap(&dev, &mut alloc, &mut omap, f.id,
+                i * 2 * BLOCK_SIZE as u64, &vec![(i % 251) as u8 + 1; BLOCK_SIZE]).unwrap();
+        }
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "big", f.id, InodeType::File).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    }
+
+    // 2. Snapshot it (same sequence as main.rs run_snapshot_create).
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (vrec, omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut catalog = crate::snapshot::SnapshotCatalog::new();
+        let mut container_omap = crate::fuse_fs::load_container_omap(&sb);
+        crate::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb, &mut catalog,
+            &mut container_omap, "s1", vrec.volume_id).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.snapshot_catalog_root = catalog.root();
+        alloc.flush(&mut dev).unwrap();
+        crate::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // 3. Delete the file from the live volume: only the snapshot holds it now.
+    let (ov_head, data_blocks) = {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let ov = overflow_of(&dev, record.inode_tree_root, &omap, file_id)
+            .expect("fixture: file must have an overflow chain");
+        let (_chain, exts) = crate::inode::collect_overflow_blocks(&dev, ov, crate::block::KEY_VOLUME_DEFAULT).unwrap();
+        let data: Vec<crate::block::BlockAddress> = exts.iter().filter(|e| !e.is_hole())
+            .flat_map(|e| (0..e.count).map(move |i| e.start + i)).collect();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "big").unwrap();
+        vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, file_id).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        // One more commit so the retained generation is post-delete.
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        (ov, data)
+    };
+    assert!(data_blocks.len() >= 300);
+
+    {
+        let (mut dev, sb, alloc) = open_tx(&path);
+        let r = crate::fsck::fsck(&mut dev, &alloc, &sb);
+        let nonrc = r.findings.iter().filter(|f| matches!(f.severity, crate::fsck::Severity::Error | crate::fsck::Severity::Critical) && f.category != "refcount").count();
+        eprintln!("AUDIT pre-damage: clean={} refcount_mismatches={} other errors={}", r.is_clean(), r.refcount_mismatches, nonrc);
+        assert_eq!(nonrc, 0, "fixture: unexpected non-refcount errors:\n{}", r);
+        for &b in &data_blocks { assert!(alloc.is_used(b).unwrap()); }
+    }
+
+    // 4. One bit of damage in the snapshot-only overflow chain block.
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let mut buf = zero_block();
+        dev.read_block_raw(ov_head, &mut buf).unwrap();
+        buf[100] ^= 0x01;
+        dev.write_block(ov_head, &buf).unwrap();
+        dev.sync().unwrap();
+    }
+
+    let (mut dev, mut sb, mut alloc) = open_tx(&path);
+    let r = crate::fsck::fsck(&mut dev, &alloc, &sb);
+    let snap_errs = r.findings.iter().filter(|f| f.category == "snapshot"
+        && matches!(f.severity, crate::fsck::Severity::Error | crate::fsck::Severity::Critical)).count();
+    let orphans = r.findings.iter().filter(|f| f.message.contains("orphan")).count();
+    eprintln!("AUDIT fsck: snapshot errors={} orphan findings={} reachable_incomplete={}",
+        snap_errs, orphans, r.reachable_incomplete);
+
+    let rep = crate::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb);
+    match &rep {
+        Ok(rr) => eprintln!("AUDIT repair: Ok, orphans_freed={} post_clean={}",
+            rr.orphans_freed, rr.post_repair_clean),
+        Err(e) => eprintln!("AUDIT repair refused: {}", e),
+    }
+    let freed = data_blocks.iter().filter(|&&b| !alloc.is_used(b).unwrap()).count();
+    eprintln!("AUDIT snapshot-held data blocks now FREE: {} of {}", freed, data_blocks.len());
+    assert_eq!(freed, 0, "fsck --repair freed {} data blocks a live snapshot holds", freed);
+}

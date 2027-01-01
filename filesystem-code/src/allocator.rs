@@ -201,6 +201,13 @@ pub struct Allocator {
     /// Blocks freed in the PREVIOUS transaction, held one generation longer so
     /// the previous checkpoint stays readable — see `end_transaction`.
     deferred_prev: Vec<BlockAddress>,
+    /// A commit attempt has already rotated the deferred generations and no
+    /// commit has been confirmed durable since. A retry must NOT rotate again:
+    /// the second rotation would release the blocks freed in this transaction,
+    /// which the newest durable checkpoint still references (t-2148 #1).
+    rotation_pending: bool,
+    /// The bitmap bits released by that rotation have not been flushed yet.
+    rotation_needs_flush: bool,
     /// The chunk `alloc()` is currently filling.
     ///
     /// Without it, every single-block allocation re-picked the globally
@@ -262,6 +269,8 @@ impl Allocator {
             checksum_cache: std::sync::RwLock::new(ChecksumCache::default()),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
+            rotation_pending: false,
+            rotation_needs_flush: false,
             current_chunk: None,
             txn_id: 0,
             other_reserves: 0,
@@ -386,6 +395,8 @@ impl Allocator {
             checksum_cache: std::sync::RwLock::new(ChecksumCache::default()),
             deferred_free: Vec::new(),
             deferred_prev: Vec::new(),
+            rotation_pending: false,
+            rotation_needs_flush: false,
             current_chunk: None,
             txn_id: checkpoint_seq + 1,
             other_reserves: 0,
@@ -838,6 +849,31 @@ impl Allocator {
         released
     }
 
+    /// The commit-side entry to `end_transaction`: rotate the deferred
+    /// generations at most ONCE per durable commit. Returns whether the
+    /// allocator must be flushed before the commit goes on — true when this
+    /// call released blocks, and also when an earlier attempt released blocks
+    /// but failed before flushing them.
+    ///
+    /// Without the guard, a failed commit followed by a retry rotated twice:
+    /// the retry released the blocks freed in the current transaction, which
+    /// the last durable checkpoint still references, and the allocator could
+    /// hand them to new data before anything newer was durable.
+    pub fn begin_commit_rotation(&mut self) -> bool {
+        if !self.rotation_pending {
+            self.rotation_pending = true;
+            if self.end_transaction() > 0 {
+                self.rotation_needs_flush = true;
+            }
+        }
+        self.rotation_needs_flush
+    }
+
+    /// The flush that followed `begin_commit_rotation` succeeded.
+    pub fn rotation_flushed(&mut self) {
+        self.rotation_needs_flush = false;
+    }
+
     /// Release BOTH deferred generations. For a process that is about to exit:
     /// the retention protects a running session from a crash, and a one-shot
     /// command that finished successfully has nothing left to protect — while
@@ -854,6 +890,8 @@ impl Allocator {
     /// longer be written in place.
     pub fn seal_transaction(&mut self) {
         self.txn_blocks.clear();
+        // A commit is durable: the next one may rotate again.
+        self.rotation_pending = false;
     }
 
     /// CRC32C over the whole bitmap as it currently stands in memory.

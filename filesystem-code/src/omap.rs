@@ -352,9 +352,14 @@ impl ObjectMap {
         dev: &BlockDevice,
         alloc: &mut Allocator,
     ) -> Result<(), OmapError> {
-        // Apply pending inserts/updates
-        let pending: Vec<(ObjectId, (BlockAddress, u64))> =
-            self.pending.drain().collect();
+        // Apply pending inserts/updates. Each entry leaves `pending` only once
+        // its insert succeeded: draining first lost every mapping after the
+        // one that failed (ENOSPC on a nearly full container), and the next
+        // successful commit made a volume whose OIDs resolve to nothing
+        // durable (t-2148 #2). A retry re-applies what is left.
+        let mut pending: Vec<(ObjectId, (BlockAddress, u64))> =
+            self.pending.iter().map(|(o, v)| (*o, *v)).collect();
+        pending.sort_unstable_by_key(|(oid, _)| *oid);
         for (oid, (addr, xid)) in pending {
             let key = oid.to_le_bytes().to_vec();
             // 16 bytes once a transaction is being stamped, 8 otherwise, so an
@@ -364,13 +369,19 @@ impl ObjectMap {
                 value.extend_from_slice(&xid.to_le_bytes());
             }
             self.tree.insert(dev, alloc, key, value)?;
+            self.pending.remove(&oid);
         }
-        // Apply pending deletes
-        let deleted: Vec<ObjectId> = self.deleted.drain().collect();
+        // Apply pending deletes, with the same rule. A key that is not in the
+        // tree (a pending-only entry) is Ok(None), not an error; any real
+        // error is returned and the delete stays queued.
+        let mut deleted: Vec<ObjectId> = self.deleted.iter().copied().collect();
+        deleted.sort_unstable();
         for oid in deleted {
             let key = oid.to_le_bytes().to_vec();
-            // Ignore NotFound — may have been a pending-only entry
-            let _ = self.tree.delete(dev, alloc, &key);
+            match self.tree.delete(dev, alloc, &key) {
+                Ok(_) | Err(BTreeError::KeyNotFound) => { self.deleted.remove(&oid); }
+                Err(e) => return Err(e.into()),
+            }
         }
         // ── DURABILITY BARRIER ──────────────────────────────────────
         // New B-tree state is now on disk. Safe to free stale blocks.

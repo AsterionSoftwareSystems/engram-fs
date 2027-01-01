@@ -531,11 +531,22 @@ impl BTreeNode {
         }
     }
 
-    /// Split a leaf node at the midpoint.
-    /// Returns (right_node, promoted_key).
-    /// `self` becomes the left half.
-    pub fn split_leaf(&mut self) -> (BTreeNode, Vec<u8>) {
-        let mid = self.keys.len() / 2;
+    /// Split a leaf node in two.
+    /// Returns (right_node, promoted_key). `self` becomes the left half.
+    ///
+    /// The count midpoint is used whenever both halves fit, which is every
+    /// split a tree of short keys ever makes. When it does not (a few long
+    /// names), the split point is chosen by bytes instead. Either way, both
+    /// halves must fit a node and the promoted key must fit an internal node;
+    /// if no split point does, this fails with NodeOverflow and leaves `self`
+    /// untouched, before anything is written (t-2148 H1: a midpoint split whose
+    /// right half overflowed used to lose that half after writing the left).
+    pub fn split_leaf(&mut self) -> Result<(BTreeNode, Vec<u8>), BTreeError> {
+        let mid = {
+            let sizes: Vec<usize> = self.keys.iter().zip(&self.values)
+                .map(|(k, v)| 4 + k.len() + v.len()).collect();
+            pick_split(&sizes, |i| internal_entry_fits(self.keys[i].len()), false)
+        }.ok_or(BTreeError::NodeOverflow)?;
         let right_keys = self.keys.split_off(mid);
         let right_values = self.values.split_off(mid);
         let promoted = right_keys[0].clone();
@@ -547,14 +558,21 @@ impl BTreeNode {
             // A split half is stamped by whoever writes it, like any new node.
             identity: self.identity,
         };
-        (right, promoted)
+        Ok((right, promoted))
     }
 
     /// Split an internal node at the midpoint.
     /// Returns (right_node, promoted_key).
     /// `self` becomes the left half. The promoted key is removed from both halves.
-    pub fn split_internal(&mut self) -> (BTreeNode, Vec<u8>) {
-        let mid = self.keys.len() / 2;
+    ///
+    /// Midpoint when both halves fit, else by bytes (see split_leaf). With every
+    /// key short enough for an internal node (the insert entry check), a
+    /// byte-balanced split point always exists.
+    pub fn split_internal(&mut self) -> Result<(BTreeNode, Vec<u8>), BTreeError> {
+        let mid = {
+            let sizes: Vec<usize> = self.keys.iter().map(|k| 2 + k.len() + 8).collect();
+            pick_split(&sizes, |_| true, true)
+        }.ok_or(BTreeError::NodeOverflow)?;
         let promoted = self.keys[mid].clone();
 
         // Right gets keys after mid, and children after mid
@@ -570,8 +588,62 @@ impl BTreeNode {
             children: right_children,
             identity: self.identity,
         };
-        (right, promoted)
+        Ok((right, promoted))
     }
+}
+
+/// Room for entries in a node (what a V2 node has left after its header).
+const ENTRY_CAPACITY: usize = SPLIT_LIMIT - HEADER_SIZE;
+
+/// Whether a key of `klen` bytes fits an internal node on its own: leftmost
+/// child (8) plus one entry (2 + key + 8).
+fn internal_entry_fits(klen: usize) -> bool {
+    8 + 2 + klen + 8 <= ENTRY_CAPACITY
+}
+
+/// Whether one leaf entry fits a node on its own. Checked before an insert
+/// touches anything (t-2148 H1). Whether its key can be promoted is split_leaf's
+/// concern: it only picks split points whose promoted key fits.
+pub(crate) fn entry_fits(key: &[u8], value: &[u8]) -> bool {
+    4 + key.len() + value.len() <= ENTRY_CAPACITY
+}
+
+/// Choose where to split a node whose entries have these `sizes`.
+///
+/// Leaf (`internal == false`): entries `[..i]` go left, `[i..]` right.
+/// Internal: entry `i` is promoted, `[..i]` left, `[i+1..]` right, and each
+/// half also carries a child pointer (8). `promotable(i)` vetoes a point.
+/// The count midpoint wins when it fits; otherwise the fitting point with the
+/// smaller larger half; None if nothing fits.
+fn pick_split(sizes: &[usize], promotable: impl Fn(usize) -> bool, internal: bool) -> Option<usize> {
+    let n = sizes.len();
+    let total: usize = sizes.iter().sum();
+    let extra = if internal { 8 } else { 0 };
+    let halves = |i: usize, left: usize| {
+        let right = total - left - if internal { sizes[i] } else { 0 };
+        (left + extra, right + extra)
+    };
+    let fits = |i: usize, left: usize| {
+        let (l, r) = halves(i, left);
+        // A leaf keeps at least one entry on each side; an internal node
+        // promotes entry i, so any i < n leaves both halves a child.
+        i < n && (internal || i > 0) && l <= ENTRY_CAPACITY && r <= ENTRY_CAPACITY
+            && promotable(i)
+    };
+    let mid = n / 2;
+    if fits(mid, sizes[..mid].iter().sum()) {
+        return Some(mid);
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut left = 0;
+    for i in 0..n {
+        if fits(i, left) {
+            let (l, r) = halves(i, left);
+            if best.map_or(true, |(_, w)| l.max(r) < w) { best = Some((i, l.max(r))); }
+        }
+        left += sizes[i];
+    }
+    best.map(|(i, _)| i)
 }
 
 // ── B-tree (disk-backed) ────────────────────────────────────────────
@@ -862,6 +934,11 @@ impl BTree {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), BTreeError> {
+        // Refuse an entry no node can hold before touching anything: it used
+        // to allocate (and leak) a block, or split a leaf around it (H1).
+        if !entry_fits(&key, &value) {
+            return Err(BTreeError::NodeOverflow);
+        }
         if self.is_empty() {
             let mut leaf = BTreeNode::new_leaf();
             leaf.leaf_insert(key, value);
@@ -921,9 +998,11 @@ impl BTree {
                 Ok(InsertResult::Done(new_addr))
             } else {
                 // Split needed
-                let (right, promoted) = node.split_leaf();
-                let left_addr = self.write_node(dev, alloc, addr, &node)?;
+                let (right, promoted) = node.split_leaf()?;
+                // The new right half first: until the left half is rewritten
+                // nothing points at it, so a failure here loses no entry.
                 let right_addr = self.alloc_node(dev, alloc, &right)?;
+                let left_addr = self.write_node(dev, alloc, addr, &node)?;
                 Ok(InsertResult::Split(left_addr, promoted, right_addr))
             }
         } else {
@@ -951,9 +1030,11 @@ impl BTree {
                         Ok(InsertResult::Done(new_addr))
                     } else {
                         // Split this internal node too
-                        let (right, promoted_up) = node.split_internal();
-                        let left_addr = self.write_node(dev, alloc, addr, &node)?;
+                        let (right, promoted_up) = node.split_internal()?;
+                        // The new right half first: until the left half is rewritten
+                        // nothing points at it, so a failure here loses no entry.
                         let right_addr = self.alloc_node(dev, alloc, &right)?;
+                        let left_addr = self.write_node(dev, alloc, addr, &node)?;
                         Ok(InsertResult::Split(left_addr, promoted_up, right_addr))
                     }
                 }
@@ -1270,6 +1351,11 @@ impl BTree {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), BTreeError> {
+        // Refuse an entry no node can hold before touching anything: it used
+        // to allocate (and leak) a block, or split a leaf around it (H1).
+        if !entry_fits(&key, &value) {
+            return Err(BTreeError::NodeOverflow);
+        }
         if self.is_empty() {
             let mut leaf = BTreeNode::new_leaf();
             leaf.leaf_insert(key, value);
@@ -1316,9 +1402,11 @@ impl BTree {
                 let new_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
                 Ok(InsertResult::Done(new_oid))
             } else {
-                let (right, promoted) = node.split_leaf();
-                let left_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
+                let (right, promoted) = node.split_leaf()?;
+                // The new right half first: until the left half is rewritten
+                // nothing points at it, so a failure here loses no entry.
                 let right_oid = self.alloc_node_omap(dev, alloc, &right, omap)?;
+                let left_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
                 Ok(InsertResult::Split(left_oid, promoted, right_oid))
             }
         } else {
@@ -1343,9 +1431,11 @@ impl BTree {
                         let new_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
                         Ok(InsertResult::Done(new_oid))
                     } else {
-                        let (right, promoted_up) = node.split_internal();
-                        let left_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
+                        let (right, promoted_up) = node.split_internal()?;
+                        // The new right half first: until the left half is rewritten
+                        // nothing points at it, so a failure here loses no entry.
                         let right_oid = self.alloc_node_omap(dev, alloc, &right, omap)?;
+                        let left_oid = self.write_node_omap(dev, alloc, oid, &node, omap)?;
                         Ok(InsertResult::Split(left_oid, promoted_up, right_oid))
                     }
                 }
@@ -1739,6 +1829,11 @@ impl BTree {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), BTreeError> {
+        // Refuse an entry no node can hold before touching anything: it used
+        // to allocate (and leak) a block, or split a leaf around it (H1).
+        if !entry_fits(&key, &value) {
+            return Err(BTreeError::NodeOverflow);
+        }
         if self.is_empty() {
             let mut leaf = BTreeNode::new_leaf();
             leaf.leaf_insert(key, value);
@@ -1783,9 +1878,11 @@ impl BTree {
                 let new_addr = self.write_node_raw(dev, ctx, addr, &node)?;
                 Ok(InsertResult::Done(new_addr))
             } else {
-                let (right, promoted) = node.split_leaf();
-                let left_addr = self.write_node_raw(dev, ctx, addr, &node)?;
+                let (right, promoted) = node.split_leaf()?;
+                // The new right half first: until the left half is rewritten
+                // nothing points at it, so a failure here loses no entry.
                 let right_addr = self.alloc_node_raw(dev, ctx, &right)?;
+                let left_addr = self.write_node_raw(dev, ctx, addr, &node)?;
                 Ok(InsertResult::Split(left_addr, promoted, right_addr))
             }
         } else {
@@ -1813,9 +1910,11 @@ impl BTree {
                         let new_addr = self.write_node_raw(dev, ctx, addr, &node)?;
                         Ok(InsertResult::Done(new_addr))
                     } else {
-                        let (right, promoted_up) = node.split_internal();
-                        let left_addr = self.write_node_raw(dev, ctx, addr, &node)?;
+                        let (right, promoted_up) = node.split_internal()?;
+                        // The new right half first: until the left half is rewritten
+                        // nothing points at it, so a failure here loses no entry.
                         let right_addr = self.alloc_node_raw(dev, ctx, &right)?;
+                        let left_addr = self.write_node_raw(dev, ctx, addr, &node)?;
                         Ok(InsertResult::Split(left_addr, promoted_up, right_addr))
                     }
                 }

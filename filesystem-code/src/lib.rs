@@ -30,3 +30,5 @@ pub mod ctl;
 
 #[cfg(test)]
 mod crash_test;
+#[cfg(test)]
+mod dataloss_test;
