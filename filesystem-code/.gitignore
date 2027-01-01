@@ -1,0 +1,20 @@
+# Rust build output (3.7 GB — never commit)
+/target/
+
+# Filesystem images and their sidecars: test data, not source.
+*.img
+*.img.lock
+*.img.scrub
+*.scrub
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store
+
+# Local Claude Code settings (machine-specific permissions)
+.claude/settings.local.json
+
+# Stray editor backups
+*.bak
+.claude/
