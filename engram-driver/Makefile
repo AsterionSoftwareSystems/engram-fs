@@ -54,7 +54,10 @@ test: sign
 	bash $(PWD)/tests/test_mount.sh
 
 # Userspace format verification test (Sprint 14.1)
-ENGRAM_FS ?= /home/neindev8/Documentos/engram-fs/target/release/engram-fs
+# Resolved relative to this Makefile's own location, not a hardcoded home
+# directory, so it works from any checkout (engram-driver/ and
+# filesystem-code/ are sibling directories in this repo).
+ENGRAM_FS ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))../filesystem-code/target/release/engram-fs)
 TEST_IMG  := /tmp/engram-format-test.img
 
 format-test: tests/test_formats

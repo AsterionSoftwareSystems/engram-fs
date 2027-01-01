@@ -64,6 +64,6 @@ echo "After reboot, verify enrollment with:"
 echo "  mokutil --list-enrolled | grep Engram"
 echo
 echo "Then you can sign and load the module:"
-echo "  cd /home/neindev8/Documentos/engram-driver"
+echo "  cd engram-driver"
 echo "  sudo make sign"
 echo "  sudo make test"

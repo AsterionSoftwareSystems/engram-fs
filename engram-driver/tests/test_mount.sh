@@ -4,8 +4,9 @@
 #
 # Usage: sudo bash tests/test_mount.sh
 
-ENGRAM_FS="/home/neindev8/Documentos/engram-fs/target/release/engram-fs"
-MODULE_DIR="/home/neindev8/Documentos/engram-driver"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENGRAM_FS="${ENGRAM_FS:-$(cd "$SCRIPT_DIR/../filesystem-code" && pwd)/target/release/engram-fs}"
+MODULE_DIR="${MODULE_DIR:-$SCRIPT_DIR}"
 TEST_IMG="/tmp/engram-test-14.img"
 MNT="/tmp/engram-mnt-test"
 PASS=0
