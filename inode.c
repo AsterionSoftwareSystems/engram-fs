@@ -646,6 +646,12 @@ static const char *engram_get_link(struct dentry *dentry,
 	ei = ENGRAM_I(inode);
 	sb = inode->i_sb;
 
+	/* Rust reads a target through read_at (zstd, FEK): raw extent bytes
+	 * of a compressed or encrypted symlink are not its target. */
+	if (ei->engram_flags & (ENGRAM_INODE_FLAG_COMPRESSED |
+				ENGRAM_INODE_FLAG_ENCRYPTED))
+		return ERR_PTR(-EOPNOTSUPP);
+
 	/* Unsigned comparison: a negative i_size must not read as "small".
 	 * (engram_iget now rejects oversized sizes, but this is the last line
 	 * of defence before a kmalloc and a memcpy.) */
@@ -871,6 +877,10 @@ static ssize_t engram_xattr_lookup(struct inode *inode, const char *name,
 		return -ENODATA;
 	if (nlen == 0 || nlen > 255)
 		return -ENODATA;
+	/* engram.* is filesystem-internal (FEK id, compression table):
+	 * listxattr already hides it, a direct get must not serve it. */
+	if (strncmp(name, "engram.", 7) == 0)
+		return -ENODATA;
 
 	engram_omap_init(&vol_omap, sbi->vol_omap_root);
 	tree.root = ei->xattr_tree_root;
@@ -899,9 +909,7 @@ static int engram_xattr_get(const struct xattr_handler *handler,
 			    const char *name, void *buffer, size_t size)
 {
 	/* Catch-all handler (empty prefix): `name` is the full xattr name. */
-	ssize_t ret = engram_xattr_lookup(inode, name, buffer, size);
-
-	return ret < 0 ? (int)ret : (int)ret;
+	return (int)engram_xattr_lookup(inode, name, buffer, size);
 }
 
 static const struct xattr_handler engram_xattr_handler = {
