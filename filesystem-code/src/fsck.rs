@@ -598,6 +598,13 @@ fn collect_checkpoint_blocks_split(
             container!(nodes);
             out.extend(nodes);
         }
+
+        // Every volume and snapshot this checkpoint's catalogs name, each on
+        // its own key (t-2148 #5). The legacy mirror below covers only the
+        // volume that committed last, so another volume's blocks that only
+        // this checkpoint still holds read as orphans (and repair freed them),
+        // and the rollback gate approved a checkpoint it had not looked at.
+        retained_volumes_and_snapshots(dev, sb, &cont, out, &mut unwalked, &mut unverified);
     }
 
     if sb.omap_root != 0 && sb.omap_root != BLOCK_ADDR_INVALID {
@@ -708,6 +715,104 @@ fn collect_checkpoint_blocks_split(
         }
     }
     RetainedUnwalked { errors: unwalked, unverified }
+}
+
+/// Whether the key of a v2 volume-wide volume is on the slot walks read. Same
+/// receipt check as the current-checkpoint walk: the keybag's vek_id names the
+/// key without unwrapping it. Other volumes need no installed key.
+fn volume_key_held(dev: &BlockDevice, r: &crate::volume::VolumeRecord) -> bool {
+    if !(r.is_volume_wide_encrypted() && r.encryption_mode >= 3 && r.keybag_block != 0) {
+        return true;
+    }
+    crate::fuse_fs::read_volume_keybag(dev, r.keybag_block, r.vkb_mirror).ok()
+        .and_then(|vkb| dev.find_volume_key(&vkb.volume_uuid, &vkb.vek_id))
+        == Some(crate::block::KEY_VOLUME_DEFAULT)
+}
+
+/// Add the blocks of every volume and snapshot in `sb`'s catalogs to `out`,
+/// using the same walkers as the current-checkpoint check (omap, inode tree,
+/// directory trees, overflow chains). A walk with any Error goes to
+/// `unwalked`; a volume or snapshot whose key is missing goes to `unverified`.
+/// Either keeps the caller from freeing anything as an orphan.
+fn retained_volumes_and_snapshots(
+    dev: &BlockDevice,
+    sb: &Superblock,
+    cont: &ObjectMap,
+    out: &mut HashSet<BlockAddress>,
+    unwalked: &mut Vec<String>,
+    unverified: &mut Vec<String>,
+) {
+    let first_error = |r: &FsckReport| r.findings.iter()
+        .find(|f| matches!(f.severity, Severity::Error | Severity::Critical))
+        .map(|f| f.message.clone());
+    let mut known: HashMap<u64, crate::block::KeyId> = HashMap::new();
+    let mut locked: HashSet<u64> = HashSet::new();
+
+    if sb.volume_catalog_root != 0 && sb.volume_catalog_root != BLOCK_ADDR_INVALID {
+        let catalog = crate::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        match catalog.list(dev, cont) {
+            Err(e) => unwalked.push(format!("retained volume catalog: {}", e)),
+            Ok(vols) => for r in vols {
+                known.insert(r.volume_id, r.key_slot());
+                if !volume_key_held(dev, &r) {
+                    locked.insert(r.volume_id);
+                    unverified.push(format!(
+                        "retained trees of volume '{}': its key is not installed in \
+                         this session", r.name));
+                    continue;
+                }
+                let key = r.key_slot();
+                let om = if r.omap_root != 0 && r.omap_root != BLOCK_ADDR_INVALID {
+                    let mut nodes: Vec<BlockAddress> = Vec::new();
+                    if let Err(e) = BTree::with_root(r.omap_root).keyed(key)
+                        .walk_all(dev, &mut nodes, |_k, _v| Ok(()))
+                    {
+                        unwalked.push(format!("retained omap tree of volume '{}': {}", r.name, e));
+                    }
+                    out.extend(nodes);
+                    let om = ObjectMap::with_root(r.omap_root, r.next_oid).keyed(key);
+                    if let Err(e) = om.for_each(dev, |_oid, phys| { out.insert(phys); true }) {
+                        unwalked.push(format!("retained omap entries of volume '{}': {}", r.name, e));
+                    }
+                    Some(om)
+                } else {
+                    None
+                };
+                if r.inode_tree_root != BLOCK_ADDR_INVALID {
+                    let mut vol_sb = sb.clone();
+                    vol_sb.volume_root = r.inode_tree_root;
+                    vol_sb.next_inode_id = r.next_inode_id;
+                    vol_sb.used_blocks = r.used_blocks;
+                    vol_sb.omap_root = r.omap_root;
+                    vol_sb.next_oid = r.next_oid;
+                    let mut rep = FsckReport::default();
+                    let mut refs: HashMap<BlockAddress, u32> = HashMap::new();
+                    let mut reach: HashSet<BlockAddress> = HashSet::new();
+                    walk_inode_tree(dev, &vol_sb, &mut rep, &mut refs, &mut reach, &om, key);
+                    if let Some(m) = first_error(&rep) {
+                        unwalked.push(format!("retained volume '{}': {}", r.name, m));
+                    }
+                    out.extend(reach);
+                }
+            },
+        }
+    }
+
+    if sb.snapshot_catalog_root != 0 && sb.snapshot_catalog_root != BLOCK_ADDR_INVALID {
+        let mut rep = FsckReport::default();
+        let mut refs: HashMap<BlockAddress, u32> = HashMap::new();
+        let mut reach: HashSet<BlockAddress> = HashSet::new();
+        let mut cnodes: HashSet<BlockAddress> = HashSet::new();
+        if check_snapshot_catalog(dev, sb, cont, &mut rep, &mut refs, &mut reach,
+            &mut cnodes, &known, &locked)
+        {
+            unverified.push("retained snapshots: a parent volume's key is missing".into());
+        }
+        if let Some(m) = first_error(&rep) {
+            unwalked.push(format!("retained snapshots: {}", m));
+        }
+        out.extend(reach);
+    }
 }
 
 /// `retained` is the previous checkpoint the allocator deliberately keeps
