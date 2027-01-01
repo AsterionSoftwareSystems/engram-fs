@@ -1179,7 +1179,7 @@ mod f11 {
     use crate::volume::{Volume, VolumeError};
     use tempfile::TempDir;
 
-    fn setup(total_blocks: u64) -> (TempDir, BlockDevice, Allocator) {
+    pub(super) fn setup(total_blocks: u64) -> (TempDir, BlockDevice, Allocator) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.img");
         let dev = BlockDevice::create(&path, total_blocks).unwrap();
@@ -1325,4 +1325,75 @@ fn unlink_delete_failure_never_leaves_rc0_blocks() {
         },
         inode_of);
     report_6b("unlink (delete_then_release)", f, &bad);
+}
+
+// ── #7 follow-up (Jim, PR #7): the truncate-tail CoW is charged ─────
+mod f7_truncate {
+    use super::*;
+    use crate::volume::VolumeError;
+
+    const TAIL: u64 = 2 * BLOCK_SIZE as u64 + 100; // 3 logical blocks, partial tail
+
+    /// A committed sole-owner file of 4 blocks truncated to 2 blocks + 100
+    /// bytes holds 3 blocks: one removed, the tail relocated (+1 new, -1 old).
+    #[test]
+    fn f7_truncate_tail_sole_owner_used_blocks_exact() {
+        let (_d, path) = fixture("f7ts");
+        let id = committed_file(&path, "t.bin", 4, 3);
+        let (dev, mut alloc, sb) = open(&path);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let (mut vol, mut omap) = root_vol(&dev, &sb);
+        let base = vol.used_blocks();
+        vol.truncate_with_omap(&dev, &mut alloc, &mut omap, id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base - 1, "4 blocks -> 3: used_blocks {} -> {}", base, vol.used_blocks());
+    }
+
+    /// A clone truncated the same way keeps every original block (the source
+    /// still holds them) and adds its own relocated tail: +1. Then at a quota
+    /// with no headroom the same truncate is refused rather than overrun.
+    #[test]
+    fn f7_truncate_tail_shared_used_blocks_exact_and_quota() {
+        let (_d, path) = fixture("f7tc");
+        let id = committed_file(&path, "t.bin", 4, 3);
+        let (mut dev, mut alloc, sb) = open(&path);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let (mut vol, mut omap) = root_vol(&dev, &sb);
+        let c = crate::clone::clone_file_with_omap(&mut dev, &mut alloc, &mut vol, &mut omap, id).unwrap();
+        let base = vol.used_blocks();
+        vol.truncate_with_omap(&dev, &mut alloc, &mut omap, c.id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base + 1, "shared tail: used_blocks {} -> {}", base, vol.used_blocks());
+
+        let c2 = crate::clone::clone_file_with_omap(&mut dev, &mut alloc, &mut vol, &mut omap, id).unwrap();
+        vol.record.quota_blocks = vol.used_blocks();
+        let r = vol.truncate_with_omap(&dev, &mut alloc, &mut omap, c2.id, TAIL);
+        assert!(matches!(r, Err(VolumeError::QuotaExceeded { .. })), "tail CoW past the quota: {:?}", r);
+    }
+
+    /// Guard: a tail allocated in this transaction is rewritten in place,
+    /// so only the removed block comes off.
+    #[test]
+    fn f7_truncate_tail_in_place_used_blocks_exact() {
+        let (_d, path) = fixture("f7ti");
+        let (dev, mut alloc, sb) = open(&path);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let (mut vol, mut omap) = root_vol(&dev, &sb);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![5u8; 4 * BLOCK_SIZE]).unwrap();
+        let base = vol.used_blocks();
+        vol.truncate_with_omap(&dev, &mut alloc, &mut omap, f.id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base - 1);
+    }
+
+    /// The same on the plain (non-omap) path, `Volume::truncate`.
+    #[test]
+    fn f7_truncate_tail_plain_path_sole_owner_used_blocks_exact() {
+        let (_dir, mut dev, mut alloc) = super::f11::setup(600);
+        let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+        let f = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+        vol.write_file(&mut dev, &mut alloc, f.id, &vec![7u8; 4 * BLOCK_SIZE]).unwrap();
+        alloc.seal_transaction(); // as after a durable checkpoint
+        let base = vol.used_blocks();
+        vol.truncate(&mut dev, &mut alloc, f.id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base - 1, "plain path: used_blocks {} -> {}", base, vol.used_blocks());
+    }
 }
