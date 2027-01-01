@@ -1,147 +1,406 @@
-# engram-fs
+# EnFS — Engram File System
 
-engram-fs is a copy-on-write filesystem with an APFS-like structure, written in Rust. A single container (an image file or a block device) holds several volumes. Each volume has its own quota and reserve, and all of them share one pool of free space. Every write goes to a new location, and the on-disk state advances by atomic checkpoints. Snapshots and file clones are therefore cheap, and a crash can leave unreferenced blocks behind but never a half-written tree. Userspace access is through FUSE, with an `engram-fs` command for image administration and an `engramctl` operator interface. A separate Linux kernel module can mount images read-only.
+EnFS (Engram File System) is an experimental copy-on-write filesystem developed by combining container-based storage, shared space allocation, transactional metadata, snapshots, and block-level integrity verification.
 
-## Status
+A single EnFS container, backed by either an image file or a block device, can accommodate multiple independent volumes. Each volume maintains its own quota and space reservation while sharing a common pool of available storage.
 
-**Pre-1.0. Do not store data here that you cannot afford to lose, and keep backups.**
+The filesystem uses copy-on-write B-trees and atomic checkpoints to advance its on-disk state. Modified blocks are written to new locations rather than overwritten in place, providing the architectural foundation for efficient snapshots, file cloning, and crash recovery.
 
-An internal audit of the Rust core (January 2027) found the bugs below. They are open, and fixes are in progress. Each will get a GitHub issue. Most are on error or repair paths rather than the normal write path, but all of them can lose or damage data:
+The primary filesystem implementation is written in Rust and operates in userspace through FUSE. A separate native Linux kernel module provides experimental read-only access.
 
-- **Long file names can delete directory entries.** If creating or renaming an entry fails because the name is too long for one directory node, other entries in that directory can disappear. Their files survive, and `fsck --repair` moves them to `lost+found` without their names. This can be hit through a normal mount with names of about 1 KB. Until it is fixed, keep names to 255 bytes.
-- **Retrying a failed commit** (for example after an I/O error or a full disk during a checkpoint) can release blocks that the last durable checkpoint still uses. A later write may then overwrite a file's data.
-- **An error while the object map is flushed** can drop pending metadata mappings. Files written just before it can become unreachable.
-- **`fsck --repair` can free blocks still in use:** snapshot data when a file's extent chain is damaged. Orphan recovery can also free a live file whose extent chain cannot be read.
-- **The checkpoint-retention and rollback safety checks cover only the first volume.** On containers with several volumes, recovery and `checkpoint rollback` can free blocks that another volume still references.
-- **Truncate frees blocks before the steps that can still fail.** A failed truncate can leave the file pointing at freed blocks.
-- **Lesser issues:**
-  - copy-on-write of shared (cloned or snapshotted) blocks is not charged against the volume quota;
-  - a crash at one point in the commit sequence leaves an image that refuses read-write mounts until `fsck --repair` is run;
-  - `scrub` can report clean over metadata it could not read.
+EnFS is designed around the following principles:
 
-Do not run the tools (`fsck`, `rescue`, `mount`) on images from untrusted sources. Hostile images are not yet handled safely.
+- Data integrity and recoverability.
+- Transactional metadata management.
+- Efficient storage allocation and sharing.
+- Explicit and documented on-disk structures.
+- Memory-safe filesystem development.
+- Long-term portability across operating systems.
 
-Other limits:
-- The kernel driver (`engram-driver/`) is **read-only**. It refuses encrypted volumes, does not read compressed files, does not verify data checksums and does not mount snapshots.
-- The on-disk format is version 8 (sub-version `8l`). It may still change before 1.0.
+## Development status
 
-**License:** the filesystem (`filesystem-code/`) is GPL-3.0-only; see [`LICENSE`](LICENSE). The kernel driver (`engram-driver/`) is GPL-2.0; see [`engram-driver/LICENSE`](engram-driver/LICENSE).
+**Development stage: Pre-1.0**
+
+**EnFS is experimental software. Do not use it to store irreplaceable or production data. Maintain independent backups.**
+
+The filesystem is undergoing active development, architectural validation, and correctness testing. Although its copy-on-write architecture is designed to preserve consistent on-disk states, known implementation defects currently prevent EnFS from providing production-grade data integrity guarantees.
+
+### January 2027 internal audit
+
+An internal audit of the Rust filesystem core identified several outstanding correctness and data integrity issues.
+
+These findings remain open and are being addressed. Individual GitHub issues will be created to track their resolution.
+
+| Finding | Description |
+|---|---|
+| Directory entry loss | Creating or renaming an entry with a name too large for a directory node can cause unrelated entries to disappear. File contents survive, but recovery through `fsck --repair` may relocate them to `lost+found` without their original names. Until corrected, limit filenames to 255 bytes. |
+| Failed commit retry | Retrying a failed checkpoint commit may release blocks still referenced by the last durable checkpoint, allowing subsequent writes to overwrite live data. |
+| Object map flush failure | An error during object map flushing may discard pending metadata mappings and render recently written files unreachable. |
+| Unsafe repair operations | `fsck --repair` may release snapshot-owned blocks when extent chains are damaged. Orphan recovery may also release blocks belonging to live files whose extent chains cannot be read. |
+| Multi-volume checkpoint retention | Checkpoint-retention and rollback safety checks currently cover only the first volume. Recovery or rollback may release blocks referenced by other volumes. |
+| Non-transactional truncate failure | Truncation may release blocks before all potentially failing operations have completed, leaving a file referencing freed storage. |
+
+Additional findings include:
+
+- Copy-on-write operations on shared blocks are not consistently charged against volume quotas.
+- A crash during a particular stage of the commit sequence may prevent subsequent read-write mounts until `fsck --repair` is performed.
+- The scrub utility may report a clean filesystem despite encountering unreadable metadata.
+
+These issues affect both normal filesystem operations and exceptional recovery paths.
+
+### Untrusted filesystem images
+
+EnFS does not currently provide sufficient protection against maliciously constructed filesystem images.
+
+Do not mount, inspect, repair, or recover images obtained from untrusted sources using `mount`, `fsck`, `rescue`, or the experimental kernel driver.
+
+### Current implementation limits
+
+- The native Linux kernel driver is read-only.
+- The kernel driver does not support encrypted volumes, compressed files, snapshot mounting, or data checksum verification.
+- Offline snapshot creation is not currently supported on encrypted volumes.
+- The on-disk format is version 8, revision `8l`.
+- On-disk compatibility is not guaranteed before the 1.0 release.
 
 ## Features
 
-- **Copy-on-write** B-trees with object maps, and a 64-slot ring of atomic checkpoints. `checkpoint list` and `checkpoint rollback` can return to an earlier state.
-- **Volumes** in one container, each with its own quota and reserve, sharing one free-space pool.
-- **Snapshots:** create, list, delete, lock or unlock, mount read-only, diff, history, restore, and show the space only that snapshot holds. Automatic snapshots are taken on mount and on unmount.
-- **Clones** (reflinks) of files and directories. Shared blocks are refcounted.
-- **Integrity:** Fletcher-64 on every metadata node, CRC32C on inodes, and CRC32C on data blocks in a separate checksum tree. Data checksums are sampled by default, or cover every block with `--checksum-all`. Offline `fsck`, `scrub` and `rescue` are available.
-- **Encryption** per volume with AES-256-XTS. Keys are wrapped in keyslots (Argon2id passphrase, recovery key or keyfile), with mirrored keybags and rollback protection.
-- **Compression:** offline per-file zstd.
-- **Replication:** `send` and `receive` of full and incremental snapshot streams.
-- **Maintenance:** offline and online defrag, trim of the backing file, and label.
+### Storage architecture
 
-## Repository layout
+- Copy-on-write B-trees.
+- Object-based metadata mapping.
+- A 64-slot atomic checkpoint ring.
+- Checkpoint enumeration and rollback.
+- Multiple independent volumes within a single container.
+- Shared free-space allocation.
+- Per-volume quotas and space reservations.
 
+### Snapshots
+
+EnFS provides snapshot-based filesystem state management, including:
+
+- Snapshot creation, enumeration, and deletion.
+- Snapshot locking and unlocking.
+- Read-only snapshot mounting.
+- Snapshot comparison and history inspection.
+- Snapshot restoration.
+- Exclusive snapshot space accounting.
+- Automatic snapshots during mount and unmount operations.
+
+### File and directory cloning
+
+Files and directories can be cloned through reflink operations. Shared storage blocks are reference-counted, allowing cloned objects to share existing data until modifications require independent copies.
+
+### Data integrity
+
+EnFS implements several integrity verification mechanisms:
+
+- Fletcher-64 checksums for metadata nodes.
+- CRC32C checksums for inodes.
+- CRC32C data block checksums maintained in a dedicated checksum tree.
+- Sampled data checksumming by default.
+- Full data block checksumming through `--checksum-all`.
+- Offline filesystem consistency checking.
+- Filesystem scrubbing and recovery utilities.
+
+These mechanisms are implemented but remain subject to the correctness limitations documented above.
+
+### Encryption
+
+Per-volume encryption is implemented using AES-256-XTS.
+
+Encryption infrastructure includes:
+
+- Argon2id-based passphrase derivation.
+- Recovery keys.
+- Keyfile-based authentication.
+- Wrapped encryption keys and keyslots.
+- Mirrored keybags.
+- Keybag rollback protection.
+
+### Compression
+
+Offline, per-file compression using Zstandard (zstd).
+
+### Replication
+
+Full and incremental snapshot replication through `send` and `receive` operations.
+
+### Maintenance
+
+- Online and offline defragmentation.
+- Backing-file trim operations.
+- Volume and filesystem labeling.
+- Filesystem inspection and diagnostics.
+- Offline consistency checking and recovery.
+
+## Implementation architecture
+
+| Component | Language | Purpose |
+|---|---|---|
+| EnFS Core | Rust | Filesystem engine, allocation, metadata, checkpoints, snapshots, encryption, and integrity verification. |
+| EnFS FUSE | Rust | Userspace filesystem access on Linux. |
+| `enfs` | Rust | Container administration and filesystem management. |
+| `enfsctl` | Rust | Operator interface, diagnostics, and administrative operations. |
+| EnFS Linux Driver | C | Experimental native read-only Linux kernel implementation. |
+| EnFS Windows | Planned | Windows filesystem integration through WinFsp. |
+
+## Repository structure
+
+```text
+filesystem-code/
+  src/                    Rust filesystem implementation
+  tests/                  Integration tests
+  tools/                  Validation and testing utilities
+  docs/                   Technical documentation
+  CONTRACT.md             Filesystem correctness invariants
+  DESIGN.md               Architecture and design
+  CHANGELOG.md            Development history
+  ROADMAP.md              Development roadmap
+
+enfs-driver/
+  tests/                  Format validation and mount tests
+  LICENSE                 Linux kernel driver license
+
+.github/
+  workflows/              Continuous integration
+
+LICENSE                   Rust filesystem implementation license
+README.md                 Project overview
 ```
-filesystem-code/    Rust crate: FUSE filesystem, engram-fs and engramctl binaries
-  src/              core (checkpoint, allocator, B-tree, omap, volume, snapshot, crypto, fsck…)
-  tests/            integration tests
-  tools/            encryption matrix, FUSE stress, crash loop, rescue fixtures, format checker
-  docs/             on-disk format spec, ENGRAMCTL.md, ENGRAMCTL-SPEC.md, SECURITY.md, DATA-LOSS-REPORT.md
-  CONTRACT.md       invariants every change must keep
-  DESIGN.md, CHANGELOG.md, ROADMAP.md, handoff notes (historical)
-engram-driver/      read-only Linux kernel module (C, GPL-2.0)
-  tests/            userspace format test and mount test
-  LICENSE           GPL-2.0 text (engram-driver/)
-LICENSE             GPL-3.0 text (filesystem-code/)
-.github/workflows/  CI: Rust build and test, encryption matrix, FUSE stress, module build, format-test
-```
 
-## Build and test (Linux)
+The validation infrastructure includes encryption compatibility tests, FUSE stress testing, crash recovery loops, rescue fixtures, and on-disk format verification.
 
-Requirements:
-- a stable Rust toolchain;
-- FUSE 3 (`fuse3` package, `/dev/fuse`, `fusermount3`) for mounting;
-- for the kernel module, `build-essential` and the headers for the running kernel.
+Continuous integration covers Rust compilation and testing, encryption testing, FUSE stress testing, Linux kernel module compilation, and filesystem format validation.
+
+## Building EnFS
+
+### Linux requirements
+
+- Stable Rust toolchain.
+- FUSE 3.
+- Access to `/dev/fuse`.
+- `fusermount3`.
+- A compatible Linux development environment.
+
+For the native kernel module:
+
+- `build-essential`.
+- Linux kernel headers matching the running kernel.
+
+### Build the userspace implementation
 
 ```sh
 cd filesystem-code
-cargo build --release          # target/release/engram-fs and target/release/engramctl
-cargo test --release           # unit and integration tests
-bash tools/encryption-matrix.sh /tmp/engram-matrix   # needs FUSE
-bash tools/stress.sh /tmp/engram-stress              # FUSE stress: 8 workers, 25 s
+
+cargo build --release
+cargo test --release
 ```
 
-Kernel module (build only; loading it needs root, and with Secure Boot a signed module):
+The release binaries are generated under:
+
+```text
+target/release/enfs
+target/release/enfsctl
+```
+
+### Extended validation
 
 ```sh
-cd engram-driver
-make all            # builds engram.ko against /lib/modules/$(uname -r)/build
-make format-test    # userspace parser test against a fresh image; needs the release engram-fs
+bash tools/encryption-matrix.sh /tmp/enfs-matrix
+bash tools/stress.sh /tmp/enfs-stress
 ```
 
-`make sign` and `make test` sign and load the module. They need a Secure Boot MOK key (`signing/gen-mok.sh`) and root. No key is included in this repository.
+Both validation suites require FUSE. The stress test runs eight concurrent workers for 25 seconds.
 
-## Quick start
+### Build the Linux kernel module
 
-Block counts are in 4096-byte blocks. `mount` stays in the foreground, so run it in a second terminal, or background it, and unmount with `fusermount3 -u`.
+```sh
+cd enfs-driver
+
+make all
+make format-test
+```
+
+The kernel module is compiled against the headers located at:
+
+```text
+/lib/modules/$(uname -r)/build
+```
+
+The resulting module is `enfs.ko`.
+
+The `format-test` target requires a release build of the EnFS userspace implementation.
+
+Module signing and loading are available through:
+
+```sh
+make sign
+make test
+```
+
+These operations require root privileges and, where Secure Boot is enabled, an appropriately enrolled Machine Owner Key (MOK).
+
+A MOK can be generated using:
+
+```sh
+signing/gen-mok.sh
+```
+
+No signing keys are distributed with this repository.
+
+## Getting started
+
+The following examples are intended exclusively for development and testing.
+
+EnFS uses 4096-byte blocks. Mount operations remain in the foreground unless explicitly backgrounded.
+
+### Create and mount a filesystem
+
+Create a 256 MiB filesystem image:
 
 ```sh
 B=filesystem-code/target/release
 
-# Create a 256 MiB image and mount it
-$B/engram-fs mkfs demo.img 65536
+$B/enfs mkfs demo.img 65536
+
 mkdir -p mnt
-$B/engram-fs mount demo.img mnt &
-echo hello > mnt/note.txt
-fusermount3 -u mnt
 
-# Snapshots and clones (offline, on the unmounted image)
-$B/engram-fs snapshot create demo.img before-edit
-$B/engram-fs snapshot list demo.img
-$B/engram-fs clone demo.img /note.txt /note-copy.txt
-$B/engram-fs mount-snap demo.img mnt before-edit &     # read-only view
-fusermount3 -u mnt
-
-# Volumes
-$B/engram-fs volume create demo.img work --quota 1000
-$B/engram-fs volume list demo.img
-$B/engram-fs mount demo.img mnt --volume work &
-fusermount3 -u mnt
-
-# Check and inspect (offline: unmount first)
-$B/engram-fs fsck demo.img
-$B/engram-fs scrub demo.img
-$B/engram-fs info demo.img
-$B/engramctl health check demo.img
+$B/enfs mount demo.img mnt &
 ```
 
-Encrypted image:
+Create a test file:
 
 ```sh
-$B/engram-fs mkfs --encrypt secret.img 16384 'a long passphrase'
-$B/engram-fs mount secret.img mnt --passphrase 'a long passphrase' &
-fusermount3 -u mnt
-$B/engram-fs fsck secret.img --passphrase 'a long passphrase'
+echo hello > mnt/note.txt
 ```
 
-Passing a passphrase on the command line exposes it to the process list and to shell history. Use this form only for testing. `engramctl key` manages keyslots and recovery keys.
+Unmount the filesystem:
 
-Run `engram-fs` with no arguments for the full command list, and `engramctl help <object>` for the operator interface.
+```sh
+fusermount3 -u mnt
+```
 
-Known limitation: offline `snapshot create` does not support encrypted volumes yet. Snapshots of encrypted volumes are taken by the mount (the automatic snapshots).
+### Snapshots and clones
 
-## Windows
+Perform these operations on an unmounted filesystem image:
 
-Planned, **not started**. The intended route is a WinFsp front end over the same Rust core, which is already a userspace library behind the FUSE layer.
+```sh
+$B/enfs snapshot create demo.img before-edit
+$B/enfs snapshot list demo.img
+
+$B/enfs clone demo.img /note.txt /note-copy.txt
+```
+
+Mount a snapshot in read-only mode:
+
+```sh
+$B/enfs mount-snap demo.img mnt before-edit &
+
+fusermount3 -u mnt
+```
+
+### Volume management
+
+Create a volume with an independent quota:
+
+```sh
+$B/enfs volume create demo.img work --quota 1000
+
+$B/enfs volume list demo.img
+```
+
+Mount the volume:
+
+```sh
+$B/enfs mount demo.img mnt --volume work &
+
+fusermount3 -u mnt
+```
+
+### Filesystem inspection
+
+Unmount the filesystem before performing offline inspection or maintenance.
+
+```sh
+$B/enfs fsck demo.img
+$B/enfs scrub demo.img
+$B/enfs info demo.img
+
+$B/enfsctl health check demo.img
+```
+
+Consult the current development status before attempting repair operations. Known defects may cause data loss during filesystem repair.
+
+### Encrypted filesystems
+
+Create an encrypted filesystem image:
+
+```sh
+$B/enfs mkfs --encrypt secret.img 16384 'a long passphrase'
+```
+
+Mount and inspect the encrypted filesystem:
+
+```sh
+$B/enfs mount secret.img mnt --passphrase 'a long passphrase' &
+
+fusermount3 -u mnt
+
+$B/enfs fsck secret.img --passphrase 'a long passphrase'
+```
+
+**Security notice:** Passing credentials directly on the command line may expose them through process listings and shell history. These examples are intended for testing only.
+
+Keyslots and recovery keys are managed through `enfsctl key`.
+
+Offline snapshot creation for encrypted volumes is not yet supported. Automatic snapshots are created during mount and unmount operations.
+
+### Command reference
+
+Run `enfs` without arguments to display the available filesystem administration commands.
+
+For the operator interface, use:
+
+```sh
+enfsctl help <object>
+```
+
+## Platform support
+
+| Platform | Implementation | Status |
+|---|---|---|
+| Linux | FUSE userspace | Experimental read-write |
+| Linux | Native kernel module | Experimental read-only |
+| Windows | WinFsp | Planned; development not started |
+
+The intended Windows implementation will reuse the existing Rust filesystem core through a WinFsp frontend.
+
+The filesystem engine is already structured as a userspace library behind the FUSE integration layer, providing a foundation for future platform-specific frontends.
 
 ## Documentation
 
-- [`filesystem-code/docs/ENGRAMCTL.md`](filesystem-code/docs/ENGRAMCTL.md): operator guide for `engramctl`.
-- [`filesystem-code/docs/ENGRAMCTL-SPEC.md`](filesystem-code/docs/ENGRAMCTL-SPEC.md): `engramctl` interface specification, including JSON output.
-- [`filesystem-code/docs/SECURITY.md`](filesystem-code/docs/SECURITY.md): encryption design and threat model.
-- [`filesystem-code/docs/DATA-LOSS-REPORT.md`](filesystem-code/docs/DATA-LOSS-REPORT.md): past data-loss incidents and their fixes.
-- [`filesystem-code/CONTRACT.md`](filesystem-code/CONTRACT.md): the invariants (copy-on-write ordering, deferred frees, refcounts, quotas).
-- [`filesystem-code/docs/ENGRAM-FORMAT-SPEC.md`](filesystem-code/docs/ENGRAM-FORMAT-SPEC.md): on-disk format specification (draft, derived from the code). It gives each field's offset, size, type and validation rule, the compatibility rules, and where the Rust code, the kernel driver and older docs disagree.
+- [Operator Guide](filesystem-code/docs/ENFSCTL.md) — Administrative operations and operator workflows.
+- [Operator Interface Specification](filesystem-code/docs/ENFSCTL-SPEC.md) — Command contracts and structured JSON output.
+- [Security Architecture](filesystem-code/docs/SECURITY.md) — Encryption design and threat model.
+- [Data Loss Report](filesystem-code/docs/DATA-LOSS-REPORT.md) — Historical data loss incidents and corrective measures.
+- [Filesystem Contract](filesystem-code/CONTRACT.md) — Required invariants governing copy-on-write ordering, deferred block release, reference counting, and quota accounting.
+- [On-Disk Format Specification](filesystem-code/docs/ENFS-FORMAT-SPEC.md) — Draft technical specification covering field offsets, sizes, types, validation rules, compatibility requirements, and known discrepancies between implementations.
+- [Architecture and Design](filesystem-code/DESIGN.md) — Filesystem design documentation.
+- [Development Roadmap](filesystem-code/ROADMAP.md) — Planned development milestones.
+
+## Licensing
+
+EnFS consists of independently licensed components.
+
+| Component | License |
+|---|---|
+| Rust filesystem implementation (`filesystem-code/`) | GPL-3.0-only |
+| Linux kernel driver (`enfs-driver/`) | GPL-2.0 |
+
+See the corresponding license files:
+
+- [Filesystem implementation license](LICENSE)
+- [Linux kernel driver license](enfs-driver/LICENSE)
 - [`filesystem-code/tools/engram-format-check.py`](filesystem-code/tools/engram-format-check.py): a standard-library Python checker, written from the spec alone, that parses and verifies an image: `python3 filesystem-code/tools/engram-format-check.py demo.img`.
 
 Parts of `DESIGN.md`, `ROADMAP.md`, the changelogs and the handoff notes are older than the code. Where they disagree, the code is authoritative.
