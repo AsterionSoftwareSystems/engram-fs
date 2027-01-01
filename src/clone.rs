@@ -192,10 +192,10 @@ pub fn clone_blocks_to_existing_with_omap(
         return Err(CloneError::NotAFile { id: dest_id });
     }
 
-    // If dest has existing data blocks, release them first.
-    if !dest.extents.is_empty() {
-        release_file_blocks(alloc, vol, &dest)?;
-    }
+    // Dest's existing blocks are released only after the inode that no
+    // longer points at them is stored (t-2148 #6b): releasing first left a
+    // failed clone's dest pointing at blocks with no refcount.
+    let old_dest = dest.clone();
 
     // Share all source data blocks: increment refcount for each (skip holes).
     for ext in &source.extents {
@@ -216,8 +216,11 @@ pub fn clone_blocks_to_existing_with_omap(
     dest.set_sparse(source.is_sparse());
     dest.set_encrypted(source.is_encrypted());
 
-    // Persist the updated dest inode.
+    // Persist the updated dest inode, then drop what it used to hold.
     vol.update_inode_with_omap(dev, alloc, omap, &dest)?;
+    if !old_dest.extents.is_empty() {
+        release_file_blocks(alloc, vol, &old_dest)?;
+    }
 
     // Copy FEK xattr if source is encrypted.
     if source.is_encrypted() {
@@ -337,14 +340,16 @@ pub fn clone_range_with_omap(
                 // Replace dest block at corresponding position.
                 let dest_logical = dest_first_full + (src_block - first_full_block);
                 let mut dest_inode = vol.get_inode_with_omap(dev, omap, dest_id)?;
-                if let Some(old_dest_addr) = dest_inode.resolve_block(dest_logical) {
-                    // Unref the old dest block being replaced.
-                    alloc.unref_block(old_dest_addr)
-                        .map_err(|e| CloneError::Volume(VolumeError::Format(format!("unref dest block: {}", e))))?;
-                }
+                let old_dest_addr = dest_inode.resolve_block(dest_logical);
                 dest_inode.replace_block(dest_logical, src_addr)
                     .map_err(|e| CloneError::Volume(VolumeError::Format(e)))?;
                 vol.update_inode_with_omap(dev, alloc, omap, &dest_inode)?;
+                // Unref the replaced dest block only now that the stored
+                // inode no longer points at it (t-2148 #6b).
+                if let Some(old_dest_addr) = old_dest_addr {
+                    alloc.unref_block(old_dest_addr)
+                        .map_err(|e| CloneError::Volume(VolumeError::Format(format!("unref dest block: {}", e))))?;
+                }
             }
         }
 

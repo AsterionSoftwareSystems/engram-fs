@@ -857,7 +857,38 @@ fn f6b_overwrite_write_enospc_never_leaves_rc0_blocks() {
     report_6b("write_data_bulk", f, &bad);
 }
 
+/// 6b clone.rs:197: reflinking onto a file that has data released the
+/// destination's blocks before storing its new extents.
+#[test]
+fn f6b_reflink_onto_existing_enospc_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("c6b",
+        |p| vec![committed_file(p, "src.bin", 6, 1), committed_file(p, "dst.bin", 6, 2)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let r = crate::clone::clone_blocks_to_existing_with_omap(dev, alloc, &mut vol, &mut omap, ids[0], ids[1])
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("clone_blocks_to_existing", f, &bad);
+}
 
+/// 6b clone.rs:342: a range clone unrefs each replaced destination block
+/// before the inode update that drops it.
+#[test]
+fn f6b_clone_range_enospc_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("r6b",
+        |p| vec![committed_file(p, "src.bin", 6, 1), committed_file(p, "dst.bin", 6, 2)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let r = crate::clone::clone_range_with_omap(dev, alloc, &mut vol, &mut omap, ids[0], ids[1],
+                0, 0, 4 * BLOCK_SIZE as u64, sb.sampling_factor)
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("clone_range", f, &bad);
+}
 
 /// 6b volume.rs cross-volume move: the source's blocks were released before
 /// its directory entry was removed. Did NOT reproduce on 972580c under
