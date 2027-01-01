@@ -431,6 +431,87 @@ mod h1 {
         assert!(!s.list(ROOT_INODE).0.contains(&"short".to_string()));
     }
 
+    /// H1 review (Jim, reasoned): after a leaf split has remapped the node's
+    /// OID to its left half, running out of space for the parent (here the
+    /// new root) used to drop the right half. Insert into a full one-leaf
+    /// directory with k free blocks, for every k up to a success: a failed
+    /// insert must leave every existing entry listed.
+    #[test]
+    fn h1e_enospc_during_split_keeps_entries() {
+        let name = |i: usize| format!("{:03}{}", i, n(197, 'e'));
+        let (_d, path) = fixture("h1e");
+        let dir = {
+            let mut s = S::open(&path);
+            let dir = s.mkdir(ROOT_INODE, "d");
+            // 19 entries of 213 bytes (+16 header) fill a 4064-byte node; the
+            // 20th splits it, and the split leaf is the root.
+            for i in 0..19 { s.mk(dir, &name(i)).unwrap(); }
+            s.commit();
+            dir
+        };
+        let mut failures = 0;
+        for k in 0..80u64 {
+            let p = path.with_extension(format!("k{}.img", k));
+            std::fs::copy(&path, &p).unwrap();
+            let mut s = S::open(&p);
+            while s.alloc.free_count() > k { s.alloc.alloc().unwrap(); }
+            let (before, _) = s.list(dir);
+            let r: Result<(), String> = {
+                let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+                vol.create_inode_with_omap(dev, alloc, omap, InodeType::File)
+                    .map_err(|e| e.to_string())
+                    .and_then(|i| vol.add_dir_entry_with_omap(dev, alloc, omap, dir, &name(99),
+                        i.id, InodeType::File).map_err(|e| e.to_string()))
+            };
+            let (after, dmg) = s.list(dir);
+            std::fs::remove_file(&p).ok();
+            if r.is_ok() {
+                assert!(after.contains(&name(99)), "insert reported Ok but the entry is missing");
+                assert!(s.vol.lookup_dir_entry_with_omap(&s.dev, &s.omap, dir, &name(0)).is_ok());
+                break;
+            }
+            failures += 1;
+            let lost: Vec<_> = before.iter().filter(|x| !after.contains(x)).collect();
+            assert!(lost.is_empty(), "{} free: failed insert ({:?}) lost {} entries; damage {}",
+                k, r.err(), lost.len(), dmg);
+        }
+        assert!(failures > 0, "the insert never ran out of space");
+    }
+
+    /// The same hazard one layer down, where no volume pre-check stands in
+    /// front: a B-tree insert that splits the root leaf with k free blocks,
+    /// for every k up to a success. A failure must leave every key readable.
+    #[test]
+    fn h1e_btree_enospc_during_split_keeps_keys() {
+        let (_d, path) = fixture("h1f");
+        let key = |i: usize| format!("{:03}{}", i, n(197, 'k')).into_bytes();
+        let mut failures = 0;
+        for k in 0..40u64 {
+            let mut s = S::open(&path);
+            let mut tree = crate::btree::BTree::new_versioned();
+            for i in 0..19 {
+                let S { ref dev, ref mut alloc, ref mut omap, .. } = s;
+                tree.insert_with_omap(dev, alloc, omap, key(i), vec![1u8; 9]).unwrap();
+            }
+            while s.alloc.free_count() > k { s.alloc.alloc().unwrap(); }
+            let r = {
+                let S { ref dev, ref mut alloc, ref mut omap, .. } = s;
+                tree.insert_with_omap(dev, alloc, omap, key(99), vec![1u8; 9])
+            };
+            let mut seen = Vec::new();
+            let walk = tree.for_each_with_omap(&s.dev, &s.omap, |kk, _| { seen.push(kk.to_vec()); true });
+            if r.is_ok() {
+                assert!(seen.contains(&key(99)));
+                break;
+            }
+            failures += 1;
+            let lost = (0..19).filter(|&i| !seen.contains(&key(i))).count();
+            assert!(walk.is_ok() && lost == 0, "{} free: failed insert ({:?}) lost {} keys (walk {:?})",
+                k, r.err(), lost, walk.err());
+        }
+        assert!(failures > 0, "the insert never ran out of space");
+    }
+
     /// H1 part 2: the FUSE handlers refuse names over the advertised 255.
     #[test]
     fn h1_fuse_names_over_255_are_enametoolong() {

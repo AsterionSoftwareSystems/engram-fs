@@ -924,6 +924,19 @@ impl BTree {
         unreachable!("descent loop only exits by return")
     }
 
+    /// Levels from the root to a leaf, following leftmost children (a B+ tree
+    /// has every leaf at the same depth). Bounded like the walks.
+    fn height(&self, dev: &BlockDevice) -> Result<u64, BTreeError> {
+        let mut addr = self.root;
+        for h in 1..=MAX_BTREE_DEPTH as u64 + 1 {
+            let node = self.read_node(dev, addr)?;
+            if node.is_leaf { return Ok(h); }
+            addr = *node.children.first().ok_or_else(|| BTreeError::Format(
+                format!("internal node {} has no children", addr)))?;
+        }
+        Err(BTreeError::Format(format!("btree depth exceeds {}", MAX_BTREE_DEPTH)))
+    }
+
     /// Insert result from a recursive insert — may bubble up a split.
     /// If a split occurred, returns (new_key, new_right_addr, possibly_new_addr_for_current).
     /// Insert a key-value pair into the tree.
@@ -938,6 +951,15 @@ impl BTree {
         // to allocate (and leak) a block, or split a leaf around it (H1).
         if !entry_fits(&key, &value) {
             return Err(BTreeError::NodeOverflow);
+        }
+        // And room for the worst case before the first write: a split at every
+        // level (two nodes each) plus a new root. A split remaps the node's OID
+        // to its left half at once, so running out of space for the parent
+        // after that dropped the right half (H1, Jim's review).
+        if !self.is_empty() {
+            let need = 2 * self.height(dev)? + 1;
+            alloc.ensure_available_for_free(need)
+                .map_err(|e| BTreeError::Format(e.to_string()))?;
         }
         if self.is_empty() {
             let mut leaf = BTreeNode::new_leaf();
@@ -1328,6 +1350,18 @@ impl BTree {
         Ok(oid)
     }
 
+    /// `height` for an omap-routed tree.
+    fn height_omap(&self, dev: &BlockDevice, omap: &ObjectMap) -> Result<u64, BTreeError> {
+        let mut oid = self.root;
+        for h in 1..=MAX_BTREE_DEPTH as u64 + 1 {
+            let node = self.read_node_omap(dev, oid, omap)?;
+            if node.is_leaf { return Ok(h); }
+            oid = *node.children.first().ok_or_else(|| BTreeError::Format(
+                format!("internal node OID {} has no children", oid)))?;
+        }
+        Err(BTreeError::Format(format!("btree depth exceeds {}", MAX_BTREE_DEPTH)))
+    }
+
     /// Search for a key, resolving node addresses through the omap.
     pub fn search_with_omap(
         &self,
@@ -1371,6 +1405,15 @@ impl BTree {
         // to allocate (and leak) a block, or split a leaf around it (H1).
         if !entry_fits(&key, &value) {
             return Err(BTreeError::NodeOverflow);
+        }
+        // And room for the worst case before the first write: a split at every
+        // level (two nodes each) plus a new root. A split remaps the node's OID
+        // to its left half at once, so running out of space for the parent
+        // after that dropped the right half (H1, Jim's review).
+        if !self.is_empty() {
+            let need = 2 * self.height_omap(dev, omap)? + 1;
+            alloc.ensure_available_for_free(need)
+                .map_err(|e| BTreeError::Format(e.to_string()))?;
         }
         if self.is_empty() {
             let mut leaf = BTreeNode::new_leaf();
