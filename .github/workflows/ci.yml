@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    name: Build, test, encryption matrix, FUSE stress
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: filesystem-code
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-11
+        with:
+          toolchain: stable
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            filesystem-code/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('filesystem-code/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: cargo build --release
+        run: cargo build --release
+
+      - name: cargo test --release
+        run: cargo test --release
+
+      - name: Check FUSE is actually usable on this runner
+        id: fuse
+        run: |
+          if [ -e /dev/fuse ] && command -v fusermount3 >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No /dev/fuse or fusermount3 on this runner — skipping the encryption matrix and stress test. This has not been observed to happen on GitHub-hosted ubuntu-latest runners, but the job must not silently report green if it ever does."
+          fi
+
+      - name: Install fuse3 (in case the runner image ever drops it)
+        if: steps.fuse.outputs.available == 'true'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+
+      - name: Encryption matrix
+        if: steps.fuse.outputs.available == 'true'
+        run: bash tools/encryption-matrix.sh /tmp/engram-matrix
+
+      - name: FUSE stress (8 workers, 25s)
+        if: steps.fuse.outputs.available == 'true'
+        run: bash tools/stress.sh /tmp/engram-stress
+
+      - name: Upload release binaries for the driver job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engram-fs-release-binaries
+          path: |
+            filesystem-code/target/release/engram-fs
+            filesystem-code/target/release/engramctl
+          if-no-files-found: error
+          retention-days: 1
+
+  driver:
+    name: Kernel module build + format-test
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: engram-fs-release-binaries
+          path: filesystem-code/target/release
+
+      - name: Artifacts lose the executable bit on download
+        run: chmod +x filesystem-code/target/release/engram-fs filesystem-code/target/release/engramctl
+
+      - name: Install a matching kernel headers package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential "linux-headers-$(uname -r)"
+
+      - name: make all (module build only — no sign, no insmod)
+        working-directory: engram-driver
+        run: make all
+
+      - name: make format-test
+        working-directory: engram-driver
+        run: make format-test
