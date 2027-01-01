@@ -502,3 +502,38 @@ fn zz_t2150_16_crash_mid_repair_damages_durable_checkpoint() {
         "#16 CONFIRMED: crash points {:?} (of {}) leave the recovered checkpoint referencing freed/overwritten blocks",
         harm, total);
 }
+
+// ── Jim's t-2153 probe, asserting: a #16 repair must end clean ──
+//
+// The blocks the rebuild replaced are held back until the repair's own
+// commit lands, so a crash cannot free the durable checkpoint's blocks. They
+// must then be freed once no retained generation holds them, in the same
+// run: before, repair reported post_repair_clean=false and fsck kept
+// reporting them as orphans until a second repair.
+#[test]
+fn t2153_16_repair_frees_the_held_back_blocks_and_ends_clean() {
+    let (_b, base) = fixture("j16");
+    let _ = build16(&base);
+    let clean = |path: &Path| {
+        let (mut dev, alloc, sb) = open(path);
+        let rep = crate::fsck::fsck(&mut dev, &alloc, &sb);
+        let bad: Vec<String> = rep.findings.iter()
+            .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
+            .map(|f| format!("{:?}/{}: {}", f.severity, f.category, f.message)).collect();
+        (rep.is_clean(), bad)
+    };
+    let before = files(&base).unwrap();
+    let r = {
+        let (mut dev, mut alloc, mut sb) = open(&base);
+        crate::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb).unwrap()
+    };
+    assert!(r.usage_corrected > 0, "fixture: repair must take the re-detect path");
+    let (ok, bad) = clean(&base);
+    assert!(r.post_repair_clean && ok,
+        "repair reported post_repair_clean={} and fsck after it found {:?}", r.post_repair_clean, bad);
+    assert_eq!(files(&base).unwrap(), before, "repair changed file contents");
+    // A second repair has nothing left to free.
+    let (mut dev, mut alloc, mut sb) = open(&base);
+    let r2 = crate::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb).unwrap();
+    assert_eq!(r2.orphans_freed, 0, "the first repair left orphans behind");
+}
