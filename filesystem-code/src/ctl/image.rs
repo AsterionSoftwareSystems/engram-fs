@@ -366,7 +366,12 @@ pub fn lock_state(image_path: &str) -> LockState {
         _ => return LockState::Stale(0),
     };
     // SAFETY: signal 0 performs the permission and existence check only.
-    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    // EPERM means the process exists but belongs to another user: alive,
+    // exactly as fuse_fs reads it (t-2153). Taking it for dead let a second
+    // user's engramctl replace a live mount's lock.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    let alive = rc == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     if alive {
         LockState::Held(pid)
     } else {
@@ -405,8 +410,29 @@ pub fn acquire_lock(image_path: &str) -> Result<LockGuard, CtlError> {
         }
         LockState::Unlocked => {}
     }
-    std::fs::write(&path, format!("{}\n", std::process::id()))
+    // Published atomically (t-2153). A check-then-write let two starters
+    // both see "unlocked" and both take the lock. A bare O_EXCL create
+    // still left an instant where the file existed but was empty, and a
+    // competitor read that as stale (PID 0) and deleted it. So the PID is
+    // written to a private file first, then hard-linked into place: link()
+    // fails if the lock exists, and a visible lock always has its PID. A
+    // stale file was removed above, so AlreadyExists means a competitor won.
+    // It is busy, and its file is left alone.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::write(&tmp, format!("{}\n", std::process::id()))
         .map_err(|e| lib("ENG-E-0100", "create lock file", e).ctx("image", JsonValue::s(image_path)))?;
+    let linked = std::fs::hard_link(&tmp, &path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(CtlError::busy("ENG-E-0902", "image lock was taken by another process".to_string())
+                .ctx("image", JsonValue::s(image_path)));
+        }
+        Err(e) => return Err(lib("ENG-E-0100", "create lock file", e).ctx("image", JsonValue::s(image_path))),
+    }
     register_lock(&path);
     Ok(LockGuard { path })
 }
