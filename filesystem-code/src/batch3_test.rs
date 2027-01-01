@@ -61,3 +61,29 @@ fn readdir_lists_a_multi_leaf_directory_in_key_order() {
     assert!(first_bad.is_none(), "listing leaves key order at index {:?}: got {:?}, want {:?}",
         first_bad, first_bad.map(|i| &got[i]), first_bad.map(|i| &names[i]));
 }
+
+// ── Jim's t-2144 residual 1: FUSE getxattr served engram.* ─────────
+
+/// engram.* stored on an inode (the key derivation, the block table) must
+/// not reach a FUSE reader, through getxattr or listxattr. User xattrs
+/// still do. The handlers call these two helpers; before the fix they read
+/// the stored xattrs directly, which is what the "raw" asserts show.
+#[test]
+fn fuse_xattr_reads_hide_internal_engram_names() {
+    let (_d, path) = fixture("xa");
+    let (dev, mut alloc, sb) = open(&path);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.set_xattr_with_omap(&dev, &mut alloc, &mut omap, f.id, "engram.fek_id", b"SECRET-KEY-ID", 0).unwrap();
+    vol.set_xattr_with_omap(&dev, &mut alloc, &mut omap, f.id, "user.note", b"hi", 0).unwrap();
+
+    // What the handlers used to serve: the library keeps them, as it must.
+    assert!(vol.get_xattr_with_omap(&dev, &omap, f.id, "engram.fek_id").unwrap().is_some());
+
+    assert_eq!(crate::fuse_fs::visible_stored_xattr(&dev, &vol, &omap, f.id, "engram.fek_id").unwrap(), None);
+    assert_eq!(crate::fuse_fs::visible_stored_xattr(&dev, &vol, &omap, f.id, "user.note").unwrap(),
+        Some(b"hi".to_vec()));
+    let names = crate::fuse_fs::visible_stored_xattr_names(&dev, &vol, &omap, f.id).unwrap();
+    assert_eq!(names, vec!["user.note".to_string()]);
+}

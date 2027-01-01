@@ -1115,6 +1115,36 @@ impl EngramFs {
 // ── Filesystem trait implementation (read-only) ─────────────────────
 
 
+/// A stored xattr as a FUSE reader may see it. `engram.*` is the
+/// filesystem's own namespace: engram.fek_id names the file's key
+/// derivation and engram.compression is its block table. setxattr and
+/// removexattr already refuse those names; getxattr served them to any
+/// reader (t-2153, Jim's t-2144 residual 1), so they now read as absent.
+/// The virtual engram.* names are answered before this is reached.
+pub(crate) fn visible_stored_xattr(
+    dev: &BlockDevice,
+    vol: &Volume,
+    omap: &ObjectMap,
+    ino: u64,
+    name: &str,
+) -> Result<Option<Vec<u8>>, VolumeError> {
+    if name.starts_with("engram.") {
+        return Ok(None);
+    }
+    vol.get_xattr_with_omap(dev, omap, ino, name)
+}
+
+/// Stored xattr names a FUSE reader may list: `engram.*` left out, as above.
+pub(crate) fn visible_stored_xattr_names(
+    dev: &BlockDevice,
+    vol: &Volume,
+    omap: &ObjectMap,
+    ino: u64,
+) -> Result<Vec<String>, VolumeError> {
+    Ok(vol.list_xattrs_with_omap(dev, omap, ino)?
+        .into_iter().filter(|n| !n.starts_with("engram.")).collect())
+}
+
 /// Longest directory entry name, in bytes: what statfs advertises (namelen).
 pub const MAX_NAME_LEN: usize = 255;
 
@@ -2498,7 +2528,7 @@ impl Filesystem for EngramFs {
         let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
-        match vol.get_xattr_with_omap(dev, omap, ino, name_str) {
+        match visible_stored_xattr(dev, vol, omap, ino, name_str) {
             Ok(Some(value)) => {
                 if size == 0 {
                     reply.size(value.len() as u32);
@@ -2606,7 +2636,7 @@ impl Filesystem for EngramFs {
         let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
-        match vol.list_xattrs_with_omap(dev, omap, ino) {
+        match visible_stored_xattr_names(dev, vol, omap, ino) {
             Ok(names) => {
                 // Inject virtual xattrs for discoverability.
                 let mut virt_names: Vec<&str> = vec![VIRTUAL_XATTR_SHARED_BLOCKS];
