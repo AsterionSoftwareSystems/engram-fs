@@ -3643,8 +3643,24 @@ pub fn fsck_repair(
             .to_string());
     }
 
-    // If already clean, nothing to repair.
+    // If already clean, nothing to repair, unless the superblock's bitmap
+    // digest is stale (E2-avail, t-2153). That is the image a torn newest
+    // slot leaves behind: fsck is clean, and every gated read-write entry
+    // point refuses with "run fsck --repair". Clean means the bitmap already
+    // matches what the trees reach, so committing a checkpoint, which
+    // records the digest of that bitmap, is the whole repair. Before, repair
+    // committed nothing and the image stayed refused.
     if repair_report.initial_report.is_clean() {
+        if alloc.verify_bitmap(sb.bitmap_crc32c).is_err() {
+            alloc.flush(dev)
+                .map_err(|e| format!("repair: flush allocator: {}", e))?;
+            sb.refcount_tree_root = alloc.refcount_tree_root();
+            sb.checksum_tree_root = alloc.checksum_tree_root();
+            crate::checkpoint::checkpoint_commit(dev, sb, alloc)
+                .map_err(|e| format!("repair: checkpoint commit (bitmap digest): {}", e))?;
+            repair_report.post_repair_clean = fsck(dev, alloc, sb).is_clean();
+            return Ok(repair_report);
+        }
         repair_report.post_repair_clean = true;
         return Ok(repair_report);
     }
