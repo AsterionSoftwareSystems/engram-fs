@@ -157,3 +157,88 @@ fn legacy_crc_fallback_uses_the_volumes_key_slot() {
         Err(e) => panic!("intact legacy data on slot 2 refused: {}", e),
     }
 }
+
+// ── Jim's PR #7 residual: rescue names that collide after safe_name ─
+
+/// "a/b" and "a_b" both come out as `a_b`. A deferred symlink used to delete
+/// the recovered file at that name while the manifest still said OK for
+/// both, and a second file with a colliding name truncated the first. Every
+/// recovered object must survive, under a free name if need be.
+#[test]
+fn rescue_colliding_names_keep_every_recovered_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("clash.img");
+    crate::fuse_fs::mkfs(path.to_str().unwrap(), 4000).unwrap();
+    {
+        let (mut dev, mut alloc, mut sb) = open(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let file = |vol: &mut Volume, alloc: &mut Allocator, omap: &mut crate::omap::ObjectMap,
+                        name: &str, body: &[u8]| {
+            let f = vol.create_inode_with_omap(&dev, alloc, omap, InodeType::File).unwrap();
+            vol.write_file_with_omap(&dev, alloc, omap, f.id, body).unwrap();
+            vol.add_dir_entry_with_omap(&dev, alloc, omap, ROOT_INODE, name, f.id, InodeType::File).unwrap();
+        };
+        file(&mut vol, &mut alloc, &mut omap, "aQ_Qb", b"FILE-A\n");
+        file(&mut vol, &mut alloc, &mut omap, "cQ_Qd", b"FIRST\n");
+        file(&mut vol, &mut alloc, &mut omap, "cQ#Qd", b"SECOND\n");
+        let l = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::Symlink).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, l.id, b"target-of-link").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "aQ#Qb", l.id, InodeType::Symlink).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        let zero = crate::block::zero_block();
+        for slot in 0..crate::checkpoint::CHECKPOINT_AREA_BLOCKS { dev.write_block(slot, &zero).unwrap(); }
+        dev.sync().unwrap();
+    }
+    // The library refuses '/' in a name; a crafted or torn image does not.
+    // Patch the two '#' names to '/' in every leaf that holds them, with the
+    // Fletcher-64 fixed, so both reach rescue as a name that safe_name maps
+    // onto the other file's.
+    {
+        use crate::block::BLOCK_SIZE;
+        let mut img = std::fs::read(&path).unwrap();
+        let mut patched = 0;
+        for blk in img.chunks_mut(BLOCK_SIZE) {
+            let mut hit = false;
+            for (from, to) in [(&b"aQ#Qb"[..], &b"aQ/Qb"[..]), (&b"cQ#Qd"[..], &b"cQ/Qd"[..])] {
+                if let Some(i) = blk.windows(from.len()).position(|w| w == from) {
+                    blk[i..i + to.len()].copy_from_slice(to);
+                    hit = true;
+                }
+            }
+            if hit {
+                let c = crate::checksum::fletcher64(&blk[..BLOCK_SIZE - 8]);
+                blk[BLOCK_SIZE - 8..].copy_from_slice(&c.to_le_bytes());
+                patched += 1;
+            }
+        }
+        assert!(patched > 0);
+        std::fs::write(&path, img).unwrap();
+    }
+    let out = dir.path().join("out");
+    crate::rescue::rescue(&path, &out, &crate::rescue::RescueOptions::default()).unwrap();
+    let mut contents: Vec<Vec<u8>> = Vec::new();
+    let mut links: Vec<Vec<u8>> = Vec::new();
+    for e in walk(&out) {
+        let m = std::fs::symlink_metadata(&e).unwrap();
+        if m.file_type().is_symlink() {
+            links.push(std::os::unix::ffi::OsStrExt::as_bytes(std::fs::read_link(&e).unwrap().as_os_str()).to_vec());
+        } else if m.is_file() && e.file_name().unwrap() != "MANIFEST.tsv" {
+            contents.push(std::fs::read(&e).unwrap());
+        }
+    }
+    contents.sort();
+    let manifest = std::fs::read_to_string(out.join("MANIFEST.tsv")).unwrap_or_default();
+    assert_eq!(contents, vec![b"FILE-A\n".to_vec(), b"FIRST\n".to_vec(), b"SECOND\n".to_vec()],
+        "a recovered file was lost or overwritten; manifest:\n{}", manifest);
+    assert_eq!(links, vec![b"target-of-link".to_vec()], "manifest:\n{}", manifest);
+}
+
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(d).unwrap() {
+        let p = e.unwrap().path();
+        if std::fs::symlink_metadata(&p).unwrap().is_dir() { v.extend(walk(&p)); } else { v.push(p); }
+    }
+    v
+}

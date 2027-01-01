@@ -1140,6 +1140,18 @@ fn ensure_parent_nofollow(outdir: &Path, target: &Path) -> Result<(), String> {
 }
 
 /// A root-level name for orphans that no entry of the image's root uses, so an
+/// `p` if nothing exists there (not even a dangling symlink), else the first
+/// free `p.rescue-dupN`.
+fn unused_path(p: &Path) -> std::path::PathBuf {
+    if std::fs::symlink_metadata(p).is_err() {
+        return p.to_path_buf();
+    }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (1u32..).map(|n| p.with_file_name(format!("{}.rescue-dup{}", name, n)))
+        .find(|c| std::fs::symlink_metadata(c).is_err())
+        .expect("a free name")
+}
+
 /// image cannot pre-plant (or symlink) the directory orphans are written into.
 fn lost_found_name(paths: &HashMap<InodeId, Vec<String>>) -> String {
     let taken = |n: &str| paths.values().flatten()
@@ -1227,7 +1239,15 @@ fn extract_volume(
 
         let mut first_written: Option<std::path::PathBuf> = None;
         for rel in &names {
-            let target = base.join(rel);
+            let wanted = base.join(rel);
+            // Two image names can map to one host name (safe_name turns
+            // "a/b" into "a_b"). The output directory started empty, so
+            // anything already there was recovered by this run: never
+            // overwrite or delete it, take a free name instead (t-2153).
+            // Symlinks pick theirs when they are created, at the end.
+            let target = if inode.inode_type == InodeType::Symlink { wanted.clone() }
+                         else { unused_path(&wanted) };
+            let renamed = (target != wanted).then(|| target.display().to_string());
             // One unwritable name — a component longer than NAME_MAX, a
             // permission problem — must cost that name and nothing else. This
             // used to abort the run, losing every file after it AND the
@@ -1244,7 +1264,6 @@ fn extract_volume(
                 ensure_parent_nofollow(outdir, &target)?;
 
                 if let Some(ref src) = first_written {
-                    let _ = std::fs::remove_file(&target);
                     return match std::fs::hard_link(src, &target) {
                         Ok(()) => Ok(None),
                         // Not every destination supports links; a copy keeps
@@ -1258,7 +1277,7 @@ fn extract_volume(
                 // O_NOFOLLOW: the last component must not be a symlink either.
                 let mut file = {
                     use std::os::unix::fs::OpenOptionsExt;
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(true)
+                    std::fs::OpenOptions::new().write(true).create_new(true)
                         .custom_flags(libc::O_NOFOLLOW)
                         .open(&target)
                         .map_err(|e| format!("create {}: {}", target.display(), e))?
@@ -1288,11 +1307,14 @@ fn extract_volume(
                         (None, false, false) => "AMBIGUOUS",
                         (None, false, true) => "OK",
                     };
-                    let detail = match &note {
+                    let mut detail = match &note {
                         Some(n) => format!("{}{}", n, generations),
                         None => format!("header CRC verified; {}{}",
                                         verify.describe(), generations),
                     };
+                    if let Some(r) = &renamed {
+                        detail.push_str(&format!("; name taken, written as {}", r));
+                    }
                     if status != "OK" {
                         report.skipped.push(Skipped { what: full.clone(), why: detail.clone() });
                     }
@@ -1303,14 +1325,12 @@ fn extract_volume(
         }
     }
 
-    for (target, raw, full, id, size) in symlinks {
+    for (wanted, raw, full, id, size) in symlinks {
+        // A recovered file or directory may already hold this name (see the
+        // note in the loop above). It used to be deleted, while the manifest
+        // still said OK for it. The link takes a free name instead.
+        let target = unused_path(&wanted);
         let made = ensure_parent_nofollow(outdir, &target).and_then(|()| {
-            if let Ok(m) = std::fs::symlink_metadata(&target) {
-                if m.is_dir() {
-                    return Err(format!("{} is a directory", target.display()));
-                }
-                let _ = std::fs::remove_file(&target);
-            }
             let link_target: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(&raw[..]);
             std::os::unix::fs::symlink(link_target, &target)
                 .map_err(|e| format!("symlink {}: {}", target.display(), e))
@@ -1319,7 +1339,9 @@ fn extract_volume(
             Ok(()) => {
                 report.files_written += 1;
                 report.bytes_written += size;
-                report.manifest.push(format!("OK\t{}\t{}\t{}\tsymlink recreated", full, id, size));
+                let how = if target == wanted { "symlink recreated".to_string() }
+                          else { format!("symlink recreated; name taken, written as {}", target.display()) };
+                report.manifest.push(format!("OK\t{}\t{}\t{}\t{}", full, id, size, how));
             }
             Err(why) => {
                 report.skipped.push(Skipped { what: full.clone(), why: why.clone() });
