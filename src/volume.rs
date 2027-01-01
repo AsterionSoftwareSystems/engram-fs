@@ -2728,13 +2728,16 @@ pub fn move_file_cross_volume(
 
     // ── Remove from source (Phase 2: safe — file already in dest) ──
 
-    // 11. Release source file blocks.
-    crate::clone::release_file_blocks(alloc, src_vol, &src_inode)
-        .map_err(|e| MoveError::Volume(VolumeError::Format(format!("{}", e))))?;
-
-    // 12. Remove source dir entry and delete source inode.
+    // 11. Remove the source dir entry, then delete the source inode and
+    // only then release its blocks. Releasing first (as before) left a
+    // failed step with a source inode, linked or orphaned, naming rc-0
+    // blocks (t-2148, Jim's residual on PR #7).
     src_vol.remove_dir_entry_with_omap(dev, alloc, src_omap, src_parent, src_name)?;
-    src_vol.delete_inode_with_omap(dev, alloc, src_omap, src_inode.id)?;
+    crate::clone::delete_then_release(dev, alloc, src_vol, src_omap, &src_inode)
+        .map_err(|e| match e {
+            crate::clone::DeleteError::Delete(e) => MoveError::Volume(e),
+            crate::clone::DeleteError::Release(e) => MoveError::Volume(VolumeError::Format(e)),
+        })?;
 
     Ok(dst_inode.id)
 }

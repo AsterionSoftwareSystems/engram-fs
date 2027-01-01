@@ -1026,6 +1026,30 @@ fn f6b_cross_volume_move_enospc_never_leaves_rc0_blocks() {
     report_6b("move_file_cross_volume", f, &bad);
 }
 
+/// Jim's residual on PR #7: the cross-volume move released the source's
+/// blocks before removing its entry and deleting its inode. Unlike the 6b
+/// guard above, this checks every surviving source inode, linked or not: an
+/// orphan naming rc-0 blocks is released again by the next orphan sweep.
+#[test]
+fn move_failure_never_leaves_a_source_inode_at_rc0_blocks() {
+    let (f, bad) = fault_sweep("mvo",
+        |p| {
+            crate::fuse_fs::volume_create(p.to_str().unwrap(), "B", 0, 0, None).unwrap();
+            vec![committed_file(p, "mv.bin", 6, 4)]
+        },
+        |dev, alloc, sb, _ids| {
+            let (mut sv, mut so) = root_vol(dev, sb);
+            let (brec, mut bo) = crate::fuse_fs::load_volume(dev, sb, "B", false).unwrap();
+            let mut bv = Volume::open_versioned(brec, sb.sampling_factor);
+            let r = crate::volume::move_file_cross_volume(dev, alloc, &mut sv, &mut so, &mut bv, &mut bo,
+                ROOT_INODE, "mv.bin", ROOT_INODE, "mv.bin")
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, sv, so)
+        },
+        inode_of);
+    report_6b("move_file_cross_volume (any source inode)", f, &bad);
+}
+
 /// #6 ordering: truncate a committed file with k free blocks, every k. Its
 /// tail CoW released the old block at once and the removed blocks came first.
 #[test]

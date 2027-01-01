@@ -38,6 +38,7 @@ use crate::clone::{clone_blocks_to_existing_with_omap, clone_range_with_omap, re
 use crate::inode::{Inode, InodeId, InodeType};
 use crate::integrity::IntegrityState;
 use crate::omap::ObjectMap;
+pub(crate) use crate::clone::{delete_then_release, DeleteError};
 use crate::snapshot::{SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_delete_keyed, snapshot_open};
 use crate::superblock::Superblock;
 use crate::volume::{Volume, VolumeCatalog, VolumeError, VolumeRecord};
@@ -1113,33 +1114,6 @@ impl EngramFs {
 
 // ── Filesystem trait implementation (read-only) ─────────────────────
 
-/// Why `delete_then_release` failed: the inode delete (nothing released yet)
-/// or the release after it (the inode is already gone).
-pub(crate) enum DeleteError {
-    Delete(VolumeError),
-    Release(String),
-}
-
-/// Remove the last link's inode, then release its data blocks.
-///
-/// In that order on purpose (t-2148, Jim's unlink residual): releasing first
-/// and then failing the delete (ENOSPC on the B-tree delete) left a stored
-/// inode whose extents named blocks with refcount 0, which a later sweep could
-/// release again after another file had reused them. If the delete fails now,
-/// nothing was released and the inode is intact.
-pub(crate) fn delete_then_release(
-    dev: &BlockDevice,
-    alloc: &mut Allocator,
-    vol: &mut Volume,
-    omap: &mut ObjectMap,
-    inode: &Inode,
-) -> Result<(), DeleteError> {
-    vol.delete_inode_with_omap(dev, alloc, omap, inode.id).map_err(DeleteError::Delete)?;
-    if !inode.is_dir() {
-        release_file_blocks(alloc, vol, inode).map_err(|e| DeleteError::Release(e.to_string()))?;
-    }
-    Ok(())
-}
 
 /// Longest directory entry name, in bytes: what statfs advertises (namelen).
 pub const MAX_NAME_LEN: usize = 255;
