@@ -933,3 +933,79 @@ fn f6_truncate_enospc_sweep_never_leaves_rc0_blocks() {
         inode_of);
     report_6b("truncate", f, &bad);
 }
+
+// ── #8 ─────────────────────────────────────────────────────────────
+// Jim's fs-d repros: a 41-block DAG (every level's 16 children are the
+// same node) passes checksum, ordering and count checks, and the walk visited
+// 16^40 leaves. Reached from mount (Allocator::load) and fsck.
+mod f8 {
+    use crate::allocator::Allocator;
+    use crate::block::BlockDevice;
+    use crate::btree::{BTree, BTreeNode};
+    use crate::checkpoint::FIRST_DATA_BLOCK;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// Build `levels` internal levels, each a single node whose `fanout` children
+    /// all point at the next level's single node; bottom is one leaf. 0 cycles,
+    /// passes checksums, ordering and child-count checks.
+    fn build_dag(dev: &BlockDevice, base: u64, levels: u64, fanout: usize) -> u64 {
+        let leaf_addr = base + levels;
+        let mut leaf = BTreeNode::new_leaf();
+        leaf.keys.push(7u64.to_le_bytes().to_vec());
+        leaf.values.push(3u32.to_le_bytes().to_vec());
+        dev.write_block_plain(leaf_addr, &leaf.to_block().unwrap()).unwrap();
+        for lvl in (0..levels).rev() {
+            let addr = base + lvl;
+            let child = addr + 1;
+            let mut n = BTreeNode::new_internal();
+            for k in 1..fanout {
+                n.keys.push((k as u64).to_be_bytes().to_vec());
+            }
+            n.children = vec![child; fanout];
+            dev.write_block_plain(addr, &n.to_block().unwrap()).unwrap();
+        }
+        dev.sync().unwrap();
+        base
+    }
+
+    fn finishes_within<F: FnOnce() + Send + 'static>(secs: u64, f: F) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { f(); let _ = tx.send(()); });
+        rx.recv_timeout(Duration::from_secs(secs)).is_ok()
+    }
+
+    #[test]
+    fn f8_btree_dag_for_each_terminates() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dag.img");
+        let dev = BlockDevice::create(&path, 200).unwrap();
+        let root = build_dag(&dev, 100, 40, 16);
+        drop(dev);
+        let done = finishes_within(20, move || {
+            let dev = BlockDevice::open(&path).unwrap();
+            let mut n = 0u64;
+            let r = BTree::with_root(root).plain().for_each(&dev, |_k, _v| { n += 1; true });
+            eprintln!("for_each returned {:?} after {} leaf visits", r.is_ok(), n);
+            let _ = dir;
+        });
+        assert!(done, "BTree::for_each on a 41-block DAG did not finish in 20s (16^40 leaf visits)");
+    }
+
+    #[test]
+    fn f8_allocator_load_dag_refcount_tree_terminates() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("dag2.img");
+        let total = 400u64;
+        let dev = BlockDevice::create(&path, total).unwrap();
+        let root = build_dag(&dev, 300, 40, 16);
+        drop(dev);
+        let done = finishes_within(20, move || {
+            let mut dev = BlockDevice::open(&path).unwrap();
+            let r = Allocator::load(&mut dev, 1, FIRST_DATA_BLOCK, root, total, 0);
+            eprintln!("Allocator::load returned ok={}", r.is_ok());
+            let _ = dir;
+        });
+        assert!(done, "Allocator::load (mount path) with a DAG refcount tree did not finish in 20s");
+    }
+}

@@ -1120,7 +1120,7 @@ impl BTree {
         if self.is_empty() {
             return Ok(());
         }
-        self.for_each_recursive(dev, self.root, &mut func, 0)?;
+        self.for_each_recursive(dev, self.root, &mut func, 0, &mut std::collections::HashSet::new())?;
         Ok(())
     }
 
@@ -1130,6 +1130,7 @@ impl BTree {
         addr: BlockAddress,
         func: &mut F,
         depth: u32,
+        visited: &mut std::collections::HashSet<u64>,
     ) -> Result<bool, BTreeError>
     where
         F: FnMut(&[u8], &[u8]) -> bool,
@@ -1137,6 +1138,13 @@ impl BTree {
         if depth > MAX_BTREE_DEPTH {
             return Err(BTreeError::Format(format!(
                 "btree depth exceeds {} — cycle in child pointers?", MAX_BTREE_DEPTH)));
+        }
+        // A tree reaches each node once. The depth cap alone does not stop a
+        // DAG whose nodes all point at the same child: 16 children per level
+        // over 40 levels is 16^40 visits (t-2148 #8).
+        if !visited.insert(addr) {
+            return Err(BTreeError::Format(format!(
+                "btree node {} reached twice — shared or cyclic child pointers", addr)));
         }
         let node = self.read_node(dev, addr)?;
 
@@ -1150,7 +1158,7 @@ impl BTree {
             // Internal node keys are routing separators only (B+ tree).
             // All data lives in leaves — do NOT call func on internal keys.
             for child in &node.children {
-                if !self.for_each_recursive(dev, *child, func, depth + 1)? {
+                if !self.for_each_recursive(dev, *child, func, depth + 1, visited)? {
                     return Ok(false);
                 }
             }
@@ -1176,7 +1184,7 @@ impl BTree {
         if self.is_empty() {
             return Ok(());
         }
-        self.walk_all_recursive(dev, self.root, node_blocks, &mut leaf_func, 0)
+        self.walk_all_recursive(dev, self.root, node_blocks, &mut leaf_func, 0, &mut std::collections::HashSet::new())
     }
 
     fn walk_all_recursive<F>(
@@ -1186,6 +1194,7 @@ impl BTree {
         node_blocks: &mut Vec<BlockAddress>,
         leaf_func: &mut F,
         depth: u32,
+        visited: &mut std::collections::HashSet<u64>,
     ) -> Result<(), BTreeError>
     where
         F: FnMut(&[u8], &[u8]) -> Result<(), BTreeError>,
@@ -1193,6 +1202,13 @@ impl BTree {
         if depth > MAX_BTREE_DEPTH {
             return Err(BTreeError::Format(format!(
                 "btree depth exceeds {} — cycle in child pointers?", MAX_BTREE_DEPTH)));
+        }
+        // A tree reaches each node once. The depth cap alone does not stop a
+        // DAG whose nodes all point at the same child: 16 children per level
+        // over 40 levels is 16^40 visits (t-2148 #8).
+        if !visited.insert(addr) {
+            return Err(BTreeError::Format(format!(
+                "btree node {} reached twice — shared or cyclic child pointers", addr)));
         }
         node_blocks.push(addr);
         let node = self.read_node(dev, addr)?;
@@ -1204,7 +1220,7 @@ impl BTree {
             }
         } else {
             for child in &node.children {
-                self.walk_all_recursive(dev, *child, node_blocks, leaf_func, depth + 1)?;
+                self.walk_all_recursive(dev, *child, node_blocks, leaf_func, depth + 1, visited)?;
             }
         }
         Ok(())
@@ -1639,7 +1655,7 @@ impl BTree {
         if self.is_empty() {
             return Ok(());
         }
-        self.for_each_recursive_omap(dev, omap, self.root, &mut func, 0)?;
+        self.for_each_recursive_omap(dev, omap, self.root, &mut func, 0, &mut std::collections::HashSet::new())?;
         Ok(())
     }
 
@@ -1650,6 +1666,7 @@ impl BTree {
         oid: u64,
         func: &mut F,
         depth: u32,
+        visited: &mut std::collections::HashSet<u64>,
     ) -> Result<bool, BTreeError>
     where
         F: FnMut(&[u8], &[u8]) -> bool,
@@ -1657,6 +1674,13 @@ impl BTree {
         if depth > MAX_BTREE_DEPTH {
             return Err(BTreeError::Format(format!(
                 "btree depth exceeds {} — cycle in child pointers?", MAX_BTREE_DEPTH)));
+        }
+        // A tree reaches each node once. The depth cap alone does not stop a
+        // DAG whose nodes all point at the same child: 16 children per level
+        // over 40 levels is 16^40 visits (t-2148 #8).
+        if !visited.insert(oid) {
+            return Err(BTreeError::Format(format!(
+                "btree node OID {} reached twice — shared or cyclic child pointers", oid)));
         }
         let node = self.read_node_omap(dev, oid, omap)?;
 
@@ -1668,7 +1692,7 @@ impl BTree {
             }
         } else {
             for child in &node.children {
-                if !self.for_each_recursive_omap(dev, omap, *child, func, depth + 1)? {
+                if !self.for_each_recursive_omap(dev, omap, *child, func, depth + 1, visited)? {
                     return Ok(false);
                 }
             }
@@ -1691,7 +1715,7 @@ impl BTree {
         if self.is_empty() {
             return Ok(());
         }
-        self.walk_all_recursive_omap(dev, omap, self.root, node_blocks, &mut leaf_func, 0)
+        self.walk_all_recursive_omap(dev, omap, self.root, node_blocks, &mut leaf_func, 0, &mut std::collections::HashSet::new())
     }
 
     fn walk_all_recursive_omap<F>(
@@ -1702,6 +1726,7 @@ impl BTree {
         node_blocks: &mut Vec<BlockAddress>,
         leaf_func: &mut F,
         depth: u32,
+        visited: &mut std::collections::HashSet<u64>,
     ) -> Result<(), BTreeError>
     where
         F: FnMut(&[u8], &[u8]) -> Result<(), BTreeError>,
@@ -1709,6 +1734,13 @@ impl BTree {
         if depth > MAX_BTREE_DEPTH {
             return Err(BTreeError::Format(format!(
                 "btree depth exceeds {} — cycle in child pointers?", MAX_BTREE_DEPTH)));
+        }
+        // A tree reaches each node once. The depth cap alone does not stop a
+        // DAG whose nodes all point at the same child: 16 children per level
+        // over 40 levels is 16^40 visits (t-2148 #8).
+        if !visited.insert(oid) {
+            return Err(BTreeError::Format(format!(
+                "btree node OID {} reached twice — shared or cyclic child pointers", oid)));
         }
         // Through resolve_and_read, so a walk sees the same staleness and
         // misdirection checks a lookup does. fsck walks; if the walk skipped
@@ -1723,7 +1755,7 @@ impl BTree {
             }
         } else {
             for child in &node.children {
-                self.walk_all_recursive_omap(dev, omap, *child, node_blocks, leaf_func, depth + 1)?;
+                self.walk_all_recursive_omap(dev, omap, *child, node_blocks, leaf_func, depth + 1, visited)?;
             }
         }
         Ok(())
