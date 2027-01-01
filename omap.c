@@ -15,6 +15,15 @@ int engram_omap_lookup(struct super_block *sb,
 		       struct engram_omap *omap,
 		       u64 oid, u64 *phys)
 {
+	u64 xid;
+
+	return engram_omap_lookup_xid(sb, omap, oid, phys, &xid);
+}
+
+int engram_omap_lookup_xid(struct super_block *sb,
+			   struct engram_omap *omap,
+			   u64 oid, u64 *phys, u64 *xid)
+{
 	u8 key[8];
 	u8 *val = NULL;
 	u16 vlen = 0;
@@ -35,6 +44,8 @@ int engram_omap_lookup(struct super_block *sb,
 	}
 
 	*phys = engram_get_le64(val);
+	/* 16-byte values carry the xid (Rust omap.rs lookup_versioned). */
+	*xid = vlen >= 16 ? engram_get_le64(val + 8) : 0;
 	kfree(val);
 
 	if (*phys == ENGRAM_BLOCK_ADDR_INVALID) {

@@ -47,4 +47,10 @@ int engram_omap_lookup(struct super_block *sb,
 		       struct engram_omap *omap,
 		       u64 oid, u64 *phys);
 
+/* As engram_omap_lookup, also returning the transaction that last wrote the
+ * OID (0 when the mapping predates versioned 16-byte omap values). */
+int engram_omap_lookup_xid(struct super_block *sb,
+			   struct engram_omap *omap,
+			   u64 oid, u64 *phys, u64 *xid);
+
 #endif /* _ENGRAM_OMAP_H */
