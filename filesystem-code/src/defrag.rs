@@ -371,6 +371,16 @@ pub fn defrag_file(
     // Collect all old block addresses.
     let old_addrs: Vec<BlockAddress> = inode.all_block_addrs().collect();
 
+    // Verify every source block against its recorded CRC before anything
+    // moves. The copy below records a fresh CRC of what it read, so copying
+    // a rotted block laundered the rot into a new block that then verified
+    // clean (t-2153). On a mismatch the file stays as it is, where a read or
+    // a scrub still reports the damage.
+    for &old_addr in &old_addrs {
+        crate::volume::verify_data_block(dev, alloc, old_addr, None, vol.key_id())
+            .map_err(|e| format!("inode {}: not defragmented, {}", inode_id, e))?;
+    }
+
     // Allocate contiguous run(s).
     let runs = alloc.alloc_run(total_blocks)
         .map_err(|e| format!("alloc_run for inode {}: {}", inode_id, e))?;

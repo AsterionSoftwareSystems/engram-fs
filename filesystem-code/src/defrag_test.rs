@@ -359,3 +359,41 @@ fn a_moved_block_takes_its_checksum_with_it() {
     }
     assert_eq!(checked, 24);
 }
+
+/// t-2153 (Jim's PR #7 residual (c)): defrag copied blocks without checking
+/// them and recorded a fresh CRC of what it read, so a rotted block came out
+/// of defrag "clean". Rot here is a block whose bytes no longer match its
+/// recorded CRC. Defrag must leave that file alone, and a read must still
+/// report the damage afterwards.
+#[test]
+fn defrag_does_not_launder_a_rotted_block() {
+    let (_dir, dev, mut alloc, mut vol, mut omap, sb) = setup_volume(4096);
+    let mut file_addrs = Vec::new();
+    let mut gap_addrs = Vec::new();
+    for _ in 0..8 {
+        file_addrs.push(alloc.alloc().unwrap());
+        gap_addrs.push(alloc.alloc().unwrap());
+    }
+    for addr in gap_addrs { alloc.unref_block(addr).unwrap(); }
+    let extents: Vec<Extent> = file_addrs.iter().map(|&a| Extent { start: a, count: 1 }).collect();
+    for (i, &addr) in file_addrs.iter().enumerate() {
+        let mut buf = crate::block::zero_block();
+        buf[0] = 0xAA; buf[1] = i as u8;
+        dev.write_block(addr, &buf).unwrap();
+        let crc = crate::checksum::crc32c(&buf);
+        // Block 3 has rotted since its CRC was recorded.
+        alloc.record_checksum(addr, if i == 3 { crc ^ 1 } else { crc });
+    }
+    dev.sync().unwrap();
+    let file_id = create_fragmented_file(&dev, &mut alloc, &mut vol, &mut omap, "rot.dat", extents, &[]);
+    let size = vol.get_inode_with_omap(&dev, &omap, file_id).unwrap().size;
+    assert!(vol.read_at_with_omap(&dev, &alloc, &omap, file_id, 0, size).is_err(), "rot must show before defrag");
+
+    let r = defrag_file(&dev, &mut alloc, &mut vol, &mut omap, file_id, sb.sampling_factor, false);
+    let after = vol.get_inode_with_omap(&dev, &omap, file_id).unwrap();
+    assert!(r.is_err(), "defrag moved a file with a rotted block: {:?}",
+        r.map(|x| x.blocks_moved));
+    assert_eq!(after.all_block_addrs().collect::<Vec<_>>(), file_addrs, "extents changed");
+    assert!(matches!(vol.read_at_with_omap(&dev, &alloc, &omap, file_id, 0, size),
+        Err(crate::volume::VolumeError::DataChecksumMismatch { .. })), "the rot was laundered");
+}
