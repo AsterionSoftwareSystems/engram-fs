@@ -93,6 +93,25 @@ pub fn cow_write(
     sampling_factor: u64,
     key: KeyId,
 ) -> Result<BlockAddress, CowError> {
+    let (new_addr, old) = cow_write_deferred(dev, alloc, addr, data, sampling_factor, key)?;
+    if let Some(old) = old {
+        alloc.unref_block(old)?;
+    }
+    Ok(new_addr)
+}
+
+/// `cow_write` that does not release the block it relocates from: it returns
+/// `(new_addr, Some(old))` and the caller releases `old` once the pointer to
+/// `new_addr` is stored. Releasing first (t-2148 #6) left a failed caller's
+/// inode pointing at a block whose refcount was already gone.
+pub fn cow_write_deferred(
+    dev: &BlockDevice,
+    alloc: &mut Allocator,
+    addr: BlockAddress,
+    data: &Block,
+    sampling_factor: u64,
+    key: KeyId,
+) -> Result<(BlockAddress, Option<BlockAddress>), CowError> {
     let rc = alloc.refcount(addr)?;
     if rc == 0 {
         return Err(CowError::NotAllocated { addr });
@@ -106,15 +125,14 @@ pub fn cow_write(
         // crash could not roll file content back.
         dev.write_block_keyed(addr, data, key)?;
         record_block_checksum(dev, alloc, addr, data, sampling_factor, key);
-        Ok(addr)
+        Ok((addr, None))
     } else {
         // Shared — full CoW sequence. Use alloc_near for locality:
         // the new block should land in the same chunk as the old one.
         let new_addr = alloc.alloc_near(addr)?;
         dev.write_block_keyed(new_addr, data, key)?;
         record_block_checksum(dev, alloc, new_addr, data, sampling_factor, key);
-        alloc.unref_block(addr)?;
-        Ok(new_addr)
+        Ok((new_addr, Some(addr)))
     }
 }
 
@@ -151,6 +169,29 @@ where
     modifier(&mut data);
 
     cow_write(dev, alloc, addr, &data, sampling_factor, key)
+}
+
+/// `cow_modify` with the old block's release left to the caller (see
+/// `cow_write_deferred`).
+pub fn cow_modify_deferred<F>(
+    dev: &BlockDevice,
+    alloc: &mut Allocator,
+    addr: BlockAddress,
+    modifier: F,
+    sampling_factor: u64,
+    key: KeyId,
+) -> Result<(BlockAddress, Option<BlockAddress>), CowError>
+where
+    F: FnOnce(&mut Block),
+{
+    let rc = alloc.refcount(addr)?;
+    if rc == 0 {
+        return Err(CowError::NotAllocated { addr });
+    }
+    let mut data = zero_block();
+    dev.read_block_keyed(addr, &mut data, key)?;
+    modifier(&mut data);
+    cow_write_deferred(dev, alloc, addr, &data, sampling_factor, key)
 }
 
 /// Allocate a new block and write initial data to it.
@@ -232,6 +273,28 @@ pub fn cow_modify_encrypted<F>(
 where
     F: FnOnce(&mut Block),
 {
+    let (target, old) = cow_modify_encrypted_deferred(
+        dev, alloc, addr, fek, modifier, sampling_factor, key)?;
+    if let Some(old) = old {
+        alloc.unref_block(old)?;
+    }
+    Ok(target)
+}
+
+/// `cow_modify_encrypted` with the old block's release left to the caller
+/// (see `cow_write_deferred`).
+pub fn cow_modify_encrypted_deferred<F>(
+    dev: &BlockDevice,
+    alloc: &mut Allocator,
+    addr: BlockAddress,
+    fek: &crate::crypto::Vek,
+    modifier: F,
+    sampling_factor: u64,
+    key: KeyId,
+) -> Result<(BlockAddress, Option<BlockAddress>), CowError>
+where
+    F: FnOnce(&mut Block),
+{
     let rc = alloc.refcount(addr)?;
     if rc == 0 {
         return Err(CowError::NotAllocated { addr });
@@ -250,10 +313,7 @@ where
     crate::crypto::aes_xts_encrypt_block(fek, target, &mut data);
     dev.write_block_keyed(target, &data, key)?;
     record_block_checksum(dev, alloc, target, &data, sampling_factor, key);
-    if target != addr {
-        alloc.unref_block(addr)?;
-    }
-    Ok(target)
+    Ok((target, if target != addr { Some(addr) } else { None }))
 }
 
 /// Increment the refcount of a block (clone/snapshot sharing).

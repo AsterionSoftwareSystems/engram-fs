@@ -1574,6 +1574,7 @@ impl Volume {
         }
 
         let old_size = inode.size;
+        let mut to_release: Vec<BlockAddress> = Vec::new();
 
         if new_size < old_size {
             // ── Shrink ──────────────────────────────────────────────
@@ -1583,20 +1584,16 @@ impl Volume {
                 (new_size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64
             };
 
-            // Pre-check: shrink frees physical blocks, but CoW on tail + B-tree update
-            // still needs some space.
+            // No credit for the blocks this frees: releases are deferred to
+            // the commit, so none of them can serve the tail CoW or the
+            // B-tree update below (t-2148 #6).
             let removed = inode.truncate_tail(needed_logical);
-            let blocks_freed = removed.len() as u64;
             let alloc_needed = 1 + BTREE_WRITE_OVERHEAD; // tail CoW + B-tree
-            let net_need = alloc_needed.saturating_sub(blocks_freed);
-            if net_need > 0 {
-                alloc.ensure_available_for_free(net_need)?;
-            }
-
-            // Release physical blocks (holes already skipped by truncate_tail).
-            for addr in removed {
-                self.release_block(alloc, addr)?;
-            }
+            alloc.ensure_available_for_free(alloc_needed)?;
+            // Released only once the inode that no longer points at them is
+            // stored: a failure on the way would otherwise leave the file
+            // pointing at blocks with no refcount, reused two commits later.
+            to_release = removed;
 
             // Zero tail of last block to avoid leaking old data past EOF.
             if needed_logical > 0 {
@@ -1605,9 +1602,10 @@ impl Volume {
                     let last_logical = needed_logical - 1;
                     // If the last block is a hole, no zeroing needed.
                     if let Some(old_addr) = inode.resolve_block(last_logical) {
-                        let new_addr = cow::cow_modify(dev, alloc, old_addr, |block| {
+                        let (new_addr, old) = cow::cow_modify_deferred(dev, alloc, old_addr, |block| {
                             block[tail_off..].fill(0);
                         }, self.sampling_factor, self.key)?;
+                        to_release.extend(old);
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
                     }
@@ -1633,6 +1631,9 @@ impl Volume {
         inode.modified = now_ns();
         inode.changed = inode.modified;
         self.update_inode(dev, alloc, &inode)?;
+        for addr in to_release {
+            self.release_block(alloc, addr)?;
+        }
 
         Ok(())
     }
@@ -2304,6 +2305,7 @@ impl Volume {
         }
 
         let old_size = inode.size;
+        let mut to_release: Vec<BlockAddress> = Vec::new();
 
         if new_size < old_size {
             let needed_logical = if new_size == 0 {
@@ -2312,17 +2314,16 @@ impl Volume {
                 (new_size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64
             };
 
+            // No credit for the blocks this frees: releases are deferred to
+            // the commit, so none of them can serve the tail CoW or the
+            // B-tree update below (t-2148 #6).
             let removed = inode.truncate_tail(needed_logical);
-            let blocks_freed = removed.len() as u64;
-            let alloc_needed = 1 + BTREE_WRITE_OVERHEAD;
-            let net_need = alloc_needed.saturating_sub(blocks_freed);
-            if net_need > 0 {
-                alloc.ensure_available_for_free(net_need)?;
-            }
-
-            for addr in removed {
-                self.release_block(alloc, addr)?;
-            }
+            let alloc_needed = 1 + BTREE_WRITE_OVERHEAD; // tail CoW + B-tree
+            alloc.ensure_available_for_free(alloc_needed)?;
+            // Released only once the inode that no longer points at them is
+            // stored: a failure on the way would otherwise leave the file
+            // pointing at blocks with no refcount, reused two commits later.
+            to_release = removed;
 
             if needed_logical > 0 {
                 let tail_off = (new_size % BLOCK_SIZE as u64) as usize;
@@ -2337,12 +2338,13 @@ impl Volume {
                         let zero_tail = |block: &mut crate::block::Block| {
                             block[tail_off..].fill(0);
                         };
-                        let new_addr = match fek.as_ref() {
-                            Some(fek) => cow::cow_modify_encrypted(
+                        let (new_addr, old) = match fek.as_ref() {
+                            Some(fek) => cow::cow_modify_encrypted_deferred(
                                 dev, alloc, old_addr, fek, zero_tail, self.sampling_factor, self.key)?,
-                            None => cow::cow_modify(
+                            None => cow::cow_modify_deferred(
                                 dev, alloc, old_addr, zero_tail, self.sampling_factor, self.key)?,
                         };
+                        to_release.extend(old);
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
                     }
@@ -2365,6 +2367,9 @@ impl Volume {
         inode.modified = now_ns();
         inode.changed = inode.modified;
         self.update_inode_with_omap(dev, alloc, omap, &inode)?;
+        for addr in to_release {
+            self.release_block(alloc, addr)?;
+        }
 
         Ok(())
     }
