@@ -242,3 +242,87 @@ fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     v
 }
+
+// ── Image lock: one flock protocol for fuse_fs and engramctl (Jim, PR #10) ──
+
+fn lock_img() -> (tempfile::TempDir, String) {
+    let d = tempfile::TempDir::new().unwrap();
+    let img = d.path().join("x.img");
+    std::fs::write(&img, b"").unwrap();
+    let s = img.to_str().unwrap().to_string();
+    (d, s)
+}
+
+/// Jim's PROBE_LOCK: an empty lock file is what a publisher leaves for an
+/// instant (fuse_fs used create_new, then wrote the PID). engramctl read it
+/// as stale PID 0, deleted it and took the lock beside the mount.
+#[test]
+fn empty_lock_mid_publish_is_not_taken_over() {
+    use crate::imagelock::{acquire, lock_path, probe, AcquireError, Probe};
+    let (_d, img) = lock_img();
+    // An older build mid-publish: empty, no flock.
+    std::fs::write(lock_path(&img), b"").unwrap();
+    assert_eq!(probe(&img), Probe::Held(0));
+    assert!(crate::ctl::image::acquire_lock(&img).is_err(), "engramctl took over an empty lock");
+    assert!(matches!(acquire(&img), Err(AcquireError::Busy(0))));
+    assert!(crate::fuse_fs::ensure_not_mounted(&img).is_err());
+    assert!(lock_path(&img).exists(), "the publisher's file was removed");
+    std::fs::remove_file(lock_path(&img)).unwrap();
+    // This build mid-publish: empty, flock already held.
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).open(lock_path(&img)).unwrap();
+    use std::os::unix::io::AsRawFd;
+    assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert!(crate::ctl::image::acquire_lock(&img).is_err());
+    assert!(matches!(acquire(&img), Err(AcquireError::Busy(0))));
+    assert_eq!(std::fs::read(lock_path(&img)).unwrap(), b"");
+}
+
+/// An empty file older than the grace period was abandoned: it is taken over.
+#[test]
+fn old_empty_lock_is_taken_over() {
+    use crate::imagelock::{acquire, lock_path, EMPTY_GRACE};
+    let (_d, img) = lock_img();
+    let f = std::fs::File::create(lock_path(&img)).unwrap();
+    f.set_modified(std::time::SystemTime::now() - EMPTY_GRACE * 2).unwrap();
+    drop(f);
+    let (l, stale) = acquire(&img).unwrap();
+    assert_eq!(stale, Some(0));
+    assert_eq!(std::fs::read_to_string(l.path()).unwrap(), format!("{}\n", std::process::id()));
+    let p = l.path().to_path_buf();
+    drop(l);
+    assert!(!p.exists(), "release must remove the file");
+}
+
+/// Stale takeover was check-then-delete in both binaries: two starters read
+/// the same dead PID, A replaced the file, then B deleted A's fresh lock.
+/// Here every round starts from a dead holder's file, and engramctl and the
+/// mount's acquire race for it. Winners hold until all have tried.
+#[test]
+fn stale_takeover_has_exactly_one_winner_across_both_binaries() {
+    use crate::imagelock::{acquire, lock_path};
+    let (_d, img) = lock_img();
+    for round in 0..30 {
+        std::fs::write(lock_path(&img), "999999999\n").unwrap();
+        let n = 8;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let done = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let hs: Vec<_> = (0..n).map(|i| {
+            let (img, start, done) = (img.clone(), start.clone(), done.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                let won = if i % 2 == 0 {
+                    crate::ctl::image::acquire_lock(&img).map(|g| Box::new(g) as Box<dyn std::any::Any + Send>).ok()
+                } else {
+                    acquire(&img).map(|(l, _)| Box::new(l) as Box<dyn std::any::Any + Send>).ok()
+                };
+                let w = won.is_some();
+                done.wait();
+                drop(won);
+                w
+            })
+        }).collect();
+        let winners = hs.into_iter().map(|h| h.join().unwrap()).filter(|w| *w).count();
+        assert_eq!(winners, 1, "round {}: {} holders of one image lock", round, winners);
+        assert!(!lock_path(&img).exists(), "round {}: the winner's release left the file", round);
+    }
+}

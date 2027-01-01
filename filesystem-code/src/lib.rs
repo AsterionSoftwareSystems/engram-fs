@@ -15,6 +15,7 @@ pub mod checkpoint;
 pub mod volume;
 pub mod clone;
 pub mod fuse_fs;
+pub mod imagelock;
 #[cfg(test)]
 pub mod faultdev;
 pub mod fsck;

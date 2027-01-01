@@ -351,90 +351,69 @@ pub enum LockState {
 
 /// `<image>.lock` — identical to `fuse_fs`'s own lock path.
 pub fn lock_path(image_path: &str) -> PathBuf {
-    PathBuf::from(format!("{}.lock", image_path))
+    crate::imagelock::lock_path(image_path)
 }
 
-/// Read the lock sidecar and decide whether its holder is alive (§9.1).
+/// Read the lock sidecar and decide whether it is held (§9.1). The protocol
+/// is shared with fuse_fs (crate::imagelock, t-2153): held means the flock
+/// is taken, or an older build's live PID (EPERM counts as alive), or an
+/// empty file still being published. An empty file used to read as stale,
+/// and engramctl replaced a mount's lock in that instant.
 pub fn lock_state(image_path: &str) -> LockState {
-    let path = lock_path(image_path);
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return LockState::Unlocked,
-    };
-    let pid: u32 = match contents.lines().next().map(str::trim).map(str::parse) {
-        Some(Ok(pid)) => pid,
-        _ => return LockState::Stale(0),
-    };
-    // SAFETY: signal 0 performs the permission and existence check only.
-    // EPERM means the process exists but belongs to another user: alive,
-    // exactly as fuse_fs reads it (t-2153). Taking it for dead let a second
-    // user's engramctl replace a live mount's lock.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    let alive = rc == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if alive {
-        LockState::Held(pid)
-    } else {
-        LockState::Stale(pid)
+    match crate::imagelock::probe(image_path) {
+        crate::imagelock::Probe::Unlocked => LockState::Unlocked,
+        crate::imagelock::Probe::Held(pid) => LockState::Held(pid),
+        crate::imagelock::Probe::Stale(pid) => LockState::Stale(pid),
     }
 }
 
 /// Ownership token for `<image>.lock`. `Drop` removes the file best-effort and
-/// never panics; the signal handler removes it too (§9.1).
+/// never panics, then releases the flock; the signal handler removes it too
+/// (§9.1).
 pub struct LockGuard {
+    lock: Option<crate::imagelock::ImageLock>,
     path: PathBuf,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(l) = self.lock.take() {
+            l.release();
+        }
         unregister_lock(&self.path);
     }
 }
 
-/// Take `<image>.lock`, replacing a stale one. A live holder is
-/// `ENG-E-0902` of class *busy* (exit 4), with the PID in `context.pid`.
+/// Take `<image>.lock`, taking over a stale one. A live holder is
+/// `ENG-E-0902` of class *busy* (exit 4), with the PID in `context.pid`
+/// when the lock names one.
 pub fn acquire_lock(image_path: &str) -> Result<LockGuard, CtlError> {
-    let path = lock_path(image_path);
-    match lock_state(image_path) {
-        LockState::Held(pid) => {
-            return Err(CtlError::busy(
+    use crate::imagelock::AcquireError;
+    let (lock, _stale) = match crate::imagelock::acquire(image_path) {
+        Ok(x) => x,
+        Err(AcquireError::Busy(pid)) => {
+            let mut e = CtlError::busy(
                 "ENG-E-0902",
-                format!("image is locked by live PID {}", pid),
+                if pid == 0 { "image is locked by another process".to_string() }
+                else { format!("image is locked by live PID {}", pid) },
             )
-            .ctx("image", JsonValue::s(image_path))
-            .ctx("pid", JsonValue::u(pid as u64)));
+            .ctx("image", JsonValue::s(image_path));
+            if pid != 0 {
+                e = e.ctx("pid", JsonValue::u(pid as u64));
+            }
+            return Err(e);
         }
-        LockState::Stale(_) => {
-            let _ = std::fs::remove_file(&path);
-        }
-        LockState::Unlocked => {}
-    }
-    // Published atomically (t-2153). A check-then-write let two starters
-    // both see "unlocked" and both take the lock. A bare O_EXCL create
-    // still left an instant where the file existed but was empty, and a
-    // competitor read that as stale (PID 0) and deleted it. So the PID is
-    // written to a private file first, then hard-linked into place: link()
-    // fails if the lock exists, and a visible lock always has its PID. A
-    // stale file was removed above, so AlreadyExists means a competitor won.
-    // It is busy, and its file is left alone.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&tmp, format!("{}\n", std::process::id()))
-        .map_err(|e| lib("ENG-E-0100", "create lock file", e).ctx("image", JsonValue::s(image_path)))?;
-    let linked = std::fs::hard_link(&tmp, &path);
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(CtlError::busy("ENG-E-0902", "image lock was taken by another process".to_string())
+        Err(e @ AcquireError::StaleNoFlock(..)) => {
+            return Err(CtlError::busy("ENG-E-0902", e.to_string())
                 .ctx("image", JsonValue::s(image_path)));
         }
-        Err(e) => return Err(lib("ENG-E-0100", "create lock file", e).ctx("image", JsonValue::s(image_path))),
-    }
+        Err(AcquireError::Io(e)) => {
+            return Err(lib("ENG-E-0100", "create lock file", e).ctx("image", JsonValue::s(image_path)));
+        }
+    };
+    let path = lock.path().to_path_buf();
     register_lock(&path);
-    Ok(LockGuard { path })
+    Ok(LockGuard { lock: Some(lock), path })
 }
 
 /// Lock files held by this process, so the signal handler can remove them.
