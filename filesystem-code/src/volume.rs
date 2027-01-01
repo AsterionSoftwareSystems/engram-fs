@@ -850,6 +850,24 @@ impl Volume {
         Ok(new_rc)
     }
 
+    /// Before a deferred-release CoW of `addr` (the truncate tail): whether
+    /// it will relocate, with the quota checked for the new block if so.
+    ///
+    /// The rule is `cow_write_deferred`'s: only a sole owner's block allocated
+    /// in this transaction is rewritten in place. On relocation the new block
+    /// is this volume's (+1, charged by the caller once the CoW succeeded) and
+    /// the old one goes back through `release_block` (-1 only if it reaches
+    /// rc 0). So a shared tail nets +1 and a committed sole-owner tail nets 0
+    /// (t-2148 #7; before, the first was 0 and the second -1).
+    fn charge_deferred_cow(&self, alloc: &Allocator, addr: BlockAddress) -> Result<bool, VolumeError> {
+        let rc = alloc.refcount(addr).map_err(|e| VolumeError::Cow(CowError::from(e)))?;
+        let relocates = !(rc == 1 && alloc.is_txn_block(addr));
+        if relocates {
+            self.check_quota(1)?;
+        }
+        Ok(relocates)
+    }
+
     /// Check if allocating `count` blocks would exceed the quota.
     fn check_quota(&self, count: u64) -> Result<(), VolumeError> {
         if self.record.quota_blocks == 0 {
@@ -1633,9 +1651,13 @@ impl Volume {
                     let last_logical = needed_logical - 1;
                     // If the last block is a hole, no zeroing needed.
                     if let Some(old_addr) = inode.resolve_block(last_logical) {
+                        self.charge_deferred_cow(alloc, old_addr)?;
                         let (new_addr, old) = cow::cow_modify_deferred(dev, alloc, old_addr, |block| {
                             block[tail_off..].fill(0);
                         }, self.sampling_factor, self.key)?;
+                        if old.is_some() {
+                            self.record.used_blocks += 1;
+                        }
                         to_release.extend(old);
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
@@ -2366,6 +2388,7 @@ impl Volume {
                         // must happen on plaintext, re-encrypted with the
                         // destination address as tweak.
                         let fek = self.resolve_fek_with_omap(dev, omap, &inode);
+                        self.charge_deferred_cow(alloc, old_addr)?;
                         let zero_tail = |block: &mut crate::block::Block| {
                             block[tail_off..].fill(0);
                         };
@@ -2375,6 +2398,9 @@ impl Volume {
                             None => cow::cow_modify_deferred(
                                 dev, alloc, old_addr, zero_tail, self.sampling_factor, self.key)?,
                         };
+                        if old.is_some() {
+                            self.record.used_blocks += 1;
+                        }
                         to_release.extend(old);
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
@@ -2702,13 +2728,16 @@ pub fn move_file_cross_volume(
 
     // ── Remove from source (Phase 2: safe — file already in dest) ──
 
-    // 11. Release source file blocks.
-    crate::clone::release_file_blocks(alloc, src_vol, &src_inode)
-        .map_err(|e| MoveError::Volume(VolumeError::Format(format!("{}", e))))?;
-
-    // 12. Remove source dir entry and delete source inode.
+    // 11. Remove the source dir entry, then delete the source inode and
+    // only then release its blocks. Releasing first (as before) left a
+    // failed step with a source inode, linked or orphaned, naming rc-0
+    // blocks (t-2148, Jim's residual on PR #7).
     src_vol.remove_dir_entry_with_omap(dev, alloc, src_omap, src_parent, src_name)?;
-    src_vol.delete_inode_with_omap(dev, alloc, src_omap, src_inode.id)?;
+    crate::clone::delete_then_release(dev, alloc, src_vol, src_omap, &src_inode)
+        .map_err(|e| match e {
+            crate::clone::DeleteError::Delete(e) => MoveError::Volume(e),
+            crate::clone::DeleteError::Release(e) => MoveError::Volume(VolumeError::Format(e)),
+        })?;
 
     Ok(dst_inode.id)
 }
