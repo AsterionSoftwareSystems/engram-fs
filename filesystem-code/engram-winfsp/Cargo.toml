@@ -1,0 +1,22 @@
+[package]
+name = "engram-winfsp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Windows mount front-end for engram-fs via WinFsp (t-2149 toolchain spike)"
+publish = false
+
+# Toolchain-spike crate: proves the Windows/WinFsp build+mount+read path in
+# isolation before engram-fs's FUSE core is adapted to it (t-2149). Kept out
+# of the workspace root on purpose -- see README.md in this directory.
+[[bin]]
+name = "engram-winfsp"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+winfsp = "0.13"
+widestring = "1"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13", features = ["delayload"] }
