@@ -295,8 +295,16 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 		goto fail;
 	}
 
+	/* The key is the ID: a record naming another inode is misfiled. */
+	if (disk_ino.id != ino) {
+		pr_err("engram: iget: record for inode %llu carries id %llu\n",
+		       ino, disk_ino.id);
+		err = -EUCLEAN;
+		goto fail;
+	}
+
 	/* Verify CRC32C for v4 inodes */
-	if (disk_ino.checksum_marker == ENGRAM_INODE_CHECKSUM_MARKER) {
+	if (disk_ino.has_crc) {
 		u32 computed_crc = engram_crc32c(val, 80);
 
 		if (computed_crc != disk_ino.inode_crc) {
@@ -320,8 +328,10 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 		int overflow = (raw_num & ENGRAM_EXTENT_OVERFLOW_FLAG) != 0;
 		u32 count = raw_num & ~ENGRAM_EXTENT_OVERFLOW_FLAG;
 
-		if (overflow && vlen >= ENGRAM_INO_HEADER_SIZE + 8) {
-			u64 overflow_start = engram_get_le64(val + ENGRAM_INO_HEADER_SIZE);
+		u32 xo = disk_ino.ext_offset;
+
+		if (overflow && vlen >= xo + 8) {
+			u64 overflow_start = engram_get_le64(val + xo);
 
 			err = engram_load_overflow_extents(sb, overflow_start,
 							   count,
@@ -330,7 +340,7 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 			if (err)
 				goto fail;
 		} else if (count > 0) {
-			u32 max_inline = (vlen - ENGRAM_INO_HEADER_SIZE) / ENGRAM_EXTENT_SIZE;
+			u32 max_inline = (vlen - xo) / ENGRAM_EXTENT_SIZE;
 			u32 i;
 
 			if (count > max_inline)
@@ -343,7 +353,7 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 				goto fail;
 			}
 			for (i = 0; i < count; i++)
-				engram_parse_extent(val + ENGRAM_INO_HEADER_SIZE +
+				engram_parse_extent(val + xo +
 						    i * ENGRAM_EXTENT_SIZE,
 						    &ei->extents[i]);
 			ei->num_extents = count;
