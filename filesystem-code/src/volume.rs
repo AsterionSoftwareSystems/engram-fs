@@ -1033,10 +1033,16 @@ impl Volume {
                         // saw it (device-decrypted, then per-file decrypted),
                         // decrypted from the platter bytes just hashed rather
                         // than from the cache, so rot still shows.
+                        // Only on images that can hold such CRCs: on a newer
+                        // one the fallback was a second 2^-32 chance for rot
+                        // to pass (t-2153). It decrypts with the volume's
+                        // own key slot, not slot 1, so a legacy image moved
+                        // to per-volume keys still reads.
                         let legacy_ok = computed != expected
+                            && dev.may_hold_plaintext_crcs()
                             && (dev.is_encrypted() || file_fek.is_some()) && {
                             let mut dev_plain = crate::block::zero_block();
-                            dev.read_block_decrypted_uncached(phys_addr, &mut dev_plain)
+                            dev.read_block_decrypted_uncached_keyed(phys_addr, &mut dev_plain, key)
                                 .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
                             let mut plain = dev_plain;
                             if let Some(fek) = file_fek {

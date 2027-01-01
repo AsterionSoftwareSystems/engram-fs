@@ -108,6 +108,12 @@ impl From<io::Error> for BlockError {
 /// into anything cryptographic is a misdirected decrypt waiting to happen.
 pub type KeyId = u16;
 
+/// `BlockDevice::format_sub_version` before any superblock was read.
+const SUB_VERSION_UNKNOWN: u16 = u16::MAX;
+
+/// First sub_version whose writers record data CRCs over the ciphertext.
+pub const CIPHERTEXT_CRC_SUB_VERSION: u8 = 11;
+
 /// The container's slot: superblock, checkpoint ring, bitmap, CIB/CAB,
 /// keybags, the allocator's trees, the catalogs and the container omap.
 /// Always stored in the clear — recovery has to read all of it before anyone
@@ -213,6 +219,10 @@ pub struct BlockDevice {
     /// written through the container slot") and for fsck's polarity audit.
     /// No I/O decision reads it any more.
     encrypt_start: RwLock<u64>,
+    /// The image's superblock sub_version, recorded by `checkpoint_recover`;
+    /// `SUB_VERSION_UNKNOWN` until then. Only the legacy checksum fallback
+    /// reads it (t-2153).
+    format_sub_version: std::sync::atomic::AtomicU16,
     /// Blocks flushed through a slot nobody registered, while at least one
     /// real slot existed. Stage 4 of the per-volume-key plan gates on this
     /// being zero across the whole matrix; until then it is reported.
@@ -253,6 +263,7 @@ impl BlockDevice {
             trim_pending: RwLock::new(Vec::new()),
             trim_supported,
             undeclared_writes: std::sync::atomic::AtomicU64::new(0),
+            format_sub_version: std::sync::atomic::AtomicU16::new(SUB_VERSION_UNKNOWN),
         })
     }
 
@@ -286,6 +297,7 @@ impl BlockDevice {
             // ever wanted here.
             trim_supported: false,
             undeclared_writes: std::sync::atomic::AtomicU64::new(0),
+            format_sub_version: std::sync::atomic::AtomicU16::new(SUB_VERSION_UNKNOWN),
         })
     }
 
@@ -320,6 +332,7 @@ impl BlockDevice {
             trim_pending: RwLock::new(Vec::new()),
             trim_supported,
             undeclared_writes: std::sync::atomic::AtomicU64::new(0),
+            format_sub_version: std::sync::atomic::AtomicU16::new(SUB_VERSION_UNKNOWN),
         })
     }
 
@@ -486,6 +499,47 @@ impl BlockDevice {
         {
             let ring = self.keys.read().unwrap();
             if let Some((KeyPolicy::Whole(vek), _)) = ring.get(1) {
+                crypto::aes_xts_decrypt_block(vek, addr, &mut disk);
+            }
+        }
+        *buf = disk;
+        Ok(())
+    }
+
+    /// Record the sub_version of the superblock this image opened with.
+    pub fn set_format_sub_version(&self, v: u8) {
+        self.format_sub_version.store(v as u16, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether recorded data CRCs on this image may cover plaintext: it was
+    /// written before sub_version 11, or no superblock was read (a bare
+    /// device, as in unit tests), so no version is known.
+    pub fn may_hold_plaintext_crcs(&self) -> bool {
+        let v = self.format_sub_version.load(std::sync::atomic::Ordering::Relaxed);
+        v == SUB_VERSION_UNKNOWN || v < CIPHERTEXT_CRC_SUB_VERSION as u16
+    }
+
+    /// `read_block_decrypted_uncached` with the volume's key slot instead of
+    /// slot 1. A legacy image converted to per-volume keys keeps its old
+    /// plaintext CRCs under its new slot.
+    pub fn read_block_decrypted_uncached_keyed(&self, addr: BlockAddress, buf: &mut Block, key: KeyId)
+        -> Result<(), BlockError>
+    {
+        self.validate_addr(addr)?;
+        if let Some(entry) = self.cache.read().unwrap().get(&addr) {
+            if entry.dirty {
+                *buf = entry.data;
+                return Ok(());
+            }
+        }
+        let mut disk = zero_block();
+        {
+            let mut file = self.file.lock().unwrap();
+            Self::disk_read_locked(&mut file, addr, &mut disk)?;
+        }
+        {
+            let ring = self.keys.read().unwrap();
+            if let Some((KeyPolicy::Whole(vek), _)) = ring.get(key) {
                 crypto::aes_xts_decrypt_block(vek, addr, &mut disk);
             }
         }
