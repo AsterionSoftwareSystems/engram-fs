@@ -85,6 +85,7 @@ static inline u64 cpu_to_le64(u64 v) { return v; }
 #define ENGRAM_INO_OFF_XATTR_ROOT       72
 #define ENGRAM_INO_OFF_CRC              80
 #define ENGRAM_INO_HEADER_SIZE          84
+#define ENGRAM_INO_V3_HEADER_SIZE       80
 
 /*
  * Parsed in-memory inode structure (NOT on-disk packed struct).
@@ -107,6 +108,8 @@ struct engram_inode_disk {
 	u32 num_extents;
 	u64 xattr_tree_root;
 	u32 inode_crc;
+	u8  has_crc;        /* v4: marker present and CRC field in range */
+	u32 ext_offset;     /* where inline extents / overflow pointer start */
 };
 
 /* ── Extent format (16 bytes) ────────────────────────────────────────
@@ -319,8 +322,9 @@ struct engram_keybag {
 
 /* ── CRC32C data block integrity ─────────────────────────────────────
  *
- * Data blocks may carry a CRC32C footer at offset 4092.
- * Only sampled blocks (based on integrity level) have this.
+ * Not a footer: Rust (8h+) keeps a CRC32C of each full 4096-byte stored
+ * block in the container's checksum tree (superblock @460). These two
+ * constants are historical and unused by the driver.
  */
 
 #define ENGRAM_CRC32C_SIZE          4
@@ -385,7 +389,8 @@ static inline void engram_put_le64(u8 *p, u64 v)
 static inline int engram_parse_inode(const u8 *data, size_t len,
 				     struct engram_inode_disk *ino)
 {
-	if (len < ENGRAM_INO_HEADER_SIZE)
+	/* v3 inodes (no CRC marker) are 80 bytes; v4 adds the CRC at @80. */
+	if (len < ENGRAM_INO_V3_HEADER_SIZE)
 		return -1;
 
 	ino->id              = engram_get_le64(data + ENGRAM_INO_OFF_ID);
@@ -403,7 +408,14 @@ static inline int engram_parse_inode(const u8 *data, size_t len,
 	ino->gid             = engram_get_le32(data + ENGRAM_INO_OFF_GID);
 	ino->num_extents     = engram_get_le32(data + ENGRAM_INO_OFF_NUM_EXTENTS);
 	ino->xattr_tree_root = engram_get_le64(data + ENGRAM_INO_OFF_XATTR_ROOT);
-	ino->inode_crc       = engram_get_le32(data + ENGRAM_INO_OFF_CRC);
+	ino->has_crc = len >= ENGRAM_INO_HEADER_SIZE &&
+		       ino->checksum_marker == ENGRAM_INODE_CHECKSUM_MARKER;
+	ino->inode_crc = ino->has_crc ?
+		engram_get_le32(data + ENGRAM_INO_OFF_CRC) : 0;
+	/* Extents follow the CRC in v4 and the xattr root in v3 (Rust
+	 * inode.rs from_bytes_ext). */
+	ino->ext_offset = ino->has_crc ? ENGRAM_INO_HEADER_SIZE :
+					 ENGRAM_INO_V3_HEADER_SIZE;
 
 	return 0;
 }

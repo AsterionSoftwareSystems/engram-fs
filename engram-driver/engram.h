@@ -152,7 +152,6 @@ struct engram_super_block {
 
 struct engram_sb_info {
 	struct engram_super_block esb;  /* parsed on-disk superblock */
-	struct mutex fs_lock;           /* global write serialization */
 	/* Mounted volume, resolved from the volume catalog at fill_super
 	 * (falls back to the legacy single-volume superblock fields). */
 	u64 vol_inode_root;             /* inode tree root (OID) */
