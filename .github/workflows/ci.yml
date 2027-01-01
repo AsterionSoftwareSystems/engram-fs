@@ -14,13 +14,13 @@ jobs:
       run:
         working-directory: filesystem-code
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-11
         with:
           toolchain: stable
 
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -29,6 +29,9 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('filesystem-code/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Install FUSE (needed to even compile — fuser's build.rs probes for it via pkg-config)
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfuse3-dev fuse3
 
       - name: cargo build --release
         run: cargo build --release
@@ -46,10 +49,6 @@ jobs:
             echo "::warning::No /dev/fuse or fusermount3 on this runner — skipping the encryption matrix and stress test. This has not been observed to happen on GitHub-hosted ubuntu-latest runners, but the job must not silently report green if it ever does."
           fi
 
-      - name: Install fuse3 (in case the runner image ever drops it)
-        if: steps.fuse.outputs.available == 'true'
-        run: sudo apt-get update && sudo apt-get install -y fuse3
-
       - name: Encryption matrix
         if: steps.fuse.outputs.available == 'true'
         run: bash tools/encryption-matrix.sh /tmp/engram-matrix
@@ -59,7 +58,7 @@ jobs:
         run: bash tools/stress.sh /tmp/engram-stress
 
       - name: Upload release binaries for the driver job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engram-fs-release-binaries
           path: |
@@ -73,9 +72,9 @@ jobs:
     needs: rust
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engram-fs-release-binaries
           path: filesystem-code/target/release
