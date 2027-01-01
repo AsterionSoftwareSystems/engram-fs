@@ -1446,6 +1446,13 @@ impl Volume {
                     holes_filled += 1;
                 } else {
                     let old_addr = run_start + i;
+                    // A block someone else still holds (a clone, a snapshot)
+                    // stays allocated after this CoW, so the relocation is a
+                    // new block for this volume and counts against its quota
+                    // like a filled hole (t-2148 #7). A sole owner's block is
+                    // released by the CoW: no net change.
+                    let shared = alloc.refcount(old_addr)
+                        .map_err(|e| VolumeError::Cow(CowError::from(e)))? > 1;
                     // Encrypted files need the encryption-aware CoW: the tweak
                     // is the block address, and re-encrypting with old_addr
                     // before a CoW relocation stored ciphertext that decrypts
@@ -1464,6 +1471,9 @@ impl Volume {
                     // Only record if address actually changed (rc>1 CoW).
                     if new_addr != old_addr {
                         replacements.push((logical, new_addr));
+                        if shared {
+                            holes_filled += 1;
+                        }
                     }
                 }
 

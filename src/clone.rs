@@ -346,9 +346,10 @@ pub fn clone_range_with_omap(
                 vol.update_inode_with_omap(dev, alloc, omap, &dest_inode)?;
                 // Unref the replaced dest block only now that the stored
                 // inode no longer points at it (t-2148 #6b).
+                // Through the volume, so a block that reaches rc 0 leaves
+                // its used_blocks too (t-2148 #7: unref_block drifted it).
                 if let Some(old_dest_addr) = old_dest_addr {
-                    alloc.unref_block(old_dest_addr)
-                        .map_err(|e| CloneError::Volume(VolumeError::Format(format!("unref dest block: {}", e))))?;
+                    vol.release_block(alloc, old_dest_addr)?;
                 }
             }
         }

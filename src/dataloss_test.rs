@@ -1262,3 +1262,45 @@ mod f11 {
             "rot on a legacy image was not caught: {:?}", r.map(|g| g == data));
     }
 }
+
+// ── #7 ─────────────────────────────────────────────────────────────
+
+/// #7: overwriting clones relocated shared blocks without charging them, so
+/// 10 clones of an 8-block file held 88 new blocks under a 16-block quota.
+/// The writes now stop at the quota; the volume must hold no more than it.
+#[test]
+fn f7_clone_overwrite_is_charged_to_quota() {
+    let (_d, path) = fixture("f7");
+    let (mut dev, mut alloc, sb) = open(&path);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+    let base = vol.used_blocks();
+    vol.record.quota_blocks = base + 16;
+
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![1u8; 8 * BLOCK_SIZE]).unwrap();
+    let mut all = std::collections::HashSet::new();
+    for round in 0..10u8 {
+        let c = match crate::clone::clone_file_with_omap(&mut dev, &mut alloc, &mut vol, &mut omap, f.id) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("round {}: clone refused: {}", round, e); break; }
+        };
+        if let Err(e) = vol.write_at_with_omap(&dev, &mut alloc, &mut omap, c.id, 0, &vec![round + 2; 8 * BLOCK_SIZE]) {
+            eprintln!("round {}: overwrite refused: {}", round, e);
+            let ci = vol.get_inode_with_omap(&dev, &omap, c.id).unwrap();
+            all.extend(ci.all_block_addrs());
+            break;
+        }
+        let ci = vol.get_inode_with_omap(&dev, &omap, c.id).unwrap();
+        all.extend(ci.all_block_addrs());
+    }
+    let fi = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+    all.extend(fi.all_block_addrs());
+    eprintln!("quota={} used_blocks={} distinct data blocks held by new files={}",
+        vol.record.quota_blocks, vol.used_blocks(), all.len());
+    assert!(all.len() as u64 <= vol.record.quota_blocks - base,
+        "volume holds {} new data blocks with a quota headroom of 16 (used_blocks says {})",
+        all.len(), vol.used_blocks() - base);
+}
+
+
