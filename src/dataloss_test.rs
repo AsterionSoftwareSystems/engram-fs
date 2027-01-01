@@ -1304,3 +1304,25 @@ fn f7_clone_overwrite_is_charged_to_quota() {
 }
 
 
+// ── unlink residual (Jim's review of PR #5) ────────────────────────
+
+/// The last-link delete that unlink, release() and rename-over-a-target use:
+/// run with k free blocks for every k. A failed delete must leave any inode
+/// that still exists pointing only at blocks that still have a refcount.
+#[test]
+fn unlink_delete_failure_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("u6b",
+        |p| vec![committed_file(p, "gone.bin", 8, 5)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let inode = vol.get_inode_with_omap(dev, &omap, ids[0]).unwrap();
+            let r = crate::fuse_fs::delete_then_release(dev, alloc, &mut vol, &mut omap, &inode)
+                .map_err(|e| match e {
+                    crate::fuse_fs::DeleteError::Delete(e) => format!("delete: {}", e),
+                    crate::fuse_fs::DeleteError::Release(e) => format!("release: {}", e),
+                });
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("unlink (delete_then_release)", f, &bad);
+}
