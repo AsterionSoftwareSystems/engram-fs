@@ -3,6 +3,7 @@ name = "engram-fs"
 version = "0.7.0"
 edition = "2021"
 description = "Virtual filesystem with APFS-like structure"
+license = "GPL-3.0-only"
 
 [dependencies]
 fuser = { version = "0.15", features = ["abi-7-31"] }
