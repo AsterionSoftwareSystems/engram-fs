@@ -82,6 +82,9 @@ def mk_id():             # finding 12: record's id disagrees with its key
 def mk_symlink():        # finding 10: compressed symlink
     im = fresh(); ino = file_ino(im, b'hello.txt'); v = im.inode_value(ino)
     v[8] = 3; v[9] |= 0x01; im.set_inode_value(ino, E.recrc(v))
+    # The entry must say symlink too, or lookup's type check stops it first.
+    _, (pa, pi, _) = im.dirent(1, b'hello.txt'); n = im.node(pa)
+    d = bytearray(n.vals[pi]); d[8] = 3; n.vals[pi] = bytes(d); im.put(pa, n.serialize())
     im.save(OUT + 'symlink.img')
 
 
@@ -118,6 +121,16 @@ def mk_short_dirent():   # t-2144 residual 2: 8-byte dirent value (< 9)
     _dirent_edit(b'hello.txt', lambda v: bytes(v[:8]), 'shortdirent.img')
 
 
+def mk_dtype():          # t-2144 residual 5: entry says directory, inode is a file
+    def f(v): v[8] = 2; return bytes(v)
+    _dirent_edit(b'hello.txt', f, 'dtype.img')
+
+
+def mk_badtype():        # t-2144 residual 5: entry type outside InodeType
+    def f(v): v[8] = 9; return bytes(v)
+    _dirent_edit(b'hello.txt', f, 'badtype.img')
+
+
 def mk_fuzz(count, seed):
     """Random byte flips in the live metadata blocks, checksums recomputed."""
     rnd = random.Random(seed)
@@ -147,7 +160,7 @@ def mk_fuzz(count, seed):
 if __name__ == '__main__':
     for f in [mk_stale, mk_misdir, mk_legacy, mk_trunc_leaf, mk_ovf, mk_oob, mk_v3,
               mk_id, mk_symlink, mk_statfs, mk_overlap, mk_cycle,
-              mk_short_dirent]:
+              mk_short_dirent, mk_dtype, mk_badtype]:
         f()
     mk_fuzz(int(sys.argv[1]) if len(sys.argv) > 1 else 20, 2144)
     print('fixtures written')

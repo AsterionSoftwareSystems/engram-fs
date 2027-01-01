@@ -752,13 +752,32 @@ static struct dentry *engram_lookup(struct inode *dir, struct dentry *dentry,
 
 	{
 		struct engram_dirent_val de;
+		umode_t want;
 
 		engram_parse_dirent_val(val, vlen, &de);
 		kfree(val);
 
+		switch (de.entry_type) {
+		case ENGRAM_INODE_TYPE_FILE:    want = S_IFREG; break;
+		case ENGRAM_INODE_TYPE_DIR:     want = S_IFDIR; break;
+		case ENGRAM_INODE_TYPE_SYMLINK: want = S_IFLNK; break;
+		default:
+			pr_err("engram: lookup: dirent type %u\n", de.entry_type);
+			return ERR_PTR(-EUCLEAN);
+		}
+
 		child = engram_iget(dir->i_sb, de.inode_id);
 		if (IS_ERR(child))
 			return ERR_CAST(child);
+		/* The entry and the inode must agree on what the child is:
+		 * readdir reports the entry's type, the VFS acts on the
+		 * inode's. */
+		if ((child->i_mode & S_IFMT) != want) {
+			pr_err("engram: lookup: dirent type %u, inode %llu is mode %o\n",
+			       de.entry_type, de.inode_id, child->i_mode & S_IFMT);
+			iput(child);
+			return ERR_PTR(-EUCLEAN);
+		}
 	}
 
 	return d_splice_alias(child, dentry);
@@ -804,7 +823,6 @@ static int readdir_emit_entry(const u8 *key, u16 klen,
 		return -EUCLEAN;
 	}
 
-
 	/* Skip entries already emitted in previous readdir calls */
 	if (rctx->count < rctx->skip) {
 		rctx->count++;
@@ -820,9 +838,13 @@ static int readdir_emit_entry(const u8 *key, u16 klen,
 	case ENGRAM_INODE_TYPE_SYMLINK:
 		dtype = DT_LNK;
 		break;
-	default:
+	case ENGRAM_INODE_TYPE_FILE:
 		dtype = DT_REG;
 		break;
+	default:
+		/* Rust's InodeType has no other value. */
+		pr_err("engram: readdir: dirent type %u\n", de.entry_type);
+		return -EUCLEAN;
 	}
 
 	if (!dir_emit(rctx->ctx, (const char *)key, klen,
