@@ -45,13 +45,14 @@ Other limits:
 filesystem-code/    Rust crate: FUSE filesystem, engram-fs and engramctl binaries
   src/              core (checkpoint, allocator, B-tree, omap, volume, snapshot, crypto, fsck…)
   tests/            integration tests
-  tools/            encryption matrix, FUSE stress, crash loop, rescue fixtures
-  docs/             ENGRAMCTL.md, ENGRAMCTL-SPEC.md, SECURITY.md, DATA-LOSS-REPORT.md
+  tools/            encryption matrix, FUSE stress, crash loop, rescue fixtures, format checker
+  docs/             on-disk format spec, ENGRAMCTL.md, ENGRAMCTL-SPEC.md, SECURITY.md, DATA-LOSS-REPORT.md
   CONTRACT.md       invariants every change must keep
   DESIGN.md, CHANGELOG.md, ROADMAP.md, handoff notes (historical)
 engram-driver/      read-only Linux kernel module (C, GPL-2.0)
-LICENSE             GPL-3.0 text (filesystem-code/)
   tests/            userspace format test and mount test
+  LICENSE           GPL-2.0 text (engram-driver/)
+LICENSE             GPL-3.0 text (filesystem-code/)
 .github/workflows/  CI: Rust build and test, encryption matrix, FUSE stress, module build, format-test
 ```
 
@@ -140,6 +141,7 @@ Planned, **not started**. The intended route is a WinFsp front end over the same
 - [`filesystem-code/docs/SECURITY.md`](filesystem-code/docs/SECURITY.md): encryption design and threat model.
 - [`filesystem-code/docs/DATA-LOSS-REPORT.md`](filesystem-code/docs/DATA-LOSS-REPORT.md): past data-loss incidents and their fixes.
 - [`filesystem-code/CONTRACT.md`](filesystem-code/CONTRACT.md): the invariants (copy-on-write ordering, deferred frees, refcounts, quotas).
-- **On-disk format specification:** a field-by-field normative spec, derived from the code, with a standalone image checker. It is being added to `docs/`.
+- [`filesystem-code/docs/ENGRAM-FORMAT-SPEC.md`](filesystem-code/docs/ENGRAM-FORMAT-SPEC.md): on-disk format specification (draft, derived from the code). It gives each field's offset, size, type and validation rule, the compatibility rules, and where the Rust code, the kernel driver and older docs disagree.
+- [`filesystem-code/tools/engram-format-check.py`](filesystem-code/tools/engram-format-check.py): a standard-library Python checker, written from the spec alone, that parses and verifies an image: `python3 filesystem-code/tools/engram-format-check.py demo.img`.
 
 Parts of `DESIGN.md`, `ROADMAP.md`, the changelogs and the handoff notes are older than the code. Where they disagree, the code is authoritative.
