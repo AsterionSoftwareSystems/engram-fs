@@ -6,7 +6,8 @@ use crate::allocator::Allocator;
 use crate::block::{BlockDevice, zero_block};
 use crate::checkpoint::{checkpoint_commit_retaining, checkpoint_recover};
 use crate::faultdev::{Armed, Fault};
-use crate::inode::ROOT_INODE;
+use crate::inode::{InodeType, ROOT_INODE};
+use crate::block::BLOCK_SIZE;
 use crate::superblock::Superblock;
 use crate::volume::Volume;
 use tempfile::TempDir;
@@ -104,3 +105,45 @@ fn f1_failed_commit_retry_keeps_durable_checkpoint_blocks() {
     assert_eq!(data, b"Hello from engram-fs!\n", "recovered checkpoint reads foreign content");
 }
 
+
+fn load(dev: &BlockDevice, sb: &Superblock) -> (Volume, crate::omap::ObjectMap) {
+    let (record, omap) = crate::fuse_fs::load_volume(dev, sb, "root", false).unwrap();
+    (Volume::open_versioned(record, sb.sampling_factor), omap)
+}
+
+/// #2: ObjectMap::flush drained `pending` before inserting; an error partway
+/// lost the remaining mappings and the next commit made the loss durable.
+#[test]
+fn f2_omap_flush_error_keeps_pending_mappings() {
+    let (_d, path) = fixture("omapflush");
+    let (mut dev, mut alloc, mut sb) = open(&path);
+    let (mut vol, mut omap) = load(&dev, &sb);
+    for i in 0..40u8 {
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![i; BLOCK_SIZE]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            &format!("n{}.bin", i), f.id, InodeType::File).unwrap();
+    }
+    let pending_before = omap.pending_count();
+    // Exhaust the container (ENOSPC).
+    let mut held = Vec::new();
+    while let Ok(b) = alloc.alloc() { held.push(b); }
+    let r = omap.flush(&dev, &mut alloc);
+    let pending_after_err = omap.pending_count();
+    eprintln!("AUDIT F6: pending before={} flush#1={:?} pending after failed flush={}",
+        pending_before, r.as_ref().err().map(|e| e.to_string()), pending_after_err);
+    assert!(r.is_err(), "flush did not hit ENOSPC");
+    for b in held { alloc.unref_block(b).unwrap(); }
+    // Space is back; the session's next checkpoint goes through.
+    crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    drop(dev);
+    let (mut dev, mut alloc, sb) = open(&path);
+    let (vol, omap) = load(&dev, &sb);
+    let listed = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).map(|v| v.len());
+    let report = crate::fsck::fsck(&mut dev, &mut alloc, &sb);
+    eprintln!("AUDIT F6: after retry+commit: root listing = {:?}; fsck clean = {}\n{}",
+        listed.as_ref().map_err(|e| e.to_string()), report.is_clean(),
+        format!("{}", report).lines().take(12).collect::<Vec<_>>().join("\n"));
+    assert!(pending_after_err > 0 || r.is_ok(), "AUDIT F6 CONFIRMED: failed flush dropped {} pending mappings", pending_before);
+    assert!(report.is_clean() && listed.is_ok(), "AUDIT F6 CONFIRMED: committed image is damaged");
+}
