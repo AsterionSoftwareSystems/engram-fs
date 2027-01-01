@@ -34,3 +34,7 @@ mod crash_test;
 mod dataloss_test;
 #[cfg(test)]
 mod batch3_test;
+#[cfg(test)]
+mod t2150_e2_test;
+#[cfg(test)]
+mod t2150_susp_test;
