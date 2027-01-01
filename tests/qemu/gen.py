@@ -109,6 +109,15 @@ def mk_cycle():          # finding 8: a directory tree whose root is its own chi
     im.put(pa, n.serialize()); im.save(OUT + 'cycle.img')
 
 
+def _dirent_edit(name, fn, out):
+    im = fresh(); _, (pa, pi, _) = im.dirent(1, name); n = im.node(pa)
+    n.vals[pi] = fn(bytearray(n.vals[pi])); im.put(pa, n.serialize()); im.save(OUT + out)
+
+
+def mk_short_dirent():   # t-2144 residual 2: 8-byte dirent value (< 9)
+    _dirent_edit(b'hello.txt', lambda v: bytes(v[:8]), 'shortdirent.img')
+
+
 def mk_fuzz(count, seed):
     """Random byte flips in the live metadata blocks, checksums recomputed."""
     rnd = random.Random(seed)
@@ -137,7 +146,8 @@ def mk_fuzz(count, seed):
 
 if __name__ == '__main__':
     for f in [mk_stale, mk_misdir, mk_legacy, mk_trunc_leaf, mk_ovf, mk_oob, mk_v3,
-              mk_id, mk_symlink, mk_statfs, mk_overlap, mk_cycle]:
+              mk_id, mk_symlink, mk_statfs, mk_overlap, mk_cycle,
+              mk_short_dirent]:
         f()
     mk_fuzz(int(sys.argv[1]) if len(sys.argv) > 1 else 20, 2144)
     print('fixtures written')

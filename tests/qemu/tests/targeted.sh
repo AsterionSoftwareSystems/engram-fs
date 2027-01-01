@@ -16,4 +16,5 @@ echo "T f10-symlink: $(m /dev/e/symlink && { xa link /mnt/hello.txt; umount /mnt
 echo "T f7-statfs: $(m /dev/e/statfs && { xa free /mnt; umount /mnt; })"
 echo "T f9-overlap: $(m /dev/e/overlap && { ls /mnt 2>&1 | tr '\n' ' '; xa dir /mnt; umount /mnt; })"
 echo "T f6-xattr: $(m /dev/e/comp && { xa list /mnt/multiblock.bin | tr '\n' ' '; xa get /mnt/multiblock.bin engram.compression; umount /mnt; })"
+echo "T r2-shortdirent: $(m /dev/e/shortdirent && { xa dir /mnt; stat -c %F /mnt/hello.txt 2>&1 | tail -c 40; umount /mnt; })"
 echo "T clean-dir: $(m /dev/e/base && { xa dir /mnt; umount /mnt; })"

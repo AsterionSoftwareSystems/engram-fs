@@ -745,7 +745,9 @@ static struct dentry *engram_lookup(struct inode *dir, struct dentry *dentry,
 	/* Parse directory entry value (9 bytes: inode_id + type) */
 	if (vlen < ENGRAM_DIRENT_VAL_SIZE) {
 		kfree(val);
-		return ERR_PTR(-EINVAL);
+		pr_err("engram: lookup: dirent value of %u bytes (< %u)\n",
+		       vlen, ENGRAM_DIRENT_VAL_SIZE);
+		return ERR_PTR(-EUCLEAN);
 	}
 
 	{
@@ -793,8 +795,15 @@ static int readdir_emit_entry(const u8 *key, u16 klen,
 	struct engram_dirent_val de;
 	unsigned int dtype;
 
-	if (vlen < ENGRAM_DIRENT_VAL_SIZE)
-		return 0; /* Skip malformed entries */
+	/* A short value is damage, not an entry to leave out: skipping it
+	 * would list a directory short with no error (the finding 4
+	 * pattern). */
+	if (vlen < ENGRAM_DIRENT_VAL_SIZE) {
+		pr_err("engram: readdir: dirent value of %u bytes (< %u)\n",
+		       vlen, ENGRAM_DIRENT_VAL_SIZE);
+		return -EUCLEAN;
+	}
+
 
 	/* Skip entries already emitted in previous readdir calls */
 	if (rctx->count < rctx->skip) {
