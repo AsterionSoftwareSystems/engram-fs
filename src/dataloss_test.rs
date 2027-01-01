@@ -1009,7 +1009,7 @@ fn f6b_cross_volume_move_enospc_never_leaves_rc0_blocks() {
             crate::fuse_fs::volume_create(p.to_str().unwrap(), "B", 0, 0, None).unwrap();
             vec![committed_file(p, "mv.bin", 6, 4)]
         },
-        |dev, alloc, sb, ids| {
+        |dev, alloc, sb, _ids| {
             let (mut sv, mut so) = root_vol(dev, sb);
             let (brec, mut bo) = crate::fuse_fs::load_volume(dev, sb, "B", false).unwrap();
             let mut bv = Volume::open_versioned(brec, sb.sampling_factor);
