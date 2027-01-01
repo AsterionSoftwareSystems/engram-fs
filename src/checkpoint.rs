@@ -718,11 +718,16 @@ fn walk_volume_reachable(
     }
 
     for ov_addr in overflow_addrs {
-        if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
-            for addr in chain_blocks { reachable.insert(addr); }
-            for ext in extents {
-                mark_extent_blocks(reachable, &ext, total_blocks);
-            }
+        // A chain that cannot be read hides the file's data behind it, which
+        // would then read as orphans (t-2148 #4): fail the walk like a
+        // directory tree that cannot be read.
+        let (chain_blocks, extents) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT)
+            .map_err(|e| CheckpointError::Recovery(format!(
+                "overflow chain at {} is unreadable, so the data behind it cannot be \
+                 told apart from orphans: {}", ov_addr, e)))?;
+        for addr in chain_blocks { reachable.insert(addr); }
+        for ext in extents {
+            mark_extent_blocks(reachable, &ext, total_blocks);
         }
     }
 
@@ -1013,7 +1018,7 @@ pub fn recover_orphans(
                     }
                 }
                 Err(e) => {
-                    eprintln!("warning: overflow chain at {}: {}", ov_addr, e);
+                    unwalked.push(format!("overflow chain at {}: {}", ov_addr, e));
                 }
             }
         }
@@ -1107,7 +1112,8 @@ pub fn recover_orphans(
                 let mut snap_dir_roots: Vec<BlockAddress> = Vec::new();
                 let mut snap_overflow: Vec<BlockAddress> = Vec::new();
 
-                let _ = snap_inode_tree.for_each_with_omap(dev, &snap_omap, |_key, value| {
+                let mut snap_bad_inodes = 0u64;
+                let snap_walk = snap_inode_tree.for_each_with_omap(dev, &snap_omap, |_key, value| {
                     if let Ok((inode, ov_addr)) = Inode::from_bytes_ext(value) {
                         match inode.inode_type {
                             InodeType::File | InodeType::Symlink => {
@@ -1126,25 +1132,42 @@ pub fn recover_orphans(
                         if let Some(addr) = ov_addr {
                             if addr != 0 { snap_overflow.push(addr); }
                         }
+                    } else {
+                        snap_bad_inodes += 1;
                     }
                     true
                 });
+                // Each of these leaves blocks the snapshot holds uncounted, so
+                // each one stops the sweep (t-2148 #4).
+                if let Err(e) = snap_walk {
+                    unwalked.push(format!("snapshot '{}' inode tree: {}", rec.name, e));
+                }
+                if snap_bad_inodes > 0 {
+                    unwalked.push(format!("snapshot '{}': {} unparseable inode record(s)",
+                        rec.name, snap_bad_inodes));
+                }
 
                 for dir_root in snap_dir_roots {
                     let dir_tree = BTree::with_root(dir_root);
                     let mut dir_nodes: Vec<BlockAddress> = Vec::new();
-                    let _ = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(()));
+                    if let Err(e) = dir_tree.walk_all_with_omap(dev, &snap_omap, &mut dir_nodes, |_k, _v| Ok(())) {
+                        unwalked.push(format!("snapshot '{}' directory tree at {}: {}", rec.name, dir_root, e));
+                    }
                     for addr in dir_nodes {
                         reachable.insert(addr);
                     }
                 }
 
                 for ov_addr in snap_overflow {
-                    if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
-                        for addr in chain_blocks { reachable.insert(addr); }
-                        for ext in extents {
-                            mark_extent_blocks(&mut reachable, &ext, total_blocks);
+                    match collect_overflow_blocks(dev, ov_addr, crate::block::KEY_VOLUME_DEFAULT) {
+                        Ok((chain_blocks, extents)) => {
+                            for addr in chain_blocks { reachable.insert(addr); }
+                            for ext in extents {
+                                mark_extent_blocks(&mut reachable, &ext, total_blocks);
+                            }
                         }
+                        Err(e) => unwalked.push(format!(
+                            "snapshot '{}' overflow chain at {}: {}", rec.name, ov_addr, e)),
                     }
                 }
             }

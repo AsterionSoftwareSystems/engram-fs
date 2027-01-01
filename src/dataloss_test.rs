@@ -440,10 +440,10 @@ fn overflow_of(dev: &BlockDevice, root: crate::block::BlockAddress, omap: &crate
 
 /// #3: a snapshot-only file whose overflow chain is torn: fsck recorded
 /// nothing, its data read as orphans, and fsck --repair freed it.
-#[test]
-fn f3_snapshot_overflow_walk_failure_blocks_repair() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("snapov.img");
+/// A fragmented file (overflow chain) that only snapshot "s1" still holds,
+/// with one bit flipped in its chain head. Returns the data blocks.
+fn snapshot_only_torn_chain(path: &std::path::Path) -> Vec<crate::block::BlockAddress> {
+    let path = path.to_path_buf();
     let img = path.to_str().unwrap();
     crate::fuse_fs::mkfs(img, 20000).unwrap();
 
@@ -518,6 +518,14 @@ fn f3_snapshot_overflow_walk_failure_blocks_repair() {
         dev.sync().unwrap();
     }
 
+    data_blocks
+}
+
+#[test]
+fn f3_snapshot_overflow_walk_failure_blocks_repair() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapov.img");
+    let data_blocks = snapshot_only_torn_chain(&path);
     let (mut dev, mut sb, mut alloc) = open_tx(&path);
     let r = crate::fsck::fsck(&mut dev, &alloc, &sb);
     let snap_errs = r.findings.iter().filter(|f| f.category == "snapshot"
@@ -535,4 +543,70 @@ fn f3_snapshot_overflow_walk_failure_blocks_repair() {
     let freed = data_blocks.iter().filter(|&&b| !alloc.is_used(b).unwrap()).count();
     eprintln!("AUDIT snapshot-held data blocks now FREE: {} of {}", freed, data_blocks.len());
     assert_eq!(freed, 0, "fsck --repair freed {} data blocks a live snapshot holds", freed);
+}
+
+// ── #4 ─────────────────────────────────────────────────────────────
+
+/// #4: recover_orphans (crash-mount, rollback) freed a live file's data when
+/// its overflow chain could not be read: the failure was only printed.
+#[test]
+fn f4_recover_orphans_keeps_data_behind_unreadable_overflow_chain() {
+    let (_d, path) = fixture("ovf");
+    let (data_blocks, ov_first);
+    {
+        let (mut dev, mut alloc, mut sb) = open(&path);
+        let (mut vol, mut omap) = load(&dev, &sb);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        // Every other block: 260 data extents separated by holes.
+        for k in 0..260u64 {
+            vol.write_at_with_omap(&dev, &mut alloc, &mut omap, f.id, 2 * k * BLOCK_SIZE as u64,
+                &vec![0x5A; BLOCK_SIZE]).unwrap();
+        }
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "frag.bin", f.id, InodeType::File).unwrap();
+        let ino = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+        assert!(ino.needs_overflow(), "file has only {} extents", ino.extents.len());
+        data_blocks = ino.extents.iter().filter(|e| !e.is_hole())
+            .flat_map(|e| e.start..e.start + e.count).collect::<Vec<u64>>();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        // Find the overflow head from the raw inode record.
+        let (vol2, omap2) = load(&dev, &sb);
+        let _ = &vol2;
+        let raw = crate::btree::BTree::with_root(sb.volume_root)
+            .search_with_omap(&dev, &omap2, &f.id.to_le_bytes()).unwrap().unwrap();
+        ov_first = crate::inode::Inode::from_bytes_ext(&raw).unwrap().1.expect("no overflow addr");
+    }
+    // One flipped byte in the overflow block (bit rot / torn write).
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let mut b = zero_block();
+        dev.read_block(ov_first, &mut b).unwrap();
+        b[100] ^= 0xFF;
+        dev.write_block(ov_first, &b).unwrap();
+        dev.sync().unwrap();
+    }
+    let (mut dev, mut alloc, sb) = open(&path);
+    let rep = crate::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb).unwrap();
+    let freed_live = data_blocks.iter().filter(|&&b| alloc.is_free(b).unwrap()).count();
+    eprintln!("AUDIT F4: overflow head {} corrupted; recover_orphans reclaimed {} blocks, unwalked={:?}; \
+               {} of {} live data blocks of frag.bin now FREE",
+        ov_first, rep.blocks_reclaimed, rep.unwalked, freed_live, data_blocks.len());
+    assert_eq!(freed_live, 0, "AUDIT F4 CONFIRMED: recover_orphans freed live file data");
+}
+
+// ── F5: exclusive space ignores blocks a snapshot references twice ──
+
+/// #4, snapshot side (the audit's SUSPECTED sites): the sweep's snapshot walk
+/// dropped an unreadable chain with `if let Ok`, so the same snapshot-only
+/// file as #3 was freed by recover_orphans.
+#[test]
+fn f4_recover_orphans_keeps_snapshot_data_behind_unreadable_chain() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapov4.img");
+    let data_blocks = snapshot_only_torn_chain(&path);
+    let (mut dev, sb, mut alloc) = open_tx(&path);
+    let rep = crate::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb).unwrap();
+    let freed = data_blocks.iter().filter(|&&b| !alloc.is_used(b).unwrap()).count();
+    eprintln!("AUDIT F4s: reclaimed {} unwalked={:?}; snapshot data FREE: {} of {}",
+        rep.blocks_reclaimed, rep.unwalked, freed, data_blocks.len());
+    assert_eq!(freed, 0, "recover_orphans freed {} blocks a live snapshot holds", freed);
 }
