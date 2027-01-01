@@ -436,9 +436,32 @@ fail:
 
 /* ── Mount/unmount ─────────────────────────────────────────────────── */
 
+/*
+ * get_tree_bdev() reuses a device's existing superblock without looking at
+ * the options, so "-o volume=B" on a device whose volume A is mounted used to
+ * hand back volume A. One superblock serves one volume: a different request
+ * is refused, as a differing ro/rw state already is.
+ */
 static int engram_get_tree(struct fs_context *fc)
 {
-	return get_tree_bdev(fc, engram_fill_super);
+	const char *want = fc->fs_private ? (const char *)fc->fs_private : "root";
+	struct super_block *sb;
+	int err;
+
+	err = get_tree_bdev(fc, engram_fill_super);
+	if (err)
+		return err;
+
+	sb = fc->root->d_sb;
+	if (strcmp(ENGRAM_SB(sb)->vol_name, want) != 0) {
+		pr_err("engram: device already mounted with volume \"%s\"; cannot also mount \"%s\"\n",
+		       ENGRAM_SB(sb)->vol_name, want);
+		dput(fc->root);
+		fc->root = NULL;
+		deactivate_locked_super(sb);
+		return -EBUSY;
+	}
+	return 0;
 }
 
 enum { Opt_volume };
