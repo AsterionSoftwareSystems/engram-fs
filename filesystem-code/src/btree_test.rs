@@ -583,3 +583,30 @@ fn tampering_with_the_trailer_breaks_the_checksum() {
                      Err(BTreeError::ChecksumMismatch { .. })),
         "the trailer is outside the checksum's coverage");
 }
+
+/// Finding 9 on the Rust reader (Jim's t-2144 residual 3, t-2153): a V2 leaf
+/// whose last entry runs into the identity trailer, with a valid Fletcher-64,
+/// must not parse. The trailer's bytes were read as the entry's value. The
+/// same entry ending exactly at the trailer still parses.
+#[test]
+fn f9r_v2_entry_reaching_into_the_trailer_is_refused() {
+    let mut node = BTreeNode::new_leaf();
+    node.leaf_insert(b"k".to_vec(), vec![0xAB; 10]);
+    let id = NodeIdentity { oid: 77, xid: 5, node_type: NodeType::Directory };
+    let good = node.to_block_with(Some(id)).unwrap();
+    assert!(BTreeNode::from_block(&good, 0).is_ok());
+
+    let craft = |vl: usize| {
+        let mut b = good;
+        // header 16, then kl (u16) = 1, vl (u16), key, value
+        b[18..20].copy_from_slice(&(vl as u16).to_le_bytes());
+        let c = crate::checksum::fletcher64(&b[..CHECKSUM_OFFSET]);
+        b[CHECKSUM_OFFSET..].copy_from_slice(&c.to_le_bytes());
+        b
+    };
+    let to_trailer = TRAILER_OFFSET - (HEADER_SIZE + 4 + 1); // ends exactly at the trailer
+    assert!(BTreeNode::from_block(&craft(to_trailer), 0).is_ok(), "an entry ending at the trailer is legal");
+    let r = BTreeNode::from_block(&craft(to_trailer + 8), 0);
+    assert!(r.is_err(), "a V2 entry overlapping the trailer parsed: value len {:?}",
+        r.ok().map(|n| n.values[0].len()));
+}
