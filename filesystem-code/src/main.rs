@@ -1521,15 +1521,30 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
     }
 
     alloc.flush(&mut dev).map_err(|e| format!("flush: {}", e))?;
-    sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+    // The sub-version is what turns the legacy plaintext-CRC fallback off
+    // (19f1945). A block this rebuild could not verify may be intact: it is
+    // checked here only with the device's default key, so a per-file-FEK
+    // block, or one of a volume on its own key slot, matches neither CRC.
+    // Raising the sub-version then would make such a block read as EIO
+    // where it read fine before (t-2153, Jim's review of PR #10). So the
+    // verified entries are committed, and the sub-version stays where it is
+    // while any entry is unverified; the fallback keeps serving those.
+    if corrupt == 0 {
+        sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+    }
     engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
         .map_err(|e| format!("commit: {}", e))?;
 
-    eprintln!("Rebuilt {} checksum(s) ({} already current, {} corrupt) — image is now 8k; \
-               keyless scrub works from here on.", rewritten, already, corrupt);
     if corrupt > 0 {
-        return Err(format!("{} block(s) failed verification during rebuild", corrupt));
+        eprintln!("Rebuilt {} checksum(s) ({} already current); {} block(s) could not be \
+                   verified. The image stays at sub-version {}, so reads keep accepting \
+                   their old checksums; the keyless scrub is not yet exact.",
+                   rewritten, already, corrupt, sb.sub_version);
+        return Err(format!("{} block(s) failed verification during rebuild; \
+                            sub-version left at {}", corrupt, sb.sub_version));
     }
+    eprintln!("Rebuilt {} checksum(s) ({} already current) — image is now 8k; \
+               keyless scrub works from here on.", rewritten, already);
     Ok(())
 }
 

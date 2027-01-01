@@ -3835,6 +3835,91 @@ fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
     assert!(report.blocks_checksummed >= 1);
 }
 
+// ── Smoke AJ2: --rebuild-checksums keeps the legacy fallback while any
+// block is unverified ──
+//
+// The sub-version is what turns the legacy plaintext-CRC fallback off. The
+// rebuild verifies with the device's default key only, so an intact block
+// it cannot verify (per-file FEK, a volume on its own key slot) must not be
+// cut off from that fallback: the sub-version stays, and reads keep working
+// (t-2153, Jim's review of PR #10). This runs the real binary.
+#[test]
+fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("smoke_aj2.img");
+    let img = path.to_str().unwrap();
+    let passphrase = "pre8k-partial-42";
+    engram_fs::fuse_fs::mkfs_encrypted(img, 4000, passphrase.as_bytes()).unwrap();
+
+    let (good, odd);
+    {
+        let mut dev = BlockDevice::open(&path).unwrap();
+        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+            sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase.as_bytes()).unwrap();
+        let mut vol = Volume::open_versioned(record, 0);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0xABu8; 3 * 4096]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "old.bin", f.id, InodeType::File).unwrap();
+        let blocks: Vec<u64> = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap().extents.iter()
+            .filter(|e| !e.is_hole()).flat_map(|e| (0..e.count).map(move |i| e.start + i)).collect();
+        assert!(blocks.len() >= 2);
+        good = blocks[0];
+        odd = blocks[1];
+        // Pre-8k: a plaintext CRC. For `odd`, the CRC of a plaintext the
+        // default key does not produce, as a per-file-FEK or other-slot block
+        // has: the rebuild cannot verify it, the legacy reader accepts it.
+        alloc.record_checksum(good, engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]));
+        let mut raw = engram_fs::block::zero_block();
+        dev.read_block(odd, &mut raw).unwrap();
+        raw[0] ^= 1;
+        alloc.record_checksum(odd, engram_fs::checksum::crc32c(&raw));
+
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        sb.next_inode_id = vol.record.next_inode_id;
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        dev.sync().unwrap();
+        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
+        sb.volume_catalog_root = vc.root();
+        co.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = co.root();
+        sb.container_omap_next_oid = co.next_oid();
+        alloc.flush(&mut dev).unwrap();
+        sb.sub_version = 10; // pre-8k
+        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_engram-fs"))
+        .args(["scrub", "--rebuild-checksums", img, "--passphrase", passphrase])
+        .output().unwrap();
+    assert!(!out.status.success(), "an unverified block must make the rebuild fail");
+
+    let mut dev = BlockDevice::open(&path).unwrap();
+    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
+        sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
+    alloc.set_checksum_tree_root(sb.checksum_tree_root);
+    assert_eq!(sb.sub_version, 10,
+        "the rebuild raised the sub-version with a block unverified; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr));
+    // The verified entry was still translated.
+    let mut stored = engram_fs::block::zero_block();
+    dev.read_block_raw(good, &mut stored).unwrap();
+    assert_eq!(alloc.block_checksum(&dev, good),
+        Some(engram_fs::checksum::crc32c(&stored)), "the verified entry was not rewritten");
+    let _ = odd;
+}
+
 // ── Smoke AK: the v2 hierarchy round-trips, and every write is declared ──
 //
 // mkfs now emits the v2 per-volume key hierarchy (mode 3): a VolumeKeybag
