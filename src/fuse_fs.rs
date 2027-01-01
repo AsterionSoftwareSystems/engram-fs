@@ -1116,16 +1116,26 @@ impl EngramFs {
 /// Longest directory entry name, in bytes: what statfs advertises (namelen).
 pub const MAX_NAME_LEN: usize = 255;
 
-/// A name from the kernel, checked before any handler uses it. The kernel's
-/// FUSE layer passes names up to 1024 bytes (FUSE_NAME_MAX), not the 255 this
-/// filesystem advertises, so the limit has to be enforced here: past it, a
-/// handful of long names could overflow a directory node on split (t-2148 H1).
+/// A name a handler is about to CREATE (create, mkdir, symlink, link, the new
+/// name of rename). The kernel's FUSE layer passes names up to 1024 bytes
+/// (FUSE_NAME_MAX), not the 255 this filesystem advertises, so the limit is
+/// enforced here (t-2148 H1).
+///
+/// Only for new names: a longer name that already exists (created before the
+/// limit) must stay reachable, so lookup, unlink, rmdir and the old name of
+/// rename take `existing_name`. Refusing those stranded the file: listed by
+/// readdir, but impossible to open, rename or remove.
 pub(crate) fn entry_name(name: &OsStr) -> Result<&str, i32> {
     let s = name.to_str().ok_or(libc::EINVAL)?;
     if s.len() > MAX_NAME_LEN {
         return Err(libc::ENAMETOOLONG);
     }
     Ok(s)
+}
+
+/// A name that refers to an entry that may already exist: no length limit.
+pub(crate) fn existing_name(name: &OsStr) -> Result<&str, i32> {
+    name.to_str().ok_or(libc::EINVAL)
 }
 
 impl Filesystem for EngramFs {
@@ -1191,7 +1201,7 @@ impl Filesystem for EngramFs {
     }
 
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let name_str = match entry_name(name) {
+        let name_str = match existing_name(name) {
             Ok(s) => s,
             Err(e) => { reply.error(e); return; }
         };
@@ -1806,7 +1816,7 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match entry_name(name) {
+        let name_str = match existing_name(name) {
             Ok(s) => s,
             Err(e) => { reply.error(e); return; }
         };
@@ -1919,7 +1929,7 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let name_str = match entry_name(name) {
+        let name_str = match existing_name(name) {
             Ok(s) => s,
             Err(e) => { reply.error(e); return; }
         };
@@ -2004,7 +2014,7 @@ impl Filesystem for EngramFs {
             reply.error(libc::EROFS);
             return;
         }
-        let old_name = match entry_name(name) {
+        let old_name = match existing_name(name) {
             Ok(s) => s,
             Err(e) => { reply.error(e); return; }
         };

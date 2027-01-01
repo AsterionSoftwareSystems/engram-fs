@@ -404,6 +404,33 @@ mod h1 {
         assert!(clean);
     }
 
+    /// H1 review (Jim): the 255-byte limit is for NEW names only. A longer
+    /// name that already exists must stay reachable: the handlers for
+    /// lookup, unlink, rmdir and rename's old name take `existing_name`, and
+    /// the volume can look such an entry up, rename it short and remove it.
+    #[test]
+    fn h1_existing_long_name_stays_reachable() {
+        use std::ffi::OsStr;
+        let long = n(300, 'L');
+        assert_eq!(crate::fuse_fs::existing_name(OsStr::new(&long)), Ok(long.as_str()));
+        assert_eq!(crate::fuse_fs::entry_name(OsStr::new(&long)), Err(libc::ENAMETOOLONG));
+
+        let (_d, path) = fixture("h1x");
+        let mut s = S::open(&path);
+        let id = s.mk(ROOT_INODE, &long).unwrap(); // as created before the limit
+        assert_eq!(s.lookup(ROOT_INODE, &long), id);
+        {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+            vol.rename_dir_entry_with_omap(dev, alloc, omap, ROOT_INODE, &long, "short").unwrap();
+        }
+        assert_eq!(s.lookup(ROOT_INODE, "short"), id);
+        {
+            let S { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = s;
+            vol.remove_dir_entry_with_omap(dev, alloc, omap, ROOT_INODE, "short").unwrap();
+        }
+        assert!(!s.list(ROOT_INODE).0.contains(&"short".to_string()));
+    }
+
     /// H1 part 2: the FUSE handlers refuse names over the advertised 255.
     #[test]
     fn h1_fuse_names_over_255_are_enametoolong() {
