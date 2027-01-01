@@ -391,8 +391,10 @@ fn defrag_does_not_launder_a_rotted_block() {
 
     let r = defrag_file(&dev, &mut alloc, &mut vol, &mut omap, file_id, sb.sampling_factor, false);
     let after = vol.get_inode_with_omap(&dev, &omap, file_id).unwrap();
-    assert!(r.is_err(), "defrag moved a file with a rotted block: {:?}",
-        r.map(|x| x.blocks_moved));
+    // A skip, so the pass goes on with the next file.
+    let r = r.expect("a rotted file is skipped, not an error that ends the pass");
+    assert!(r.skipped && r.blocks_moved == 0, "defrag moved a file with a rotted block: {:?}", r.blocks_moved);
+    assert!(r.reason.as_deref().map_or(false, |m| m.contains("failed verification")), "{:?}", r.reason);
     assert_eq!(after.all_block_addrs().collect::<Vec<_>>(), file_addrs, "extents changed");
     assert!(matches!(vol.read_at_with_omap(&dev, &alloc, &omap, file_id, 0, size),
         Err(crate::volume::VolumeError::DataChecksumMismatch { .. })), "the rot was laundered");
