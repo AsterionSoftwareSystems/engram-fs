@@ -5338,7 +5338,7 @@ fn deleting_an_encrypted_volume_takes_its_snapshots() {
 /// A locked snapshot blocks the whole delete — atomically, naming the snapshot.
 #[test]
 fn volume_delete_refuses_a_locked_snapshot() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_fs::volume::Volume;
     use engram_fs::snapshot::{SnapshotCatalog, snapshot_set_lock};
 
     let dir = TempDir::new().unwrap();
