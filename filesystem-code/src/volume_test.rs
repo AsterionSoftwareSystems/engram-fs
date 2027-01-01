@@ -2816,8 +2816,6 @@ fn encrypted_volume_intact_read_is_byte_identical() {
 #[test]
 fn a_volume_on_its_own_slot_reads_back_what_it_wrote() {
     use crate::crypto::Keybag;
-    use crate::block::BlockDevice;
-    use crate::allocator::Allocator;
     use crate::omap::{ObjectMap, OID_FIRST};
     use crate::inode::InodeType;
 
