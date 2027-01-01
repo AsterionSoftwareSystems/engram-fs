@@ -231,7 +231,9 @@ static int engram_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_type = ENGRAM_SUPER_MAGIC;
 	buf->f_bsize = ENGRAM_BLOCK_SIZE;
 	buf->f_blocks = esb->block_count;
-	buf->f_bfree = esb->block_count - esb->used_blocks;
+	/* used_blocks comes off disk: clamp rather than report ~2^64 free. */
+	buf->f_bfree = esb->used_blocks < esb->block_count ?
+		       esb->block_count - esb->used_blocks : 0;
 	buf->f_bavail = buf->f_bfree;
 	buf->f_files = esb->next_inode_id;
 	buf->f_ffree = 0; /* no fixed inode limit */
@@ -245,7 +247,6 @@ static void engram_put_super(struct super_block *sb)
 	struct engram_sb_info *sbi = ENGRAM_SB(sb);
 
 	if (sbi) {
-		mutex_destroy(&sbi->fs_lock);
 		kfree(sbi);
 		sb->s_fs_info = NULL;
 	}
@@ -357,7 +358,6 @@ static int engram_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sbi)
 		return -ENOMEM;
 
-	mutex_init(&sbi->fs_lock);
 	sb->s_fs_info = sbi;
 	sb->s_op = &engram_sops;
 	sb->s_xattr = engram_xattr_handlers;
@@ -436,9 +436,32 @@ fail:
 
 /* ── Mount/unmount ─────────────────────────────────────────────────── */
 
+/*
+ * get_tree_bdev() reuses a device's existing superblock without looking at
+ * the options, so "-o volume=B" on a device whose volume A is mounted used to
+ * hand back volume A. One superblock serves one volume: a different request
+ * is refused, as a differing ro/rw state already is.
+ */
 static int engram_get_tree(struct fs_context *fc)
 {
-	return get_tree_bdev(fc, engram_fill_super);
+	const char *want = fc->fs_private ? (const char *)fc->fs_private : "root";
+	struct super_block *sb;
+	int err;
+
+	err = get_tree_bdev(fc, engram_fill_super);
+	if (err)
+		return err;
+
+	sb = fc->root->d_sb;
+	if (strcmp(ENGRAM_SB(sb)->vol_name, want) != 0) {
+		pr_err("engram: device already mounted with volume \"%s\"; cannot also mount \"%s\"\n",
+		       ENGRAM_SB(sb)->vol_name, want);
+		dput(fc->root);
+		fc->root = NULL;
+		deactivate_locked_super(sb);
+		return -EBUSY;
+	}
+	return 0;
 }
 
 enum { Opt_volume };
@@ -523,4 +546,4 @@ module_exit(engram_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("engram-fs team");
 MODULE_DESCRIPTION("Engram filesystem — APFS-like CoW filesystem with snapshots");
-MODULE_VERSION("14.4");
+MODULE_VERSION("15.1");

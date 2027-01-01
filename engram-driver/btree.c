@@ -14,12 +14,47 @@
 
 #include <linux/buffer_head.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
 #include "btree.h"
 #include "omap.h"
 #include "checksum.h"
 
 /* Maximum B-tree depth (prevents infinite loops on corrupt images) */
 #define MAX_BTREE_DEPTH 32
+
+/*
+ * Where a node's entries must end: a V2 node keeps its object trailer in
+ * [4064..4088), so an entry reaching into it is corrupt, not data.
+ */
+static inline size_t node_entries_end(const struct engram_btree_header *hdr)
+{
+	return hdr->has_trailer ? ENGRAM_BTREE_OFF_TRAILER : ENGRAM_FLETCHER64_OFFSET;
+}
+
+/*
+ * An omap-routed node must be the one the omap points at. Copy-on-write keeps
+ * the OID and moves the block, so an older generation of the same node passes
+ * every checksum; only the trailer says which write it came from. Mirrors the
+ * Rust read_node_omap (btree.rs StaleNode / MisdirectedNode). Nodes without a
+ * trailer (V1) and mappings without an xid predate identity and are accepted.
+ */
+static int verify_node_identity(const struct engram_btree_header *hdr,
+				u64 oid, u64 expected_xid, u64 phys)
+{
+	if (!hdr->has_trailer)
+		return 0;
+	if (expected_xid != 0 && hdr->xid != expected_xid) {
+		pr_err("engram: btree: stale node at block %llu for OID %llu (xid %llu, expected %llu)\n",
+		       phys, oid, hdr->xid, expected_xid);
+		return -EUCLEAN;
+	}
+	if (hdr->oid != oid) {
+		pr_err("engram: btree: misdirected node at block %llu (OID %llu, expected %llu)\n",
+		       phys, hdr->oid, oid);
+		return -EUCLEAN;
+	}
+	return 0;
+}
 
 /* ── Node reading ────────────────────────────────────────────────── */
 
@@ -57,6 +92,15 @@ int engram_btree_read_node(struct super_block *sb, u64 block_addr,
 		return -EINVAL;
 	}
 
+	/* Every entry takes at least 4 bytes: a larger count cannot be real
+	 * (Rust: "num_keys exceeds block capacity"). */
+	if (hdr->num_keys > (node_entries_end(hdr) - ENGRAM_BTREE_HEADER_SIZE) / 4) {
+		pr_err("engram: btree: num_keys %u exceeds capacity at block %llu\n",
+		       hdr->num_keys, block_addr);
+		brelse(bh);
+		return -EUCLEAN;
+	}
+
 	*bhp = bh;
 	return 0;
 }
@@ -92,20 +136,21 @@ static int leaf_search(const u8 *data, const struct engram_btree_header *hdr,
 		       const u8 **val_out, u16 *vlen_out)
 {
 	size_t pos = ENGRAM_BTREE_HEADER_SIZE;
+	size_t end = node_entries_end(hdr);
 	u32 i;
 
 	for (i = 0; i < hdr->num_keys; i++) {
 		u16 entry_klen, entry_vlen;
 
-		if (pos + 4 > ENGRAM_FLETCHER64_OFFSET)
-			return -EINVAL;
+		if (pos + 4 > end)
+			return -EUCLEAN;
 
 		entry_klen = engram_get_le16(data + pos);
 		entry_vlen = engram_get_le16(data + pos + 2);
 		pos += 4;
 
-		if (pos + entry_klen + entry_vlen > ENGRAM_FLETCHER64_OFFSET)
-			return -EINVAL;
+		if (pos + entry_klen + entry_vlen > end)
+			return -EUCLEAN;
 
 		if (keycmp(data + pos, entry_klen, key, klen) == 0) {
 			*val_out = data + pos + entry_klen;
@@ -137,10 +182,11 @@ static int internal_find_child(const u8 *data,
 	size_t pos = ENGRAM_BTREE_HEADER_SIZE;
 	u64 leftmost;
 	u64 prev_child;
+	size_t end = node_entries_end(hdr);
 	u32 i;
 
-	if (pos + 8 > ENGRAM_FLETCHER64_OFFSET)
-		return -EINVAL;
+	if (pos + 8 > end)
+		return -EUCLEAN;
 
 	/* Leftmost child */
 	leftmost = engram_get_le64(data + pos);
@@ -152,14 +198,14 @@ static int internal_find_child(const u8 *data,
 		u16 entry_klen;
 		int cmp;
 
-		if (pos + 2 > ENGRAM_FLETCHER64_OFFSET)
-			return -EINVAL;
+		if (pos + 2 > end)
+			return -EUCLEAN;
 
 		entry_klen = engram_get_le16(data + pos);
 		pos += 2;
 
-		if (pos + entry_klen + 8 > ENGRAM_FLETCHER64_OFFSET)
-			return -EINVAL;
+		if (pos + entry_klen + 8 > end)
+			return -EUCLEAN;
 
 		cmp = keycmp(key, klen, data + pos, entry_klen);
 		pos += entry_klen;
@@ -267,17 +313,23 @@ int engram_btree_search_omap(struct super_block *sb,
 		struct buffer_head *bh;
 		struct engram_btree_header hdr;
 		const u8 *data;
-		u64 phys;
+		u64 phys, xid;
 		int err;
 
 		/* Resolve OID → physical */
-		err = engram_omap_lookup(sb, omap, oid, &phys);
+		err = engram_omap_lookup_xid(sb, omap, oid, &phys, &xid);
 		if (err)
 			return err;
 
 		err = engram_btree_read_node(sb, phys, &bh, &hdr);
 		if (err)
 			return err;
+
+		err = verify_node_identity(&hdr, oid, xid, phys);
+		if (err) {
+			brelse(bh);
+			return err;
+		}
 
 		data = (const u8 *)bh->b_data;
 
@@ -380,9 +432,13 @@ static int btree_for_each_impl(struct super_block *sb,
 	struct btree_stack st = { .sp = 0, .cap = BTREE_STACK_INIT };
 	int err = 0;
 	/* A child-pointer cycle keeps the stack SHALLOW (pop A, push B, pop B,
-	 * push A ...) so the stack bound alone cannot terminate it. Cap total
-	 * node visits: 4M nodes = 16 GB of pure B-tree — beyond any sane tree. */
-	u32 visited = 0;
+	 * push A ...) and a DAG (every child pointing at the same next node)
+	 * multiplies visits per level, so the stack bound alone cannot end
+	 * either. A real tree cannot have more nodes than the container has
+	 * blocks: cap total visits there (and at 4M for huge containers), so a
+	 * crafted image costs at most one pass over the device, not hours. */
+	u64 visited = 0;
+	u64 visit_cap = min_t(u64, ENGRAM_SB(sb)->esb.block_count, 4u << 20);
 
 	if (tree->root == 0)
 		return 0;
@@ -398,18 +454,23 @@ static int btree_for_each_impl(struct super_block *sb,
 		struct buffer_head *bh;
 		struct engram_btree_header hdr;
 		const u8 *data;
-		u64 addr, phys;
+		u64 addr, phys, xid = 0;
 
 		addr = st.entries[--st.sp].addr;
 
-		if (++visited > (4u << 20)) {
+		/* A large or crafted tree is walked without sleeping when its
+		 * nodes are cached: yield so it cannot trip the soft-lockup
+		 * detector before the visit cap ends it. */
+		cond_resched();
+
+		if (++visited > visit_cap) {
 			pr_err("engram: btree: node visit cap exceeded — cycle in child pointers?\n");
 			err = -ELOOP;
 			goto out;
 		}
 
 		if (use_omap) {
-			err = engram_omap_lookup(sb, omap, addr, &phys);
+			err = engram_omap_lookup_xid(sb, omap, addr, &phys, &xid);
 			if (err)
 				goto out;
 		} else {
@@ -420,25 +481,41 @@ static int btree_for_each_impl(struct super_block *sb,
 		if (err)
 			goto out;
 
+		if (use_omap) {
+			err = verify_node_identity(&hdr, addr, xid, phys);
+			if (err) {
+				brelse(bh);
+				goto out;
+			}
+		}
+
 		data = (const u8 *)bh->b_data;
 
 		if (hdr.flags & ENGRAM_BTREE_FLAG_LEAF) {
 			/* Walk all entries in this leaf */
 			size_t pos = ENGRAM_BTREE_HEADER_SIZE;
+			size_t end = node_entries_end(&hdr);
 			u32 i;
 
 			for (i = 0; i < hdr.num_keys; i++) {
 				u16 entry_klen, entry_vlen;
 
-				if (pos + 4 > ENGRAM_FLETCHER64_OFFSET)
-					break;
+				/* A truncated entry is corruption: ending the walk
+				 * quietly would hand back a short listing as if
+				 * it were the whole one. */
+				if (pos + 4 > end ||
+				    pos + 4 + engram_get_le16(data + pos) +
+				    engram_get_le16(data + pos + 2) > end) {
+					pr_err("engram: btree: truncated leaf entry %u at block %llu\n",
+					       i, phys);
+					brelse(bh);
+					err = -EUCLEAN;
+					goto out;
+				}
 
 				entry_klen = engram_get_le16(data + pos);
 				entry_vlen = engram_get_le16(data + pos + 2);
 				pos += 4;
-
-				if (pos + entry_klen + entry_vlen > ENGRAM_FLETCHER64_OFFSET)
-					break;
 
 				err = func(data + pos, entry_klen,
 					   data + pos + entry_klen, entry_vlen,
@@ -465,12 +542,13 @@ static int btree_for_each_impl(struct super_block *sb,
 			 * mark where we start appending in the stack itself.
 			 */
 			size_t pos = ENGRAM_BTREE_HEADER_SIZE;
+			size_t end = node_entries_end(&hdr);
 			int save_sp = st.sp;
 			u32 i, nchildren;
 
-			if (pos + 8 > ENGRAM_FLETCHER64_OFFSET) {
+			if (pos + 8 > end) {
 				brelse(bh);
-				err = -EINVAL;
+				err = -EUCLEAN;
 				goto out;
 			}
 
@@ -485,14 +563,17 @@ static int btree_for_each_impl(struct super_block *sb,
 			for (i = 0; i < hdr.num_keys; i++) {
 				u16 entry_klen;
 
-				if (pos + 2 > ENGRAM_FLETCHER64_OFFSET)
-					break;
+				if (pos + 2 > end ||
+				    pos + 2 + engram_get_le16(data + pos) + 8 > end) {
+					pr_err("engram: btree: truncated internal entry %u at block %llu\n",
+					       i, phys);
+					brelse(bh);
+					err = -EUCLEAN;
+					goto out;
+				}
 
 				entry_klen = engram_get_le16(data + pos);
 				pos += 2;
-
-				if (pos + entry_klen + 8 > ENGRAM_FLETCHER64_OFFSET)
-					break;
 
 				pos += entry_klen;
 

@@ -17,6 +17,7 @@
 #include <linux/mpage.h>
 #include <linux/xattr.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include "engram.h"
 #include "engram_parse.h"
 #include "btree.h"
@@ -182,11 +183,20 @@ static int engram_load_overflow_extents(struct super_block *sb,
 			return -EINVAL;
 		}
 
-		for (i = 0; i < oh.count && loaded < total_count; i++) {
-			size_t off = ENGRAM_OVERFLOW_OFF_EXTENTS + i * ENGRAM_EXTENT_SIZE;
+		/* Rust refuses a block claiming more than fits (inode.rs
+		 * "extent count exceeds"); serving a prefix would read the
+		 * rest of the file as holes. */
+		if (oh.count > ENGRAM_EXTENTS_PER_OVERFLOW ||
+		    oh.count > total_count - loaded) {
+			pr_err("engram: overflow block %llu: bad extent count %u\n",
+			       addr, oh.count);
+			brelse(bh);
+			kvfree(extents);
+			return -EUCLEAN;
+		}
 
-			if (off + ENGRAM_EXTENT_SIZE > ENGRAM_FLETCHER64_OFFSET)
-				break;
+		for (i = 0; i < oh.count; i++) {
+			size_t off = ENGRAM_OVERFLOW_OFF_EXTENTS + i * ENGRAM_EXTENT_SIZE;
 
 			engram_parse_extent(data + off, &extents[loaded]);
 			loaded++;
@@ -196,8 +206,43 @@ static int engram_load_overflow_extents(struct super_block *sb,
 		brelse(bh);
 	}
 
+	if (loaded != total_count) {
+		pr_err("engram: overflow chain ended after %u of %u extents\n",
+		       loaded, total_count);
+		kvfree(extents);
+		return -EUCLEAN;
+	}
+
 	*out_extents = extents;
 	*out_count = loaded;
+	return 0;
+}
+
+/*
+ * Port of Rust validate_extents() (inode.rs): a file or symlink extent must
+ * neither wrap the address space nor run past the container. Directories keep
+ * an OID in extents[0].start, which is not a block address, and holes have no
+ * physical storage.
+ */
+static int engram_validate_extents(u8 type, const struct engram_extent *ext,
+				   u32 n, u64 total_blocks)
+{
+	u32 i;
+
+	if (type == ENGRAM_INODE_TYPE_DIR)
+		return 0;
+	for (i = 0; i < n; i++) {
+		u64 end;
+
+		if (ext[i].start == 0)
+			continue;
+		if (check_add_overflow(ext[i].start, ext[i].count, &end) ||
+		    end > total_blocks) {
+			pr_err("engram: extent %u out of range: start=%llu count=%llu total=%llu\n",
+			       i, ext[i].start, ext[i].count, total_blocks);
+			return -EUCLEAN;
+		}
+	}
 	return 0;
 }
 
@@ -250,8 +295,16 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 		goto fail;
 	}
 
+	/* The key is the ID: a record naming another inode is misfiled. */
+	if (disk_ino.id != ino) {
+		pr_err("engram: iget: record for inode %llu carries id %llu\n",
+		       ino, disk_ino.id);
+		err = -EUCLEAN;
+		goto fail;
+	}
+
 	/* Verify CRC32C for v4 inodes */
-	if (disk_ino.checksum_marker == ENGRAM_INODE_CHECKSUM_MARKER) {
+	if (disk_ino.has_crc) {
 		u32 computed_crc = engram_crc32c(val, 80);
 
 		if (computed_crc != disk_ino.inode_crc) {
@@ -275,8 +328,10 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 		int overflow = (raw_num & ENGRAM_EXTENT_OVERFLOW_FLAG) != 0;
 		u32 count = raw_num & ~ENGRAM_EXTENT_OVERFLOW_FLAG;
 
-		if (overflow && vlen >= ENGRAM_INO_HEADER_SIZE + 8) {
-			u64 overflow_start = engram_get_le64(val + ENGRAM_INO_HEADER_SIZE);
+		u32 xo = disk_ino.ext_offset;
+
+		if (overflow && vlen >= xo + 8) {
+			u64 overflow_start = engram_get_le64(val + xo);
 
 			err = engram_load_overflow_extents(sb, overflow_start,
 							   count,
@@ -285,7 +340,7 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 			if (err)
 				goto fail;
 		} else if (count > 0) {
-			u32 max_inline = (vlen - ENGRAM_INO_HEADER_SIZE) / ENGRAM_EXTENT_SIZE;
+			u32 max_inline = (vlen - xo) / ENGRAM_EXTENT_SIZE;
 			u32 i;
 
 			if (count > max_inline)
@@ -298,7 +353,7 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 				goto fail;
 			}
 			for (i = 0; i < count; i++)
-				engram_parse_extent(val + ENGRAM_INO_HEADER_SIZE +
+				engram_parse_extent(val + xo +
 						    i * ENGRAM_EXTENT_SIZE,
 						    &ei->extents[i]);
 			ei->num_extents = count;
@@ -307,6 +362,11 @@ struct inode *engram_iget(struct super_block *sb, u64 ino)
 			ei->num_extents = 0;
 		}
 	}
+
+	err = engram_validate_extents(disk_ino.inode_type, ei->extents,
+				      ei->num_extents, sbi->esb.block_count);
+	if (err)
+		goto fail;
 
 	/* Set VFS inode fields */
 	inode->i_ino = ino;
@@ -586,6 +646,12 @@ static const char *engram_get_link(struct dentry *dentry,
 	ei = ENGRAM_I(inode);
 	sb = inode->i_sb;
 
+	/* Rust reads a target through read_at (zstd, FEK): raw extent bytes
+	 * of a compressed or encrypted symlink are not its target. */
+	if (ei->engram_flags & (ENGRAM_INODE_FLAG_COMPRESSED |
+				ENGRAM_INODE_FLAG_ENCRYPTED))
+		return ERR_PTR(-EOPNOTSUPP);
+
 	/* Unsigned comparison: a negative i_size must not read as "small".
 	 * (engram_iget now rejects oversized sizes, but this is the last line
 	 * of defence before a kmalloc and a memcpy.) */
@@ -679,18 +745,39 @@ static struct dentry *engram_lookup(struct inode *dir, struct dentry *dentry,
 	/* Parse directory entry value (9 bytes: inode_id + type) */
 	if (vlen < ENGRAM_DIRENT_VAL_SIZE) {
 		kfree(val);
-		return ERR_PTR(-EINVAL);
+		pr_err("engram: lookup: dirent value of %u bytes (< %u)\n",
+		       vlen, ENGRAM_DIRENT_VAL_SIZE);
+		return ERR_PTR(-EUCLEAN);
 	}
 
 	{
 		struct engram_dirent_val de;
+		umode_t want;
 
 		engram_parse_dirent_val(val, vlen, &de);
 		kfree(val);
 
+		switch (de.entry_type) {
+		case ENGRAM_INODE_TYPE_FILE:    want = S_IFREG; break;
+		case ENGRAM_INODE_TYPE_DIR:     want = S_IFDIR; break;
+		case ENGRAM_INODE_TYPE_SYMLINK: want = S_IFLNK; break;
+		default:
+			pr_err("engram: lookup: dirent type %u\n", de.entry_type);
+			return ERR_PTR(-EUCLEAN);
+		}
+
 		child = engram_iget(dir->i_sb, de.inode_id);
 		if (IS_ERR(child))
 			return ERR_CAST(child);
+		/* The entry and the inode must agree on what the child is:
+		 * readdir reports the entry's type, the VFS acts on the
+		 * inode's. */
+		if ((child->i_mode & S_IFMT) != want) {
+			pr_err("engram: lookup: dirent type %u, inode %llu is mode %o\n",
+			       de.entry_type, de.inode_id, child->i_mode & S_IFMT);
+			iput(child);
+			return ERR_PTR(-EUCLEAN);
+		}
 	}
 
 	return d_splice_alias(child, dentry);
@@ -727,8 +814,14 @@ static int readdir_emit_entry(const u8 *key, u16 klen,
 	struct engram_dirent_val de;
 	unsigned int dtype;
 
-	if (vlen < ENGRAM_DIRENT_VAL_SIZE)
-		return 0; /* Skip malformed entries */
+	/* A short value is damage, not an entry to leave out: skipping it
+	 * would list a directory short with no error (the finding 4
+	 * pattern). */
+	if (vlen < ENGRAM_DIRENT_VAL_SIZE) {
+		pr_err("engram: readdir: dirent value of %u bytes (< %u)\n",
+		       vlen, ENGRAM_DIRENT_VAL_SIZE);
+		return -EUCLEAN;
+	}
 
 	/* Skip entries already emitted in previous readdir calls */
 	if (rctx->count < rctx->skip) {
@@ -745,9 +838,13 @@ static int readdir_emit_entry(const u8 *key, u16 klen,
 	case ENGRAM_INODE_TYPE_SYMLINK:
 		dtype = DT_LNK;
 		break;
-	default:
+	case ENGRAM_INODE_TYPE_FILE:
 		dtype = DT_REG;
 		break;
+	default:
+		/* Rust's InodeType has no other value. */
+		pr_err("engram: readdir: dirent type %u\n", de.entry_type);
+		return -EUCLEAN;
 	}
 
 	if (!dir_emit(rctx->ctx, (const char *)key, klen,
@@ -811,6 +908,10 @@ static ssize_t engram_xattr_lookup(struct inode *inode, const char *name,
 		return -ENODATA;
 	if (nlen == 0 || nlen > 255)
 		return -ENODATA;
+	/* engram.* is filesystem-internal (FEK id, compression table):
+	 * listxattr already hides it, a direct get must not serve it. */
+	if (strncmp(name, "engram.", 7) == 0)
+		return -ENODATA;
 
 	engram_omap_init(&vol_omap, sbi->vol_omap_root);
 	tree.root = ei->xattr_tree_root;
@@ -839,9 +940,7 @@ static int engram_xattr_get(const struct xattr_handler *handler,
 			    const char *name, void *buffer, size_t size)
 {
 	/* Catch-all handler (empty prefix): `name` is the full xattr name. */
-	ssize_t ret = engram_xattr_lookup(inode, name, buffer, size);
-
-	return ret < 0 ? (int)ret : (int)ret;
+	return (int)engram_xattr_lookup(inode, name, buffer, size);
 }
 
 static const struct xattr_handler engram_xattr_handler = {
