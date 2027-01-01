@@ -20,7 +20,10 @@ struct Mounted {
 
 fn svc_start() -> winfsp::Result<Mounted> {
     let mountpoint = env::args().nth(1).unwrap_or_else(|| "M:".to_string());
-    let mut host = FileSystemHost::new(fs::volume_params(), TrivialFs)?;
+    // Pin the guard-strategy type parameter (defaults to FineGuard) up front:
+    // otherwise `host.start()` below is ambiguous between the FineGuard and
+    // CoarseGuard inherent impls until the whole function's inference settles.
+    let mut host: FileSystemHost<TrivialFs> = FileSystemHost::new(fs::volume_params(), TrivialFs)?;
     host.mount(mountpoint)?;
     host.start()?;
     Ok(Mounted { host })
