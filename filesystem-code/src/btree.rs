@@ -1677,7 +1677,9 @@ impl BTree {
                     func(&node.keys[i], &node.values[i]);
                 }
             } else {
-                for child in &node.children {
+                // Reversed onto the LIFO stack, so the first child is
+                // visited first: a directory lists in key order (t-2153).
+                for child in node.children.iter().rev() {
                     stack.push((*child, depth + 1));
                 }
             }

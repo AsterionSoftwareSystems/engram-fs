@@ -807,7 +807,7 @@ Source: `directory.rs:1-48, 95-100, 119-130`.
 |---|---|
 | Node type | 3 (V2 nodes with trailer in current images; confirmed) |
 | Key | The entry name as raw bytes, UTF-8. No length prefix, no terminator, no hashing, no case folding, no Unicode normalization. Lookup is an exact byte match |
-| Order | Byte-lexicographic on disk (B-tree key order). `readdir` order is **not** specified: the Rust reader walks a multi-leaf directory last child first, so entries can be listed out of key order. Readers MUST NOT rely on listing order. |
+| Order | Byte-lexicographic on disk (B-tree key order). The Rust reader lists a directory in key order (t-2153; before that, its tolerant walk visited a multi-leaf directory last child first). A reader that resumes a listing by name (WinFsp) relies on key order. Other readers SHOULD NOT rely on listing order, because older Rust builds and the C driver make no such promise. |
 
 **Name rules.** Writers **MUST** reject names that:
 - are empty;
