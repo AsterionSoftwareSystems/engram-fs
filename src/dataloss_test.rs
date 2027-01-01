@@ -610,3 +610,107 @@ fn f4_recover_orphans_keeps_snapshot_data_behind_unreadable_chain() {
         rep.blocks_reclaimed, rep.unwalked, freed, data_blocks.len());
     assert_eq!(freed, 0, "recover_orphans freed {} blocks a live snapshot holds", freed);
 }
+
+// ── #5 ─────────────────────────────────────────────────────────────
+
+/// #5: the retained-checkpoint walk covered only the legacy-mirror volume, so
+/// another volume's blocks held only by the previous checkpoint were freed
+/// by repair and the rollback gate approved a checkpoint it never walked.
+#[test]
+fn f5_retained_generation_covers_every_volume() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("retain.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 8000).unwrap();
+    crate::fuse_fs::volume_create(img, "B", 0, 0, None).unwrap();
+
+    // c1: volume B writes X.
+    let x_id;
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "B", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        x_id = f.id;
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x5Au8; 20 * BLOCK_SIZE]).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "x", f.id, InodeType::File).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    }
+    // c2: root commits (legacy mirror now = root).
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"r").unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "r", f.id, InodeType::File).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    }
+    let c2_seq;
+    let x_blocks: Vec<crate::block::BlockAddress>;
+    // c3: a live session on B deletes X and commits with the RETAINING commit
+    // (what a mount does between intervals), then the process dies.
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        c2_seq = sb.checkpoint_seq;
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "B", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let xi = vol.get_inode_with_omap(&dev, &omap, x_id).unwrap();
+        x_blocks = xi.extents.iter().filter(|e| !e.is_hole())
+            .flat_map(|e| (0..e.count).map(move |i| e.start + i)).collect();
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "x").unwrap();
+        vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, x_id).unwrap();
+        vol.sync_record();
+        omap.flush(&dev, &mut alloc).unwrap();
+        sb.volume_root = vol.inode_tree_root();
+        sb.next_inode_id = vol.record.next_inode_id;
+        sb.omap_root = omap.root();
+        sb.next_oid = omap.next_oid();
+        vol.record.omap_root = omap.root();
+        vol.record.next_oid = omap.next_oid();
+        let mut container_omap = crate::fuse_fs::load_container_omap(&sb);
+        let mut catalog = crate::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.volume_catalog_root = catalog.root();
+        alloc.flush(&mut dev).unwrap();
+        crate::checkpoint::checkpoint_commit_retaining(&mut dev, &mut sb, &mut alloc).unwrap();
+        // crash: no release
+    }
+    assert!(!x_blocks.is_empty());
+
+    let (mut dev, mut sb, mut alloc) = open_tx(&path);
+    let prev = crate::checkpoint::previous_checkpoint(&dev, sb.checkpoint_seq).unwrap();
+    eprintln!("AUDIT prev seq={} (c2={})", prev.checkpoint_seq, c2_seq);
+    let held = x_blocks.iter().filter(|&&b| alloc.is_used(b).unwrap()).count();
+    eprintln!("AUDIT X blocks still allocated (retained for c2): {} of {}", held, x_blocks.len());
+
+    let r = crate::fsck::fsck(&mut dev, &alloc, &sb);
+    let orphans = r.findings.iter().filter(|f| f.message.contains("orphan")).count();
+    eprintln!("AUDIT fsck clean={} orphan findings={} retained_blocks={}",
+        r.is_clean(), orphans, r.retained_blocks);
+
+    let rep = crate::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb);
+    match &rep {
+        Ok(rr) => eprintln!("AUDIT repair: Ok orphans_freed={}", rr.orphans_freed),
+        Err(e) => eprintln!("AUDIT repair refused: {}", e),
+    }
+    let freed = x_blocks.iter().filter(|&&b| !alloc.is_used(b).unwrap()).count();
+    eprintln!("AUDIT X blocks freed by repair: {} of {}", freed, x_blocks.len());
+
+    // Rollback gate over c2, AFTER repair freed its blocks.
+    let c2 = crate::checkpoint::checkpoint_rollback(&mut dev, c2_seq);
+    if let Ok(c2) = c2 {
+        let (missing, unwalked) = crate::fsck::checkpoint_missing_blocks(&dev, &c2, &alloc);
+        let x_missing = x_blocks.iter().filter(|b| missing.contains(b)).count();
+        eprintln!("AUDIT rollback gate on c2: missing={} (of which X: {}) unwalked={:?}",
+            missing.len(), x_missing, unwalked);
+        assert!(freed == 0 || x_missing > 0 || !unwalked.is_empty(),
+            "rollback gate blesses c2 although {} of its blocks are free", freed);
+    } else {
+        eprintln!("AUDIT checkpoint_rollback(c2) failed: {:?}", c2.err());
+    }
+    assert_eq!(freed, 0, "repair freed {} blocks the retained generation holds", freed);
+}
