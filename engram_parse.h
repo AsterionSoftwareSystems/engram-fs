@@ -322,8 +322,9 @@ struct engram_keybag {
 
 /* ── CRC32C data block integrity ─────────────────────────────────────
  *
- * Data blocks may carry a CRC32C footer at offset 4092.
- * Only sampled blocks (based on integrity level) have this.
+ * Not a footer: Rust (8h+) keeps a CRC32C of each full 4096-byte stored
+ * block in the container's checksum tree (superblock @460). These two
+ * constants are historical and unused by the driver.
  */
 
 #define ENGRAM_CRC32C_SIZE          4

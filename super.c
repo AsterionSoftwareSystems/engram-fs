@@ -231,7 +231,9 @@ static int engram_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_type = ENGRAM_SUPER_MAGIC;
 	buf->f_bsize = ENGRAM_BLOCK_SIZE;
 	buf->f_blocks = esb->block_count;
-	buf->f_bfree = esb->block_count - esb->used_blocks;
+	/* used_blocks comes off disk: clamp rather than report ~2^64 free. */
+	buf->f_bfree = esb->used_blocks < esb->block_count ?
+		       esb->block_count - esb->used_blocks : 0;
 	buf->f_bavail = buf->f_bfree;
 	buf->f_files = esb->next_inode_id;
 	buf->f_ffree = 0; /* no fixed inode limit */
@@ -546,4 +548,4 @@ module_exit(engram_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("engram-fs team");
 MODULE_DESCRIPTION("Engram filesystem — APFS-like CoW filesystem with snapshots");
-MODULE_VERSION("14.4");
+MODULE_VERSION("15.1");
