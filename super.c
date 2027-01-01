@@ -247,7 +247,6 @@ static void engram_put_super(struct super_block *sb)
 	struct engram_sb_info *sbi = ENGRAM_SB(sb);
 
 	if (sbi) {
-		mutex_destroy(&sbi->fs_lock);
 		kfree(sbi);
 		sb->s_fs_info = NULL;
 	}
@@ -359,7 +358,6 @@ static int engram_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sbi)
 		return -ENOMEM;
 
-	mutex_init(&sbi->fs_lock);
 	sb->s_fs_info = sbi;
 	sb->s_op = &engram_sops;
 	sb->s_xattr = engram_xattr_handlers;
