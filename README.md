@@ -4,12 +4,28 @@ engram-fs is a copy-on-write filesystem with an APFS-like structure, written in 
 
 ## Status
 
-**Pre-1.0. Do not store data here that you cannot afford to lose.**
+**Pre-1.0. Do not store data here that you cannot afford to lose, and keep backups.**
 
-- An internal audit of the Rust core found several bugs that can lose data on rare paths. These include retrying a failed commit, `fsck --repair` on images with torn overflow chains, and a failed directory insert of a very long name removing sibling entries. Fixes are in progress. A public issues list is coming. Until the fixes land, keep backups and prefer short file names (255 bytes at most).
+An internal audit of the Rust core (January 2027) found the bugs below. They are open, and fixes are in progress. Each will get a GitHub issue. Most are on error or repair paths rather than the normal write path, but all of them can lose or damage data:
+
+- **Long file names can delete directory entries.** If creating or renaming an entry fails because the name is too long for one directory node, other entries in that directory can disappear. Their files survive, and `fsck --repair` moves them to `lost+found` without their names. This can be hit through a normal mount with names of about 1 KB. Until it is fixed, keep names to 255 bytes.
+- **Retrying a failed commit** (for example after an I/O error or a full disk during a checkpoint) can release blocks that the last durable checkpoint still uses. A later write may then overwrite a file's data.
+- **An error while the object map is flushed** can drop pending metadata mappings. Files written just before it can become unreachable.
+- **`fsck --repair` can free blocks still in use:** snapshot data when a file's extent chain is damaged. Orphan recovery can also free a live file whose extent chain cannot be read.
+- **The checkpoint-retention and rollback safety checks cover only the first volume.** On containers with several volumes, recovery and `checkpoint rollback` can free blocks that another volume still references.
+- **Truncate frees blocks before the steps that can still fail.** A failed truncate can leave the file pointing at freed blocks.
+- **Lesser issues:**
+  - copy-on-write of shared (cloned or snapshotted) blocks is not charged against the volume quota;
+  - a crash at one point in the commit sequence leaves an image that refuses read-write mounts until `fsck --repair` is run;
+  - `scrub` can report clean over metadata it could not read.
+
+Do not run the tools (`fsck`, `rescue`, `mount`) on images from untrusted sources. Hostile images are not yet handled safely.
+
+Other limits:
 - The kernel driver (`engram-driver/`) is **read-only**. It refuses encrypted volumes, does not read compressed files, does not verify data checksums and does not mount snapshots.
 - The on-disk format is version 8 (sub-version `8l`). It may still change before 1.0.
-- License: not yet chosen.
+
+**License:** the filesystem (`filesystem-code/`) is GPL-3.0-only; see [`LICENSE`](LICENSE). The kernel driver (`engram-driver/`) is GPL-2.0; see [`engram-driver/LICENSE`](engram-driver/LICENSE).
 
 ## Features
 
@@ -34,6 +50,7 @@ filesystem-code/    Rust crate: FUSE filesystem, engram-fs and engramctl binarie
   CONTRACT.md       invariants every change must keep
   DESIGN.md, CHANGELOG.md, ROADMAP.md, handoff notes (historical)
 engram-driver/      read-only Linux kernel module (C, GPL-2.0)
+LICENSE             GPL-3.0 text (filesystem-code/)
   tests/            userspace format test and mount test
 .github/workflows/  CI: Rust build and test, encryption matrix, FUSE stress, module build, format-test
 ```
