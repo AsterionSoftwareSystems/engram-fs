@@ -127,14 +127,23 @@ jobs:
       - name: Mount the trivial read-only volume and read hello.txt back
         shell: pwsh
         run: |
-          $proc = Start-Process -FilePath "target\debug\engram-winfsp.exe" -ArgumentList "M:" -PassThru
+          # -NoNewWindow + redirected stdout/stderr: Start-Process otherwise opens a
+          # separate window for the child, so a panic or early exit would be invisible
+          # in the Actions log (winfsp-rs's own memfs.yml sidesteps this entirely by
+          # launching from cmd with `start /b`, which keeps the console).
+          $proc = Start-Process -FilePath "target\debug\engram-winfsp.exe" -ArgumentList "M:" -PassThru -NoNewWindow -RedirectStandardOutput "mount-stdout.log" -RedirectStandardError "mount-stderr.log"
           try {
-            $deadline = (Get-Date).AddSeconds(30)
+            # winfsp-rs's own memfs.yml test step waits a full 45s before the mount
+            # point is expected to be usable on a fresh runner.
+            $deadline = (Get-Date).AddSeconds(60)
             while (-not (Test-Path "M:\hello.txt") -and (Get-Date) -lt $deadline) {
+              if ($proc.HasExited) {
+                throw "engram-winfsp.exe exited early with code $($proc.ExitCode)"
+              }
               Start-Sleep -Seconds 1
             }
             if (-not (Test-Path "M:\hello.txt")) {
-              throw "M:\hello.txt never appeared within 30s -- mount failed"
+              throw "M:\hello.txt never appeared within 60s -- mount failed"
             }
             $content = Get-Content -Raw "M:\hello.txt"
             $expected = "hello from engram-winfsp (t-2149 toolchain spike)`n"
@@ -146,4 +155,8 @@ jobs:
             if (-not $proc.HasExited) {
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             }
+            Write-Host "--- engram-winfsp.exe stdout ---"
+            Get-Content "mount-stdout.log" -ErrorAction SilentlyContinue
+            Write-Host "--- engram-winfsp.exe stderr ---"
+            Get-Content "mount-stderr.log" -ErrorAction SilentlyContinue
           }
