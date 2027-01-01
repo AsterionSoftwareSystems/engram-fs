@@ -1006,7 +1006,28 @@ impl Volume {
                         dev.read_block_stored(phys_addr, &mut stored)
                             .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
                         let computed = crate::checksum::crc32c(&stored);
-                        if computed != expected {
+                        // Images written before the ciphertext convention
+                        // (sub_version < 11) recorded the CRC of the
+                        // plaintext. Only --rebuild-checksums moves them on,
+                        // so without this an intact block of such an image
+                        // was EIO (t-2148 #11). Checked only after a
+                        // mismatch, against the plaintext as the old writers
+                        // saw it (device-decrypted, then per-file decrypted),
+                        // decrypted from the platter bytes just hashed rather
+                        // than from the cache, so rot still shows.
+                        let legacy_ok = computed != expected
+                            && (dev.is_encrypted() || file_fek.is_some()) && {
+                            let mut dev_plain = crate::block::zero_block();
+                            dev.read_block_decrypted_uncached(phys_addr, &mut dev_plain)
+                                .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
+                            let mut plain = dev_plain;
+                            if let Some(fek) = file_fek {
+                                crate::crypto::aes_xts_decrypt_block(fek, phys_addr, &mut plain);
+                            }
+                            crate::checksum::crc32c(&dev_plain) == expected
+                                || crate::checksum::crc32c(&plain) == expected
+                        };
+                        if computed != expected && !legacy_ok {
                             return Err(VolumeError::DataChecksumMismatch {
                                 addr: phys_addr, expected, computed,
                             });

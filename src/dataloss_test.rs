@@ -1167,3 +1167,98 @@ fn f9_rescue_never_writes_through_image_symlinks() {
     eprintln!("AUDIT files written OUTSIDE the output dir: {:?}", names);
     assert_eq!(escaped, 0, "rescue wrote {} file(s) outside its output directory", escaped);
 }
+
+// ── #11 ────────────────────────────────────────────────────────────
+// Jim's fs-d repro: an encrypted image whose recorded CRCs predate the
+// ciphertext convention (plaintext CRCs, sub_version < 11).
+mod f11 {
+    use crate::allocator::Allocator;
+    use crate::block::{BlockDevice, BLOCK_SIZE};
+    use crate::checkpoint::FIRST_DATA_BLOCK;
+    use crate::inode::InodeType;
+    use crate::volume::{Volume, VolumeError};
+    use tempfile::TempDir;
+
+    fn setup(total_blocks: u64) -> (TempDir, BlockDevice, Allocator) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.img");
+        let dev = BlockDevice::create(&path, total_blocks).unwrap();
+        let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, total_blocks, 0);
+        for _ in 0..(FIRST_DATA_BLOCK + 2) {
+            alloc.alloc().unwrap();
+        }
+        (dir, dev, alloc)
+    }
+
+    fn corrupt_platter_byte(dir: &TempDir, addr: u64) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().read(true).write(true)
+            .open(dir.path().join("test.img")).unwrap();
+        let off = addr * BLOCK_SIZE as u64;
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn data_blocks(inode: &crate::inode::Inode) -> Vec<u64> {
+        let mut v = Vec::new();
+        for e in &inode.extents {
+            if e.is_hole() { continue; }
+            for i in 0..e.count { v.push(e.start + i); }
+        }
+        v
+    }
+    #[test]
+    fn f11_legacy_plaintext_checksums_read_intact_data() {
+        let (_dir, mut dev, mut alloc) = setup(500);
+        dev.set_encryption_key(crate::crypto::Vek::generate(), FIRST_DATA_BLOCK);
+        let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+        vol.sampling_factor = 1;
+        let f = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+        let data: Vec<u8> = (0..BLOCK_SIZE * 2).map(|i| (i * 7) as u8).collect();
+        vol.write_file(&mut dev, &mut alloc, f.id, &data).unwrap();
+        dev.sync().unwrap();
+        let inode = vol.get_inode(&dev, f.id).unwrap();
+        for (i, b) in data_blocks(&inode).into_iter().enumerate() {
+            let plain = &data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+            alloc.record_checksum(b, crate::checksum::crc32c(plain)); // legacy convention
+        }
+        alloc.flush(&mut dev).unwrap();
+        let r = vol.read_at(&dev, &alloc, f.id, 0, data.len() as u64);
+        match r {
+            Ok(got) => assert_eq!(got, data),
+            Err(e) => panic!("intact legacy encrypted data refused: {}", e),
+        }
+    }
+
+    /// The legacy CRC still catches rot: same image, one byte flipped on
+    /// the platter, and the read must fail instead of returning garbage.
+    #[test]
+    fn f11_legacy_plaintext_checksums_still_detect_rot() {
+        let (dir, mut dev, mut alloc) = setup(500);
+        dev.set_encryption_key(crate::crypto::Vek::generate(), FIRST_DATA_BLOCK);
+        let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+        vol.sampling_factor = 1;
+        let f = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+        let data: Vec<u8> = (0..BLOCK_SIZE * 2).map(|i| (i * 7) as u8).collect();
+        vol.write_file(&mut dev, &mut alloc, f.id, &data).unwrap();
+        dev.sync().unwrap();
+        let inode = vol.get_inode(&dev, f.id).unwrap();
+        let blocks = data_blocks(&inode);
+        for (i, &b) in blocks.iter().enumerate() {
+            let plain = &data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+            alloc.record_checksum(b, crate::checksum::crc32c(plain));
+        }
+        alloc.flush(&mut dev).unwrap();
+        dev.sync().unwrap();
+        assert_eq!(vol.read_at(&dev, &alloc, f.id, 0, data.len() as u64).unwrap(), data);
+        corrupt_platter_byte(&dir, blocks[1]);
+        let r = vol.read_at(&dev, &alloc, f.id, 0, data.len() as u64);
+        assert!(matches!(r, Err(VolumeError::DataChecksumMismatch { addr, .. }) if addr == blocks[1]),
+            "rot on a legacy image was not caught: {:?}", r.map(|g| g == data));
+    }
+}
