@@ -4,8 +4,8 @@
 #
 # Usage: sudo bash tests/test_mount.sh
 
-ENGRAM_FS="/home/neindev8/Documentos/engram-fs/target/release/engram-fs"
-MODULE_DIR="/home/neindev8/Documentos/engram-driver"
+ENGRAM_FS="/home/neindev8/Documentos/engram-fs/filesystem-code/target/release/engram-fs"
+MODULE_DIR="/home/neindev8/Documentos/engram-fs/engram-driver"
 TEST_IMG="/tmp/engram-test-14.img"
 MNT="/tmp/engram-mnt-test"
 PASS=0

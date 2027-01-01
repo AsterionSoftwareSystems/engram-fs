@@ -54,7 +54,7 @@ test: sign
 	bash $(PWD)/tests/test_mount.sh
 
 # Userspace format verification test (Sprint 14.1)
-ENGRAM_FS ?= /home/neindev8/Documentos/engram-fs/target/release/engram-fs
+ENGRAM_FS ?= /home/neindev8/Documentos/engram-fs/filesystem-code/target/release/engram-fs
 TEST_IMG  := /tmp/engram-format-test.img
 
 format-test: tests/test_formats
