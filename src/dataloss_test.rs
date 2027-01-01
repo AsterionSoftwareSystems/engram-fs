@@ -413,3 +413,126 @@ mod h1 {
         assert_eq!(crate::fuse_fs::entry_name(OsStr::new(&n(1024, 'a'))), Err(libc::ENAMETOOLONG));
     }
 }
+
+// ── #3 ─────────────────────────────────────────────────────────────
+
+fn open_tx(path: &std::path::Path) -> (BlockDevice, Superblock, Allocator) {
+    let (dev, alloc, sb) = open(path);
+    let mut alloc = alloc;
+    alloc.set_transaction_id(sb.checkpoint_seq + 1);
+    (dev, sb, alloc)
+}
+
+fn overflow_of(dev: &BlockDevice, root: crate::block::BlockAddress, omap: &crate::omap::ObjectMap, id: u64)
+    -> Option<crate::block::BlockAddress>
+{
+    let tree = crate::btree::BTree::with_root_versioned(root);
+    let mut nodes = Vec::new();
+    let mut found = None;
+    tree.walk_all_with_omap(dev, omap, &mut nodes, |k, v| {
+        if k.len() >= 8 && u64::from_le_bytes(k[..8].try_into().unwrap()) == id {
+            if let Ok((_, ov)) = crate::inode::Inode::from_bytes_ext(v) { found = ov; }
+        }
+        Ok(())
+    }).unwrap();
+    found
+}
+
+/// #3: a snapshot-only file whose overflow chain is torn: fsck recorded
+/// nothing, its data read as orphans, and fsck --repair freed it.
+#[test]
+fn f3_snapshot_overflow_walk_failure_blocks_repair() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapov.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 20000).unwrap();
+
+    // 1. A fragmented file (> MAX_INLINE_EXTENTS extents → overflow chain).
+    let file_id;
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        file_id = f.id;
+        for i in 0..300u64 {
+            vol.write_at_with_omap(&dev, &mut alloc, &mut omap, f.id,
+                i * 2 * BLOCK_SIZE as u64, &vec![(i % 251) as u8 + 1; BLOCK_SIZE]).unwrap();
+        }
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "big", f.id, InodeType::File).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+    }
+
+    // 2. Snapshot it (same sequence as main.rs run_snapshot_create).
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (vrec, omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut catalog = crate::snapshot::SnapshotCatalog::new();
+        let mut container_omap = crate::fuse_fs::load_container_omap(&sb);
+        crate::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb, &mut catalog,
+            &mut container_omap, "s1", vrec.volume_id).unwrap();
+        container_omap.flush(&dev, &mut alloc).unwrap();
+        sb.container_omap_root = container_omap.root();
+        sb.container_omap_next_oid = container_omap.next_oid();
+        sb.snapshot_catalog_root = catalog.root();
+        alloc.flush(&mut dev).unwrap();
+        crate::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+
+    // 3. Delete the file from the live volume: only the snapshot holds it now.
+    let (ov_head, data_blocks) = {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let ov = overflow_of(&dev, record.inode_tree_root, &omap, file_id)
+            .expect("fixture: file must have an overflow chain");
+        let (_chain, exts) = crate::inode::collect_overflow_blocks(&dev, ov, crate::block::KEY_VOLUME_DEFAULT).unwrap();
+        let data: Vec<crate::block::BlockAddress> = exts.iter().filter(|e| !e.is_hole())
+            .flat_map(|e| (0..e.count).map(move |i| e.start + i)).collect();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "big").unwrap();
+        vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, file_id).unwrap();
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        // One more commit so the retained generation is post-delete.
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        (ov, data)
+    };
+    assert!(data_blocks.len() >= 300);
+
+    {
+        let (mut dev, sb, alloc) = open_tx(&path);
+        let r = crate::fsck::fsck(&mut dev, &alloc, &sb);
+        let nonrc = r.findings.iter().filter(|f| matches!(f.severity, crate::fsck::Severity::Error | crate::fsck::Severity::Critical) && f.category != "refcount").count();
+        eprintln!("AUDIT pre-damage: clean={} refcount_mismatches={} other errors={}", r.is_clean(), r.refcount_mismatches, nonrc);
+        assert_eq!(nonrc, 0, "fixture: unexpected non-refcount errors:\n{}", r);
+        for &b in &data_blocks { assert!(alloc.is_used(b).unwrap()); }
+    }
+
+    // 4. One bit of damage in the snapshot-only overflow chain block.
+    {
+        let dev = BlockDevice::open(&path).unwrap();
+        let mut buf = zero_block();
+        dev.read_block_raw(ov_head, &mut buf).unwrap();
+        buf[100] ^= 0x01;
+        dev.write_block(ov_head, &buf).unwrap();
+        dev.sync().unwrap();
+    }
+
+    let (mut dev, mut sb, mut alloc) = open_tx(&path);
+    let r = crate::fsck::fsck(&mut dev, &alloc, &sb);
+    let snap_errs = r.findings.iter().filter(|f| f.category == "snapshot"
+        && matches!(f.severity, crate::fsck::Severity::Error | crate::fsck::Severity::Critical)).count();
+    let orphans = r.findings.iter().filter(|f| f.message.contains("orphan")).count();
+    eprintln!("AUDIT fsck: snapshot errors={} orphan findings={} reachable_incomplete={}",
+        snap_errs, orphans, r.reachable_incomplete);
+
+    let rep = crate::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb);
+    match &rep {
+        Ok(rr) => eprintln!("AUDIT repair: Ok, orphans_freed={} post_clean={}",
+            rr.orphans_freed, rr.post_repair_clean),
+        Err(e) => eprintln!("AUDIT repair refused: {}", e),
+    }
+    let freed = data_blocks.iter().filter(|&&b| !alloc.is_used(b).unwrap()).count();
+    eprintln!("AUDIT snapshot-held data blocks now FREE: {} of {}", freed, data_blocks.len());
+    assert_eq!(freed, 0, "fsck --repair freed {} data blocks a live snapshot holds", freed);
+}

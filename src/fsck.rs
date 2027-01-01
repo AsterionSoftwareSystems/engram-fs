@@ -2433,6 +2433,9 @@ fn check_snapshot_catalog(
             let mut snap_overflow: Vec<BlockAddress> = Vec::new();
             let mut snap_data_addrs: Vec<BlockAddress> = Vec::new();
             let mut snap_inode_nodes: Vec<BlockAddress> = Vec::new();
+            // Records the walk reached but could not parse: their blocks are
+            // held by the snapshot and cannot be counted (t-2148 #3).
+            let mut snap_bad_inodes: u64 = 0;
 
             // Reported, not discarded. Everything this walk reaches is a block
             // a live snapshot holds, and a walk that fails silently does not
@@ -2466,6 +2469,8 @@ fn check_snapshot_catalog(
                     if let Some(addr) = ov_addr {
                         if addr != 0 { snap_overflow.push(addr); }
                     }
+                } else {
+                    snap_bad_inodes += 1;
                 }
                 Ok(())
             });
@@ -2474,6 +2479,12 @@ fn check_snapshot_catalog(
                 report.add(snap_sev, snap_cat, format!(
                     "snapshot '{}' inode tree walk failed, so the blocks it holds \
                      cannot be counted: {}", rec.name, e));
+            }
+            if snap_bad_inodes > 0 {
+                if parent_key_unknown { any_unverified = true; }
+                report.add(snap_sev, snap_cat, format!(
+                    "snapshot '{}': {} inode record(s) could not be parsed, so the \
+                     blocks they hold cannot be counted", rec.name, snap_bad_inodes));
             }
 
             // Track snapshot inode tree nodes in computed_refs
@@ -2518,7 +2529,17 @@ fn check_snapshot_catalog(
             }
 
             for ov_addr in snap_overflow {
-                if let Ok((chain_blocks, extents)) = collect_overflow_blocks(dev, ov_addr, snap_key) {
+                // Reported like the sibling walks: a chain that cannot be read
+                // holds data nobody else counts, and silence here let repair
+                // free a snapshot's file as orphans (t-2148 #3).
+                let walked = collect_overflow_blocks(dev, ov_addr, snap_key);
+                if let Err(e) = &walked {
+                    if parent_key_unknown { any_unverified = true; }
+                    report.add(snap_sev, snap_cat, format!(
+                        "snapshot '{}' overflow chain at {} could not be read, so \
+                         the blocks it holds cannot be counted: {}", rec.name, ov_addr, e));
+                }
+                if let Ok((chain_blocks, extents)) = walked {
                     for addr in chain_blocks {
                         reachable.insert(addr);
                         *computed_refs.entry(addr).or_insert(0) += 1;
@@ -3520,7 +3541,10 @@ pub fn fsck_repair(
         .filter(|f| matches!(f.category,
             "snapshot" | "container_omap" | "volume_catalog" | "omap"
             | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
-            | "unverified" | "cross_volume" | "retained"))
+            | "unverified" | "cross_volume" | "retained"
+            // A live inode, overflow chain, directory or xattr tree that could
+            // not be read leaves the blocks behind it unwalked too (#3).
+            | "overflow" | "inode" | "directory" | "xattr"))
         .map(|f| f.category)
         .collect();
     if !incomplete.is_empty() {
