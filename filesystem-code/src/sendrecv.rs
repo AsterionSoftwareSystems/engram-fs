@@ -1186,10 +1186,10 @@ pub fn receive_incremental<R: Read>(
                     // release_file_blocks unref the dir's B-tree root OID as
                     // if it were a data block address — freeing live metadata.
                     let _ = vol.remove_dir_entry_with_omap(dev, alloc, omap, parent_id, &name);
-                    if !inode.is_dir() {
-                        let _ = release_file_blocks(alloc, vol, &inode);
-                    }
-                    let _ = vol.delete_inode_with_omap(dev, alloc, omap, inode_id);
+                    // Inode first, blocks after: a failed delete must not
+                    // leave an inode naming rc-0 blocks (t-2148, Jim's
+                    // residual on PR #7).
+                    let _ = crate::clone::delete_then_release(dev, alloc, vol, omap, &inode);
                     report.inodes_deleted += 1;
                 }
             }

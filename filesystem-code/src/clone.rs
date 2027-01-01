@@ -346,9 +346,10 @@ pub fn clone_range_with_omap(
                 vol.update_inode_with_omap(dev, alloc, omap, &dest_inode)?;
                 // Unref the replaced dest block only now that the stored
                 // inode no longer points at it (t-2148 #6b).
+                // Through the volume, so a block that reaches rc 0 leaves
+                // its used_blocks too (t-2148 #7: unref_block drifted it).
                 if let Some(old_dest_addr) = old_dest_addr {
-                    alloc.unref_block(old_dest_addr)
-                        .map_err(|e| CloneError::Volume(VolumeError::Format(format!("unref dest block: {}", e))))?;
+                    vol.release_block(alloc, old_dest_addr)?;
                 }
             }
         }
@@ -763,3 +764,31 @@ pub fn release_file_blocks(
 #[cfg(test)]
 #[path = "clone_test.rs"]
 mod tests;
+
+/// Why `delete_then_release` failed: the inode delete (nothing released yet)
+/// or the release after it (the inode is already gone).
+pub(crate) enum DeleteError {
+    Delete(crate::volume::VolumeError),
+    Release(String),
+}
+
+/// Remove the last link's inode, then release its data blocks.
+///
+/// In that order on purpose (t-2148, Jim's unlink residual): releasing first
+/// and then failing the delete (ENOSPC on the B-tree delete) left a stored
+/// inode whose extents named blocks with refcount 0, which a later sweep could
+/// release again after another file had reused them. If the delete fails now,
+/// nothing was released and the inode is intact.
+pub(crate) fn delete_then_release(
+    dev: &crate::block::BlockDevice,
+    alloc: &mut crate::allocator::Allocator,
+    vol: &mut crate::volume::Volume,
+    omap: &mut crate::omap::ObjectMap,
+    inode: &crate::inode::Inode,
+) -> Result<(), DeleteError> {
+    vol.delete_inode_with_omap(dev, alloc, omap, inode.id).map_err(DeleteError::Delete)?;
+    if !inode.is_dir() {
+        release_file_blocks(alloc, vol, inode).map_err(|e| DeleteError::Release(e.to_string()))?;
+    }
+    Ok(())
+}

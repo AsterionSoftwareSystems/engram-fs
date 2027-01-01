@@ -34,10 +34,11 @@ use log::{debug, error, info, warn};
 use crate::allocator::Allocator;
 use crate::block::{BlockAddress, BlockDevice, BLOCK_SIZE};
 use crate::checkpoint;
-use crate::clone::{clone_blocks_to_existing_with_omap, clone_range_with_omap, release_file_blocks};
+use crate::clone::{clone_blocks_to_existing_with_omap, clone_range_with_omap};
 use crate::inode::{Inode, InodeId, InodeType};
 use crate::integrity::IntegrityState;
 use crate::omap::ObjectMap;
+pub(crate) use crate::clone::{delete_then_release, DeleteError};
 use crate::snapshot::{SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_delete_keyed, snapshot_open};
 use crate::superblock::Superblock;
 use crate::volume::{Volume, VolumeCatalog, VolumeError, VolumeRecord};
@@ -1113,6 +1114,7 @@ impl EngramFs {
 
 // ── Filesystem trait implementation (read-only) ─────────────────────
 
+
 /// Longest directory entry name, in bytes: what statfs advertises (namelen).
 pub const MAX_NAME_LEN: usize = 255;
 
@@ -1732,18 +1734,13 @@ impl Filesystem for EngramFs {
             let mut st = self.write_state();
             let FsState { ref mut dev, ref mut alloc, ref mut vol, ref mut omap, .. } = *st;
             match vol.get_inode_with_omap(dev, omap, ino) {
-                Ok(inode) => {
-                    if !inode.is_dir() {
-                        if let Err(e) = release_file_blocks(alloc, vol, &inode) {
-                            warn!("release: freeing unlinked ino={} failed: {}", ino, e);
-                        }
-                    }
-                    if let Err(e) = vol.delete_inode_with_omap(dev, alloc, omap, ino) {
-                        warn!("release: deleting unlinked ino={} failed: {}", ino, e);
-                    } else {
-                        debug!("release: deleted unlinked ino={} (last handle closed)", ino);
-                    }
-                }
+                Ok(inode) => match delete_then_release(dev, alloc, vol, omap, &inode) {
+                    Err(DeleteError::Delete(e)) =>
+                        warn!("release: deleting unlinked ino={} failed: {}", ino, e),
+                    Err(DeleteError::Release(e)) =>
+                        warn!("release: freeing unlinked ino={} failed: {}", ino, e),
+                    Ok(()) => debug!("release: deleted unlinked ino={} (last handle closed)", ino),
+                },
                 Err(e) => warn!("release: unlinked ino={} vanished: {}", ino, e),
             }
             st.inode_cache.invalidate(ino);
@@ -1879,18 +1876,19 @@ impl Filesystem for EngramFs {
                         }
                         debug!("unlink: ino={} still open, deletion deferred", inode.id);
                     } else {
-                        // Last link removed: release data blocks and delete inode.
-                        if !inode.is_dir() {
-                            if let Err(e) = release_file_blocks(alloc, vol, &inode) {
+                        // Last link removed: delete the inode, then release its blocks.
+                        match delete_then_release(dev, alloc, vol, omap, &inode) {
+                            Err(DeleteError::Delete(e)) => {
+                                warn!("unlink: delete inode {} failed: {}", entry.inode_id, e);
+                                reply.error(vol_err_to_errno(&e));
+                                return;
+                            }
+                            Err(DeleteError::Release(e)) => {
                                 warn!("unlink: release blocks for ino={} failed: {}", inode.id, e);
                                 reply.error(libc::EIO);
                                 return;
                             }
-                        }
-                        if let Err(e) = vol.delete_inode_with_omap(dev, alloc, omap, entry.inode_id) {
-                            warn!("unlink: delete inode {} failed: {}", entry.inode_id, e);
-                            reply.error(vol_err_to_errno(&e));
-                            return;
+                            Ok(()) => {}
                         }
                     }
                 } else {
@@ -2092,10 +2090,7 @@ impl Filesystem for EngramFs {
                     old_inode.link_count = old_inode.link_count.saturating_sub(1);
                     old_inode.changed = crate::inode::now_ns();
                     if old_inode.link_count == 0 {
-                        if !old_inode.is_dir() {
-                            let _ = release_file_blocks(alloc, vol, &old_inode);
-                        }
-                        let _ = vol.delete_inode_with_omap(dev, alloc, omap, existing.inode_id);
+                        let _ = delete_then_release(dev, alloc, vol, omap, &old_inode);
                     } else {
                         let _ = vol.update_inode_with_omap(dev, alloc, omap, &old_inode);
                     }

@@ -850,6 +850,24 @@ impl Volume {
         Ok(new_rc)
     }
 
+    /// Before a deferred-release CoW of `addr` (the truncate tail): whether
+    /// it will relocate, with the quota checked for the new block if so.
+    ///
+    /// The rule is `cow_write_deferred`'s: only a sole owner's block allocated
+    /// in this transaction is rewritten in place. On relocation the new block
+    /// is this volume's (+1, charged by the caller once the CoW succeeded) and
+    /// the old one goes back through `release_block` (-1 only if it reaches
+    /// rc 0). So a shared tail nets +1 and a committed sole-owner tail nets 0
+    /// (t-2148 #7; before, the first was 0 and the second -1).
+    fn charge_deferred_cow(&self, alloc: &Allocator, addr: BlockAddress) -> Result<bool, VolumeError> {
+        let rc = alloc.refcount(addr).map_err(|e| VolumeError::Cow(CowError::from(e)))?;
+        let relocates = !(rc == 1 && alloc.is_txn_block(addr));
+        if relocates {
+            self.check_quota(1)?;
+        }
+        Ok(relocates)
+    }
+
     /// Check if allocating `count` blocks would exceed the quota.
     fn check_quota(&self, count: u64) -> Result<(), VolumeError> {
         if self.record.quota_blocks == 0 {
@@ -1006,7 +1024,28 @@ impl Volume {
                         dev.read_block_stored(phys_addr, &mut stored)
                             .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
                         let computed = crate::checksum::crc32c(&stored);
-                        if computed != expected {
+                        // Images written before the ciphertext convention
+                        // (sub_version < 11) recorded the CRC of the
+                        // plaintext. Only --rebuild-checksums moves them on,
+                        // so without this an intact block of such an image
+                        // was EIO (t-2148 #11). Checked only after a
+                        // mismatch, against the plaintext as the old writers
+                        // saw it (device-decrypted, then per-file decrypted),
+                        // decrypted from the platter bytes just hashed rather
+                        // than from the cache, so rot still shows.
+                        let legacy_ok = computed != expected
+                            && (dev.is_encrypted() || file_fek.is_some()) && {
+                            let mut dev_plain = crate::block::zero_block();
+                            dev.read_block_decrypted_uncached(phys_addr, &mut dev_plain)
+                                .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
+                            let mut plain = dev_plain;
+                            if let Some(fek) = file_fek {
+                                crate::crypto::aes_xts_decrypt_block(fek, phys_addr, &mut plain);
+                            }
+                            crate::checksum::crc32c(&dev_plain) == expected
+                                || crate::checksum::crc32c(&plain) == expected
+                        };
+                        if computed != expected && !legacy_ok {
                             return Err(VolumeError::DataChecksumMismatch {
                                 addr: phys_addr, expected, computed,
                             });
@@ -1425,6 +1464,13 @@ impl Volume {
                     holes_filled += 1;
                 } else {
                     let old_addr = run_start + i;
+                    // A block someone else still holds (a clone, a snapshot)
+                    // stays allocated after this CoW, so the relocation is a
+                    // new block for this volume and counts against its quota
+                    // like a filled hole (t-2148 #7). A sole owner's block is
+                    // released by the CoW: no net change.
+                    let shared = alloc.refcount(old_addr)
+                        .map_err(|e| VolumeError::Cow(CowError::from(e)))? > 1;
                     // Encrypted files need the encryption-aware CoW: the tweak
                     // is the block address, and re-encrypting with old_addr
                     // before a CoW relocation stored ciphertext that decrypts
@@ -1443,6 +1489,9 @@ impl Volume {
                     // Only record if address actually changed (rc>1 CoW).
                     if new_addr != old_addr {
                         replacements.push((logical, new_addr));
+                        if shared {
+                            holes_filled += 1;
+                        }
                     }
                 }
 
@@ -1602,9 +1651,13 @@ impl Volume {
                     let last_logical = needed_logical - 1;
                     // If the last block is a hole, no zeroing needed.
                     if let Some(old_addr) = inode.resolve_block(last_logical) {
+                        self.charge_deferred_cow(alloc, old_addr)?;
                         let (new_addr, old) = cow::cow_modify_deferred(dev, alloc, old_addr, |block| {
                             block[tail_off..].fill(0);
                         }, self.sampling_factor, self.key)?;
+                        if old.is_some() {
+                            self.record.used_blocks += 1;
+                        }
                         to_release.extend(old);
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
@@ -2335,6 +2388,7 @@ impl Volume {
                         // must happen on plaintext, re-encrypted with the
                         // destination address as tweak.
                         let fek = self.resolve_fek_with_omap(dev, omap, &inode);
+                        self.charge_deferred_cow(alloc, old_addr)?;
                         let zero_tail = |block: &mut crate::block::Block| {
                             block[tail_off..].fill(0);
                         };
@@ -2344,6 +2398,9 @@ impl Volume {
                             None => cow::cow_modify_deferred(
                                 dev, alloc, old_addr, zero_tail, self.sampling_factor, self.key)?,
                         };
+                        if old.is_some() {
+                            self.record.used_blocks += 1;
+                        }
                         to_release.extend(old);
                         inode.replace_block(last_logical, new_addr)
                             .map_err(VolumeError::Format)?;
@@ -2671,13 +2728,16 @@ pub fn move_file_cross_volume(
 
     // ── Remove from source (Phase 2: safe — file already in dest) ──
 
-    // 11. Release source file blocks.
-    crate::clone::release_file_blocks(alloc, src_vol, &src_inode)
-        .map_err(|e| MoveError::Volume(VolumeError::Format(format!("{}", e))))?;
-
-    // 12. Remove source dir entry and delete source inode.
+    // 11. Remove the source dir entry, then delete the source inode and
+    // only then release its blocks. Releasing first (as before) left a
+    // failed step with a source inode, linked or orphaned, naming rc-0
+    // blocks (t-2148, Jim's residual on PR #7).
     src_vol.remove_dir_entry_with_omap(dev, alloc, src_omap, src_parent, src_name)?;
-    src_vol.delete_inode_with_omap(dev, alloc, src_omap, src_inode.id)?;
+    crate::clone::delete_then_release(dev, alloc, src_vol, src_omap, &src_inode)
+        .map_err(|e| match e {
+            crate::clone::DeleteError::Delete(e) => MoveError::Volume(e),
+            crate::clone::DeleteError::Release(e) => MoveError::Volume(VolumeError::Format(e)),
+        })?;
 
     Ok(dst_inode.id)
 }

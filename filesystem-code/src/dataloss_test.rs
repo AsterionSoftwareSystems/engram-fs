@@ -1009,7 +1009,7 @@ fn f6b_cross_volume_move_enospc_never_leaves_rc0_blocks() {
             crate::fuse_fs::volume_create(p.to_str().unwrap(), "B", 0, 0, None).unwrap();
             vec![committed_file(p, "mv.bin", 6, 4)]
         },
-        |dev, alloc, sb, ids| {
+        |dev, alloc, sb, _ids| {
             let (mut sv, mut so) = root_vol(dev, sb);
             let (brec, mut bo) = crate::fuse_fs::load_volume(dev, sb, "B", false).unwrap();
             let mut bv = Volume::open_versioned(brec, sb.sampling_factor);
@@ -1024,6 +1024,30 @@ fn f6b_cross_volume_move_enospc_never_leaves_rc0_blocks() {
             linked.filter(|e| e.inode_id == id).and_then(|_| vol.get_inode_with_omap(dev, omap, id).ok())
         });
     report_6b("move_file_cross_volume", f, &bad);
+}
+
+/// Jim's residual on PR #7: the cross-volume move released the source's
+/// blocks before removing its entry and deleting its inode. Unlike the 6b
+/// guard above, this checks every surviving source inode, linked or not: an
+/// orphan naming rc-0 blocks is released again by the next orphan sweep.
+#[test]
+fn move_failure_never_leaves_a_source_inode_at_rc0_blocks() {
+    let (f, bad) = fault_sweep("mvo",
+        |p| {
+            crate::fuse_fs::volume_create(p.to_str().unwrap(), "B", 0, 0, None).unwrap();
+            vec![committed_file(p, "mv.bin", 6, 4)]
+        },
+        |dev, alloc, sb, _ids| {
+            let (mut sv, mut so) = root_vol(dev, sb);
+            let (brec, mut bo) = crate::fuse_fs::load_volume(dev, sb, "B", false).unwrap();
+            let mut bv = Volume::open_versioned(brec, sb.sampling_factor);
+            let r = crate::volume::move_file_cross_volume(dev, alloc, &mut sv, &mut so, &mut bv, &mut bo,
+                ROOT_INODE, "mv.bin", ROOT_INODE, "mv.bin")
+                .map(|_| ()).map_err(|e| e.to_string());
+            (r, sv, so)
+        },
+        inode_of);
+    report_6b("move_file_cross_volume (any source inode)", f, &bad);
 }
 
 /// #6 ordering: truncate a committed file with k free blocks, every k. Its
@@ -1115,5 +1139,287 @@ mod f8 {
             let _ = dir;
         });
         assert!(done, "Allocator::load (mount path) with a DAG refcount tree did not finish in 20s");
+    }
+}
+
+// ── #9 ─────────────────────────────────────────────────────────────
+
+/// #9: rescue wrote orphans through a `lost+found` symlink the image planted,
+/// outside its output directory.
+#[test]
+fn f9_rescue_never_writes_through_image_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let outside = dir.path().join("OUTSIDE");
+    std::fs::create_dir_all(&outside).unwrap();
+    let path = dir.path().join("evil.img");
+    let img = path.to_str().unwrap();
+    crate::fuse_fs::mkfs(img, 4000).unwrap();
+    {
+        let (mut dev, mut sb, mut alloc) = open_tx(&path);
+        let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+        let l = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::Symlink).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, l.id,
+            outside.to_str().unwrap().as_bytes()).unwrap();
+        vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE,
+            "lost+found", l.id, InodeType::Symlink).unwrap();
+        // One unlinked inode. Rescue walks a HashMap, so the symlink comes
+        // before the orphan in about half of the runs; without the fix each
+        // such run writes the orphan outside. 40 runs: a miss is 2^-40
+        // (it was 8 orphans x 10 runs, about 31% misses; Jim, PR #7).
+        for _ in 0..1 {
+            let o = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+            vol.write_file_with_omap(&dev, &mut alloc, &mut omap, o.id, b"PWNED\n").unwrap();
+        }
+        crate::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap).unwrap();
+        // Destroy the ring (the rescue precondition).
+        let zero = zero_block();
+        for slot in 0..crate::checkpoint::CHECKPOINT_AREA_BLOCKS {
+            dev.write_block(slot, &zero).unwrap();
+        }
+        dev.sync().unwrap();
+    }
+    let mut escaped = 0;
+    for attempt in 0..40 {
+        let out = dir.path().join(format!("out{}", attempt));
+        let rep = crate::rescue::rescue(&path, &out, &crate::rescue::RescueOptions::default());
+        if attempt == 0 { eprintln!("AUDIT rescue result: {:?}", rep.as_ref().map(|r| r.files_written));
+            eprintln!("AUDIT manifest:\n{}", std::fs::read_to_string(out.join("MANIFEST.tsv")).unwrap_or_default()); }
+        escaped = std::fs::read_dir(&outside).unwrap().count();
+        if escaped > 0 { break; }
+    }
+    let names: Vec<_> = std::fs::read_dir(&outside).unwrap()
+        .map(|e| e.unwrap().file_name()).collect();
+    eprintln!("AUDIT files written OUTSIDE the output dir: {:?}", names);
+    assert_eq!(escaped, 0, "rescue wrote {} file(s) outside its output directory", escaped);
+}
+
+// ── #11 ────────────────────────────────────────────────────────────
+// Jim's fs-d repro: an encrypted image whose recorded CRCs predate the
+// ciphertext convention (plaintext CRCs, sub_version < 11).
+mod f11 {
+    use crate::allocator::Allocator;
+    use crate::block::{BlockDevice, BLOCK_SIZE};
+    use crate::checkpoint::FIRST_DATA_BLOCK;
+    use crate::inode::InodeType;
+    use crate::volume::{Volume, VolumeError};
+    use tempfile::TempDir;
+
+    pub(super) fn setup(total_blocks: u64) -> (TempDir, BlockDevice, Allocator) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.img");
+        let dev = BlockDevice::create(&path, total_blocks).unwrap();
+        let mut alloc = Allocator::new(FIRST_DATA_BLOCK, FIRST_DATA_BLOCK + 1, total_blocks, 0);
+        for _ in 0..(FIRST_DATA_BLOCK + 2) {
+            alloc.alloc().unwrap();
+        }
+        (dir, dev, alloc)
+    }
+
+    fn corrupt_platter_byte(dir: &TempDir, addr: u64) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().read(true).write(true)
+            .open(dir.path().join("test.img")).unwrap();
+        let off = addr * BLOCK_SIZE as u64;
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn data_blocks(inode: &crate::inode::Inode) -> Vec<u64> {
+        let mut v = Vec::new();
+        for e in &inode.extents {
+            if e.is_hole() { continue; }
+            for i in 0..e.count { v.push(e.start + i); }
+        }
+        v
+    }
+    #[test]
+    fn f11_legacy_plaintext_checksums_read_intact_data() {
+        let (_dir, mut dev, mut alloc) = setup(500);
+        dev.set_encryption_key(crate::crypto::Vek::generate(), FIRST_DATA_BLOCK);
+        let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+        vol.sampling_factor = 1;
+        let f = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+        let data: Vec<u8> = (0..BLOCK_SIZE * 2).map(|i| (i * 7) as u8).collect();
+        vol.write_file(&mut dev, &mut alloc, f.id, &data).unwrap();
+        dev.sync().unwrap();
+        let inode = vol.get_inode(&dev, f.id).unwrap();
+        for (i, b) in data_blocks(&inode).into_iter().enumerate() {
+            let plain = &data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+            alloc.record_checksum(b, crate::checksum::crc32c(plain)); // legacy convention
+        }
+        alloc.flush(&mut dev).unwrap();
+        let r = vol.read_at(&dev, &alloc, f.id, 0, data.len() as u64);
+        match r {
+            Ok(got) => assert_eq!(got, data),
+            Err(e) => panic!("intact legacy encrypted data refused: {}", e),
+        }
+    }
+
+    /// The legacy CRC still catches rot: same image, one byte flipped on
+    /// the platter, and the read must fail instead of returning garbage.
+    #[test]
+    fn f11_legacy_plaintext_checksums_still_detect_rot() {
+        let (dir, mut dev, mut alloc) = setup(500);
+        dev.set_encryption_key(crate::crypto::Vek::generate(), FIRST_DATA_BLOCK);
+        let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+        vol.sampling_factor = 1;
+        let f = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+        let data: Vec<u8> = (0..BLOCK_SIZE * 2).map(|i| (i * 7) as u8).collect();
+        vol.write_file(&mut dev, &mut alloc, f.id, &data).unwrap();
+        dev.sync().unwrap();
+        let inode = vol.get_inode(&dev, f.id).unwrap();
+        let blocks = data_blocks(&inode);
+        for (i, &b) in blocks.iter().enumerate() {
+            let plain = &data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+            alloc.record_checksum(b, crate::checksum::crc32c(plain));
+        }
+        alloc.flush(&mut dev).unwrap();
+        dev.sync().unwrap();
+        assert_eq!(vol.read_at(&dev, &alloc, f.id, 0, data.len() as u64).unwrap(), data);
+        corrupt_platter_byte(&dir, blocks[1]);
+        let r = vol.read_at(&dev, &alloc, f.id, 0, data.len() as u64);
+        assert!(matches!(r, Err(VolumeError::DataChecksumMismatch { addr, .. }) if addr == blocks[1]),
+            "rot on a legacy image was not caught: {:?}", r.map(|g| g == data));
+    }
+}
+
+// ── #7 ─────────────────────────────────────────────────────────────
+
+/// #7: overwriting clones relocated shared blocks without charging them, so
+/// 10 clones of an 8-block file held 88 new blocks under a 16-block quota.
+/// The writes now stop at the quota; the volume must hold no more than it.
+#[test]
+fn f7_clone_overwrite_is_charged_to_quota() {
+    let (_d, path) = fixture("f7");
+    let (mut dev, mut alloc, sb) = open(&path);
+    let (record, mut omap) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let mut vol = Volume::open_versioned(record, sb.sampling_factor);
+    let base = vol.used_blocks();
+    vol.record.quota_blocks = base + 16;
+
+    let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+    vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![1u8; 8 * BLOCK_SIZE]).unwrap();
+    let mut all = std::collections::HashSet::new();
+    for round in 0..10u8 {
+        let c = match crate::clone::clone_file_with_omap(&mut dev, &mut alloc, &mut vol, &mut omap, f.id) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("round {}: clone refused: {}", round, e); break; }
+        };
+        if let Err(e) = vol.write_at_with_omap(&dev, &mut alloc, &mut omap, c.id, 0, &vec![round + 2; 8 * BLOCK_SIZE]) {
+            eprintln!("round {}: overwrite refused: {}", round, e);
+            let ci = vol.get_inode_with_omap(&dev, &omap, c.id).unwrap();
+            all.extend(ci.all_block_addrs());
+            break;
+        }
+        let ci = vol.get_inode_with_omap(&dev, &omap, c.id).unwrap();
+        all.extend(ci.all_block_addrs());
+    }
+    let fi = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
+    all.extend(fi.all_block_addrs());
+    eprintln!("quota={} used_blocks={} distinct data blocks held by new files={}",
+        vol.record.quota_blocks, vol.used_blocks(), all.len());
+    assert!(all.len() as u64 <= vol.record.quota_blocks - base,
+        "volume holds {} new data blocks with a quota headroom of 16 (used_blocks says {})",
+        all.len(), vol.used_blocks() - base);
+}
+
+
+// ── unlink residual (Jim's review of PR #5) ────────────────────────
+
+/// The last-link delete that unlink, release() and rename-over-a-target use:
+/// run with k free blocks for every k. A failed delete must leave any inode
+/// that still exists pointing only at blocks that still have a refcount.
+#[test]
+fn unlink_delete_failure_never_leaves_rc0_blocks() {
+    let (f, bad) = fault_sweep("u6b",
+        |p| vec![committed_file(p, "gone.bin", 8, 5)],
+        |dev, alloc, sb, ids| {
+            let (mut vol, mut omap) = root_vol(dev, sb);
+            let inode = vol.get_inode_with_omap(dev, &omap, ids[0]).unwrap();
+            let r = crate::fuse_fs::delete_then_release(dev, alloc, &mut vol, &mut omap, &inode)
+                .map_err(|e| match e {
+                    crate::fuse_fs::DeleteError::Delete(e) => format!("delete: {}", e),
+                    crate::fuse_fs::DeleteError::Release(e) => format!("release: {}", e),
+                });
+            (r, vol, omap)
+        },
+        inode_of);
+    report_6b("unlink (delete_then_release)", f, &bad);
+}
+
+// ── #7 follow-up (Jim, PR #7): the truncate-tail CoW is charged ─────
+mod f7_truncate {
+    use super::*;
+    use crate::volume::VolumeError;
+
+    const TAIL: u64 = 2 * BLOCK_SIZE as u64 + 100; // 3 logical blocks, partial tail
+
+    /// A committed sole-owner file of 4 blocks truncated to 2 blocks + 100
+    /// bytes holds 3 blocks: one removed, the tail relocated (+1 new, -1 old).
+    #[test]
+    fn f7_truncate_tail_sole_owner_used_blocks_exact() {
+        let (_d, path) = fixture("f7ts");
+        let id = committed_file(&path, "t.bin", 4, 3);
+        let (dev, mut alloc, sb) = open(&path);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let (mut vol, mut omap) = root_vol(&dev, &sb);
+        let base = vol.used_blocks();
+        vol.truncate_with_omap(&dev, &mut alloc, &mut omap, id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base - 1, "4 blocks -> 3: used_blocks {} -> {}", base, vol.used_blocks());
+    }
+
+    /// A clone truncated the same way keeps every original block (the source
+    /// still holds them) and adds its own relocated tail: +1. Then at a quota
+    /// with no headroom the same truncate is refused rather than overrun.
+    #[test]
+    fn f7_truncate_tail_shared_used_blocks_exact_and_quota() {
+        let (_d, path) = fixture("f7tc");
+        let id = committed_file(&path, "t.bin", 4, 3);
+        let (mut dev, mut alloc, sb) = open(&path);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let (mut vol, mut omap) = root_vol(&dev, &sb);
+        let c = crate::clone::clone_file_with_omap(&mut dev, &mut alloc, &mut vol, &mut omap, id).unwrap();
+        let base = vol.used_blocks();
+        vol.truncate_with_omap(&dev, &mut alloc, &mut omap, c.id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base + 1, "shared tail: used_blocks {} -> {}", base, vol.used_blocks());
+
+        let c2 = crate::clone::clone_file_with_omap(&mut dev, &mut alloc, &mut vol, &mut omap, id).unwrap();
+        vol.record.quota_blocks = vol.used_blocks();
+        let r = vol.truncate_with_omap(&dev, &mut alloc, &mut omap, c2.id, TAIL);
+        assert!(matches!(r, Err(VolumeError::QuotaExceeded { .. })), "tail CoW past the quota: {:?}", r);
+    }
+
+    /// Guard: a tail allocated in this transaction is rewritten in place,
+    /// so only the removed block comes off.
+    #[test]
+    fn f7_truncate_tail_in_place_used_blocks_exact() {
+        let (_d, path) = fixture("f7ti");
+        let (dev, mut alloc, sb) = open(&path);
+        alloc.set_transaction_id(sb.checkpoint_seq + 1);
+        let (mut vol, mut omap) = root_vol(&dev, &sb);
+        let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
+        vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![5u8; 4 * BLOCK_SIZE]).unwrap();
+        let base = vol.used_blocks();
+        vol.truncate_with_omap(&dev, &mut alloc, &mut omap, f.id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base - 1);
+    }
+
+    /// The same on the plain (non-omap) path, `Volume::truncate`.
+    #[test]
+    fn f7_truncate_tail_plain_path_sole_owner_used_blocks_exact() {
+        let (_dir, mut dev, mut alloc) = super::f11::setup(600);
+        let mut vol = Volume::format(&mut dev, &mut alloc, 1, "test", 0, 0).unwrap();
+        let f = vol.create_inode(&mut dev, &mut alloc, InodeType::File).unwrap();
+        vol.write_file(&mut dev, &mut alloc, f.id, &vec![7u8; 4 * BLOCK_SIZE]).unwrap();
+        alloc.seal_transaction(); // as after a durable checkpoint
+        let base = vol.used_blocks();
+        vol.truncate(&mut dev, &mut alloc, f.id, TAIL).unwrap();
+        assert_eq!(vol.used_blocks(), base - 1, "plain path: used_blocks {} -> {}", base, vol.used_blocks());
     }
 }
