@@ -1019,38 +1019,8 @@ impl Volume {
                     // caller: a rotted block must surface as EIO, not as
                     // silent garbage. No recorded entry (the common case
                     // under sampling) skips this entirely.
-                    if let Some(expected) = alloc.block_checksum(dev, phys_addr) {
-                        let mut stored = crate::block::zero_block();
-                        dev.read_block_stored(phys_addr, &mut stored)
-                            .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
-                        let computed = crate::checksum::crc32c(&stored);
-                        // Images written before the ciphertext convention
-                        // (sub_version < 11) recorded the CRC of the
-                        // plaintext. Only --rebuild-checksums moves them on,
-                        // so without this an intact block of such an image
-                        // was EIO (t-2148 #11). Checked only after a
-                        // mismatch, against the plaintext as the old writers
-                        // saw it (device-decrypted, then per-file decrypted),
-                        // decrypted from the platter bytes just hashed rather
-                        // than from the cache, so rot still shows.
-                        let legacy_ok = computed != expected
-                            && (dev.is_encrypted() || file_fek.is_some()) && {
-                            let mut dev_plain = crate::block::zero_block();
-                            dev.read_block_decrypted_uncached(phys_addr, &mut dev_plain)
-                                .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
-                            let mut plain = dev_plain;
-                            if let Some(fek) = file_fek {
-                                crate::crypto::aes_xts_decrypt_block(fek, phys_addr, &mut plain);
-                            }
-                            crate::checksum::crc32c(&dev_plain) == expected
-                                || crate::checksum::crc32c(&plain) == expected
-                        };
-                        if computed != expected && !legacy_ok {
-                            return Err(VolumeError::DataChecksumMismatch {
-                                addr: phys_addr, expected, computed,
-                            });
-                        }
-                    }
+                    // Verify BEFORE the bytes are handed to a caller.
+                    verify_data_block(dev, alloc, phys_addr, file_fek, key)?;
                     // Per-file decryption: decrypt after reading from disk.
                     if let Some(fek) = file_fek {
                         crate::crypto::aes_xts_decrypt_block(fek, phys_addr, &mut block);
@@ -2992,3 +2962,57 @@ impl VolumeCatalog {
 #[cfg(test)]
 #[path = "volume_test.rs"]
 mod tests;
+
+/// Check a data block against its recorded CRC, if it has one (most do not,
+/// under sampling). The platter bytes are hashed, not the cache, so a rotted
+/// block fails whatever the cache holds. The read path and defrag both call
+/// this: defrag copied without it and recorded a fresh CRC of whatever it
+/// read, so it laundered rot into a block that then verified clean (t-2153,
+/// Jim's PR #7 residual (c)).
+pub(crate) fn verify_data_block(
+    dev: &BlockDevice,
+    alloc: &Allocator,
+    phys_addr: BlockAddress,
+    file_fek: Option<&crate::crypto::Vek>,
+    key: crate::block::KeyId,
+) -> Result<(), VolumeError> {
+    if let Some(expected) = alloc.block_checksum(dev, phys_addr) {
+        let mut stored = crate::block::zero_block();
+        dev.read_block_stored(phys_addr, &mut stored)
+            .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
+        let computed = crate::checksum::crc32c(&stored);
+        // Images written before the ciphertext convention
+        // (sub_version < 11) recorded the CRC of the
+        // plaintext. Only --rebuild-checksums moves them on,
+        // so without this an intact block of such an image
+        // was EIO (t-2148 #11). Checked only after a
+        // mismatch, against the plaintext as the old writers
+        // saw it (device-decrypted, then per-file decrypted),
+        // decrypted from the platter bytes just hashed rather
+        // than from the cache, so rot still shows.
+        // Only on images that can hold such CRCs: on a newer
+        // one the fallback was a second 2^-32 chance for rot
+        // to pass (t-2153). It decrypts with the volume's
+        // own key slot, not slot 1, so a legacy image moved
+        // to per-volume keys still reads.
+        let legacy_ok = computed != expected
+            && dev.may_hold_plaintext_crcs()
+            && (dev.is_encrypted() || file_fek.is_some()) && {
+            let mut dev_plain = crate::block::zero_block();
+            dev.read_block_decrypted_uncached_keyed(phys_addr, &mut dev_plain, key)
+                .map_err(|e| VolumeError::Cow(CowError::BlockIo(e)))?;
+            let mut plain = dev_plain;
+            if let Some(fek) = file_fek {
+                crate::crypto::aes_xts_decrypt_block(fek, phys_addr, &mut plain);
+            }
+            crate::checksum::crc32c(&dev_plain) == expected
+                || crate::checksum::crc32c(&plain) == expected
+        };
+        if computed != expected && !legacy_ok {
+            return Err(VolumeError::DataChecksumMismatch {
+                addr: phys_addr, expected, computed,
+            });
+        }
+    }
+    Ok(())
+}

@@ -407,6 +407,11 @@ pub fn checkpoint_recover(
         }
     }
 
+    // The read path needs the format version for one decision: whether a
+    // recorded data CRC may still cover plaintext (t-2153, #11).
+    if let Some(sb) = &best {
+        dev.set_format_sub_version(sb.sub_version);
+    }
     best.ok_or(CheckpointError::NoValidCheckpoint)
 }
 

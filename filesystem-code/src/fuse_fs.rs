@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -439,102 +440,67 @@ pub(crate) fn resolve_catalog_root(
 /// corruption (two allocators handing out the same blocks). Returns the PID
 /// of the holder when refused.
 pub fn ensure_not_mounted(image_path: &str) -> Result<(), String> {
-    let path = lock_file_path(image_path);
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return Ok(()), // no lock file → not mounted
-    };
-    let pid: u32 = match contents.lines().next().and_then(|l| l.trim().parse().ok()) {
-        Some(p) => p,
-        None => return Ok(()), // unreadable lock: treat as stale
-    };
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    let alive = rc == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if alive {
-        return Err(format!(
-            "image is mounted read-write by PID {} — offline changes would corrupt it. \
+    // The shared protocol (crate::imagelock): held means the flock is taken,
+    // or an older build's live PID or fresh empty file. An empty file used to
+    // read as "stale" here, so an offline writer could start while a mount
+    // was still publishing its lock.
+    match crate::imagelock::probe(image_path) {
+        crate::imagelock::Probe::Held(pid) => Err(format!(
+            "image is mounted read-write by {} — offline changes would corrupt it. \
              Unmount first (fusermount3 -u <mountpoint>), or use the online interface.",
-            pid));
+            if pid == 0 { "another process".to_string() } else { format!("PID {}", pid) })),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Path for the image lock file: `<image>.lock`.
+#[cfg(test)]
 fn lock_file_path(image_path: &str) -> PathBuf {
-    PathBuf::from(format!("{}.lock", image_path))
+    crate::imagelock::lock_path(image_path)
 }
 
-/// Acquire an exclusive lock file for read-write mount.
-/// Returns the lock file path on success, or an error if another process holds the lock.
+/// Acquire the exclusive image lock for a read-write mount.
 #[cfg(test)]
-fn acquire_lock_file(image_path: &str) -> Result<PathBuf, String> {
-    acquire_lock_file_detecting_crash(image_path).map(|(p, _)| p)
+fn acquire_lock_file(image_path: &str) -> Result<crate::imagelock::ImageLock, String> {
+    acquire_lock_file_detecting_crash(image_path).map(|(l, _)| l)
 }
 
 /// As `acquire_lock_file`, and also reports whether the previous session ended
 /// without unmounting. A lock file left behind by a process that no longer
 /// exists is exactly that evidence, and it costs nothing to read — the
 /// alternative is scanning the whole bitmap at every mount to find out.
-fn acquire_lock_file_detecting_crash(image_path: &str) -> Result<(PathBuf, bool), String> {
-    let mut crashed = false;
-    let path = lock_file_path(image_path);
-    if path.exists() {
-        // Check if the PID in the lock file is still alive.
-        let contents = std::fs::read_to_string(&path)
-            .map_err(|e| format!("read lock file {:?}: {}", path, e))?;
-        if let Some(pid_str) = contents.lines().next() {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                // Check if process is still running (kill -0).
-                // kill(pid, 0) == 0 → alive. EPERM → alive but owned by
-                // another user (treating that as "stale" let a second writer
-                // in). Only ESRCH means the process is really gone.
-                let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-                let alive = rc == 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-                if alive {
-                    return Err(format!(
-                        "image is already mounted read-write by PID {} (lock file: {:?}). \
-                         Use `fusermount3 -u` to unmount first.",
-                        pid, path
-                    ));
-                }
-                // Stale lock — process is dead, so the last session never
-                // reached its unmount checkpoint.
-                crashed = true;
-                warn!("removing stale lock file {:?} (PID {} no longer running)", path, pid);
+///
+/// The protocol is shared with engramctl (crate::imagelock, t-2153): the
+/// lock is a held flock, so taking over a dead holder's file cannot race,
+/// and a lock still being published is never mistaken for a stale one.
+fn acquire_lock_file_detecting_crash(image_path: &str)
+    -> Result<(crate::imagelock::ImageLock, bool), String>
+{
+    use crate::imagelock::{acquire, lock_path, AcquireError};
+    let path = lock_path(image_path);
+    match acquire(image_path) {
+        Ok((lock, stale)) => {
+            if let Some(pid) = stale {
+                // The last session never reached its unmount checkpoint.
+                warn!("took over stale lock file {:?} (PID {} no longer running)", path, pid);
             }
+            info!("acquired lock file {:?} (PID {})", path, std::process::id());
+            Ok((lock, stale.is_some()))
         }
+        Err(AcquireError::Busy(pid)) => Err(format!(
+            "image is already mounted read-write by {} (lock file: {:?}). \
+             Use `fusermount3 -u` to unmount first.",
+            if pid == 0 { "another process".to_string() } else { format!("PID {}", pid) }, path)),
+        Err(e @ AcquireError::StaleNoFlock(..)) => Err(e.to_string()),
+        Err(AcquireError::Io(e)) => Err(format!("create lock file {:?}: {}", path, e)),
     }
-    // Create atomically: exists()-then-write loses the race between two
-    // mounts starting together. O_EXCL makes exactly one of them win.
-    // The stale-lock case was already handled above (the holder is dead), so
-    // one removal + retry is enough; a second AlreadyExists means a live
-    // competitor created it in between, and that one wins.
-    use std::io::Write;
-    let pid = std::process::id();
-    let open_excl = || std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
-    let mut f = match open_excl() {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&path);
-            open_excl().map_err(|e2| format!(
-                "image is already locked (lock file: {:?}): {}", path, e2))?
-        }
-        Err(e) => return Err(format!("create lock file {:?}: {}", path, e)),
-    };
-    f.write_all(format!("{}\n", pid).as_bytes())
-        .map_err(|e| format!("write lock file {:?}: {}", path, e))?;
-    info!("acquired lock file {:?} (PID {})", path, pid);
-    Ok((path, crashed))
 }
 
-/// Release the lock file (best-effort: ignore errors on removal).
-fn release_lock_file(path: &std::path::Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => info!("released lock file {:?}", path),
-        Err(e) => warn!("failed to remove lock file {:?}: {}", path, e),
-    }
+/// Release the lock (best-effort: the file is removed, then the flock drops).
+fn release_lock_file(lock: crate::imagelock::ImageLock) {
+    let path = lock.path().to_path_buf();
+    lock.release();
+    info!("released lock file {:?}", path);
 }
 
 /// FUSE filesystem backed by an ENGRAM-fs container.
@@ -694,7 +660,7 @@ pub struct EngramFs {
     /// Maximum auto-snapshots to keep per volume (0 = unlimited).
     max_auto_snapshots: usize,
     /// Lock file path (only set for read-write mounts).
-    lock_file: Option<PathBuf>,
+    lock_file: Option<crate::imagelock::ImageLock>,
     /// Online defrag status (independent of FsState RwLock).
     defrag_status: Mutex<DefragStatus>,
     /// Online fsck status (independent of FsState RwLock).
@@ -831,8 +797,8 @@ impl EngramFs {
     }
 
     /// Set the lock file path (for read-write mounts).
-    pub fn set_lock_file(&mut self, path: PathBuf) {
-        self.lock_file = Some(path);
+    pub fn set_lock_file(&mut self, lock: crate::imagelock::ImageLock) {
+        self.lock_file = Some(lock);
     }
 
     /// Set the maximum number of auto-snapshots to keep (0 = unlimited).
@@ -1114,6 +1080,36 @@ impl EngramFs {
 
 // ── Filesystem trait implementation (read-only) ─────────────────────
 
+
+/// A stored xattr as a FUSE reader may see it. `engram.*` is the
+/// filesystem's own namespace: engram.fek_id names the file's key
+/// derivation and engram.compression is its block table. setxattr and
+/// removexattr already refuse those names; getxattr served them to any
+/// reader (t-2153, Jim's t-2144 residual 1), so they now read as absent.
+/// The virtual engram.* names are answered before this is reached.
+pub(crate) fn visible_stored_xattr(
+    dev: &BlockDevice,
+    vol: &Volume,
+    omap: &ObjectMap,
+    ino: u64,
+    name: &str,
+) -> Result<Option<Vec<u8>>, VolumeError> {
+    if name.starts_with("engram.") {
+        return Ok(None);
+    }
+    vol.get_xattr_with_omap(dev, omap, ino, name)
+}
+
+/// Stored xattr names a FUSE reader may list: `engram.*` left out, as above.
+pub(crate) fn visible_stored_xattr_names(
+    dev: &BlockDevice,
+    vol: &Volume,
+    omap: &ObjectMap,
+    ino: u64,
+) -> Result<Vec<String>, VolumeError> {
+    Ok(vol.list_xattrs_with_omap(dev, omap, ino)?
+        .into_iter().filter(|n| !n.starts_with("engram.")).collect())
+}
 
 /// Longest directory entry name, in bytes: what statfs advertises (namelen).
 pub const MAX_NAME_LEN: usize = 255;
@@ -2498,7 +2494,7 @@ impl Filesystem for EngramFs {
         let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
-        match vol.get_xattr_with_omap(dev, omap, ino, name_str) {
+        match visible_stored_xattr(dev, vol, omap, ino, name_str) {
             Ok(Some(value)) => {
                 if size == 0 {
                     reply.size(value.len() as u32);
@@ -2606,7 +2602,7 @@ impl Filesystem for EngramFs {
         let st = self.read_state();
         let FsState { ref dev, ref vol, ref omap, .. } = *st;
 
-        match vol.list_xattrs_with_omap(dev, omap, ino) {
+        match visible_stored_xattr_names(dev, vol, omap, ino) {
             Ok(names) => {
                 // Inject virtual xattrs for discoverability.
                 let mut virt_names: Vec<&str> = vec![VIRTUAL_XATTR_SHARED_BLOCKS];
@@ -2707,8 +2703,8 @@ impl Filesystem for EngramFs {
         // Release lock file (best-effort). Must happen before the exit below,
         // otherwise a failed unmount leaves a stale lock that blocks every
         // later offline command.
-        if let Some(ref lock_path) = self.lock_file {
-            release_lock_file(lock_path);
+        if let Some(lock) = self.lock_file.take() {
+            release_lock_file(lock);
         }
 
         // A failed final checkpoint silently discards every metadata mutation
@@ -3844,18 +3840,14 @@ pub fn mount_readwrite_with_prune(
     max_auto_snapshots: usize,
 ) -> Result<(), String> {
     // Acquire exclusive lock file before opening the image.
-    let (lock_path, crashed) = acquire_lock_file_detecting_crash(image_path)?;
+    let (lock, crashed) = acquire_lock_file_detecting_crash(image_path)?;
 
-    let result = mount_readwrite_inner(image_path, mountpoint, volume_name,
-                                        passphrase, auto_snapshot, max_auto_snapshots,
-                                        lock_path.clone(), crashed);
-
-    // If mount setup fails (before fuser::mount2), release lock.
-    // If mount succeeds and unmounts cleanly, destroy() already released the lock.
-    if result.is_err() {
-        release_lock_file(&lock_path);
-    }
-    result
+    // The lock moves into the filesystem, which releases it in destroy().
+    // If mount setup fails first, it is dropped with the error, and dropping
+    // releases it.
+    mount_readwrite_inner(image_path, mountpoint, volume_name,
+                          passphrase, auto_snapshot, max_auto_snapshots,
+                          lock, crashed)
 }
 
 /// Refuse to write against a bitmap that does not match the checkpoint.
@@ -3881,7 +3873,7 @@ fn mount_readwrite_inner(
     passphrase: Option<&[u8]>,
     auto_snapshot: bool,
     max_auto_snapshots: usize,
-    lock_path: PathBuf,
+    lock: crate::imagelock::ImageLock,
     crashed: bool,
 ) -> Result<(), String> {
     let mut dev = BlockDevice::open(std::path::Path::new(image_path))
@@ -3962,7 +3954,7 @@ fn mount_readwrite_inner(
     let mut fs = EngramFs::with_auto_snapshot(
         dev, alloc, vol, omap, sb, false, false, other_reserves, container_omap, auto_snapshot,
     );
-    fs.set_lock_file(lock_path);
+    fs.set_lock_file(lock);
     fs.set_max_auto_snapshots(max_auto_snapshots);
     // Bound the power-loss window: without periodic commits, a workload that
     // never calls fsync (cp, tar, make) loses the entire session.
@@ -5231,12 +5223,13 @@ mod tests {
         let image_str = image.to_str().unwrap();
 
         // Acquire lock — should succeed.
-        let path = acquire_lock_file(image_str).unwrap();
+        let lock = acquire_lock_file(image_str).unwrap();
+        let path = lock.path().to_path_buf();
         assert!(path.exists());
 
         // Read lock file — should contain our PID.
         let contents = std::fs::read_to_string(&path).unwrap();
-        let pid: u32 = contents.trim().parse().unwrap();
+        let pid: u32 = contents.lines().next().unwrap().trim().parse().unwrap();
         assert_eq!(pid, std::process::id());
 
         // Acquire again — should fail (our PID is alive).
@@ -5245,13 +5238,13 @@ mod tests {
         assert!(err.unwrap_err().contains("already mounted"));
 
         // Release lock.
-        release_lock_file(&path);
+        release_lock_file(lock);
         assert!(!path.exists());
 
         // Acquire again — should succeed after release.
-        let path2 = acquire_lock_file(image_str).unwrap();
-        assert!(path2.exists());
-        release_lock_file(&path2);
+        let lock2 = acquire_lock_file(image_str).unwrap();
+        assert!(lock2.path().exists());
+        release_lock_file(lock2);
     }
 
     #[test]
@@ -5266,13 +5259,14 @@ mod tests {
         std::fs::write(&lock_path, "999999999\n").unwrap();
 
         // Acquire should succeed (stale lock detected and replaced).
-        let path = acquire_lock_file(image_str).unwrap();
+        let lock = acquire_lock_file(image_str).unwrap();
+        let path = lock.path().to_path_buf();
         assert!(path.exists());
         let contents = std::fs::read_to_string(&path).unwrap();
-        let pid: u32 = contents.trim().parse().unwrap();
+        let pid: u32 = contents.lines().next().unwrap().trim().parse().unwrap();
         assert_eq!(pid, std::process::id());
 
-        release_lock_file(&path);
+        release_lock_file(lock);
     }
 
     // ── C6: Online defrag tests ─────────────────────────────────────

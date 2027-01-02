@@ -415,7 +415,13 @@ impl BTreeNode {
         // length prefixes minimum per leaf entry). Without this, a corrupt
         // num_keys reserves gigabytes and aborts the process before the
         // per-entry truncation checks below ever run.
-        let max_entries = (USABLE_SIZE - HEADER_SIZE) / 4;
+        // Entries end where the node's usable area ends: before the checksum,
+        // and before the identity trailer on a V2 node. Bounding them by
+        // BLOCK_SIZE let a crafted V2 entry reach into the trailer and parse
+        // the trailer bytes as key or value (finding 9 on the Rust reader,
+        // Jim's t-2144 residual 3). The writer uses the same limit.
+        let limit = if identity.is_some() { USABLE_SIZE_V2 } else { USABLE_SIZE };
+        let max_entries = (limit - HEADER_SIZE) / 4;
         if num_keys > max_entries {
             return Err(BTreeError::Format(format!(
                 "num_keys {} exceeds block capacity {}", num_keys, max_entries)));
@@ -428,14 +434,14 @@ impl BTreeNode {
         if is_leaf {
             values.reserve(num_keys);
             for _ in 0..num_keys {
-                if pos + 4 > BLOCK_SIZE {
+                if pos + 4 > limit {
                     return Err(BTreeError::Format("leaf entry truncated".into()));
                 }
                 let kl = u16::from_le_bytes([buf[pos], buf[pos+1]]) as usize;
                 pos += 2;
                 let vl = u16::from_le_bytes([buf[pos], buf[pos+1]]) as usize;
                 pos += 2;
-                if pos + kl + vl > BLOCK_SIZE {
+                if pos + kl + vl > limit {
                     return Err(BTreeError::Format("leaf data truncated".into()));
                 }
                 keys.push(buf[pos..pos + kl].to_vec());
@@ -445,7 +451,7 @@ impl BTreeNode {
             }
         } else {
             // Leftmost child
-            if pos + 8 > BLOCK_SIZE {
+            if pos + 8 > limit {
                 return Err(BTreeError::Format("internal node truncated".into()));
             }
             let child = u64::from_le_bytes([
@@ -456,12 +462,12 @@ impl BTreeNode {
             pos += 8;
 
             for _ in 0..num_keys {
-                if pos + 2 > BLOCK_SIZE {
+                if pos + 2 > limit {
                     return Err(BTreeError::Format("internal key truncated".into()));
                 }
                 let kl = u16::from_le_bytes([buf[pos], buf[pos+1]]) as usize;
                 pos += 2;
-                if pos + kl + 8 > BLOCK_SIZE {
+                if pos + kl + 8 > limit {
                     return Err(BTreeError::Format("internal entry truncated".into()));
                 }
                 keys.push(buf[pos..pos + kl].to_vec());
@@ -1677,7 +1683,9 @@ impl BTree {
                     func(&node.keys[i], &node.values[i]);
                 }
             } else {
-                for child in &node.children {
+                // Reversed onto the LIFO stack, so the first child is
+                // visited first: a directory lists in key order (t-2153).
+                for child in node.children.iter().rev() {
                     stack.push((*child, depth + 1));
                 }
             }

@@ -3581,6 +3581,47 @@ fn repair_namespace(
     Ok(total)
 }
 
+/// Before repair frees an orphan: if it still holds a v1 keybag, zero it
+/// (t-2153, #18 residual). A migrate that crashes after its v2 commit, or
+/// whose release step fails, leaves the v1 keybag block allocated and
+/// unreferenced, and its bytes still unwrap the VEK with the old passphrase,
+/// even after a rekey revoked that passphrase in the v2 keybag. Freeing
+/// alone would keep those bytes until the block is reused. Nothing reaches
+/// an orphan, so overwriting it is safe whenever it is freed.
+fn scrub_orphan_keybag(dev: &BlockDevice, addr: u64) -> Result<(), String> {
+    let mut raw = crate::block::zero_block();
+    if dev.read_block_raw(addr, &mut raw).is_err() {
+        return Ok(());
+    }
+    // The strict test: `Keybag::from_block` accepts any block, and zeroing
+    // every orphan destroys what rescue could still carve from it.
+    if crate::crypto::Keybag::looks_like_v1_block(&raw) {
+        dev.write_block_plain(addr, &crate::block::zero_block())
+            .map_err(|e| format!("repair: zero orphaned v1 keybag at block {}: {}", addr, e))?;
+    }
+    Ok(())
+}
+
+/// Categories of Error or Critical findings that mean a walk fell short, so
+/// the set of reachable blocks is incomplete and anything freed as an orphan
+/// may be live. Sorted, without duplicates.
+fn incomplete_walk_categories(report: &FsckReport) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = report.findings.iter()
+        .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
+        .filter(|f| matches!(f.category,
+            "snapshot" | "container_omap" | "volume_catalog" | "omap"
+            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
+            | "unverified" | "cross_volume" | "retained"
+            // A live inode, overflow chain, directory or xattr tree that could
+            // not be read leaves the blocks behind it unwalked too (#3).
+            | "overflow" | "inode" | "directory" | "xattr"))
+        .map(|f| f.category)
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
+}
+
 /// Run fsck, then repair detected issues.
 ///
 /// Repairs:
@@ -3603,6 +3644,8 @@ pub fn fsck_repair(
     let (report, computed_refs, reachable) = fsck_inner_with_retained(
         dev, alloc as &Allocator, sb as &Superblock, retained.as_ref());
 
+    // Everything reachable at the start, S and S-1 (Phase 5b).
+    let start_reach = reachable.clone();
     let mut repair_report = FsckRepairReport {
         initial_report: report,
         ..Default::default()
@@ -3623,8 +3666,24 @@ pub fn fsck_repair(
             .to_string());
     }
 
-    // If already clean, nothing to repair.
+    // If already clean, nothing to repair, unless the superblock's bitmap
+    // digest is stale (E2-avail, t-2153). That is the image a torn newest
+    // slot leaves behind: fsck is clean, and every gated read-write entry
+    // point refuses with "run fsck --repair". Clean means the bitmap already
+    // matches what the trees reach, so committing a checkpoint, which
+    // records the digest of that bitmap, is the whole repair. Before, repair
+    // committed nothing and the image stayed refused.
     if repair_report.initial_report.is_clean() {
+        if alloc.verify_bitmap(sb.bitmap_crc32c).is_err() {
+            alloc.flush(dev)
+                .map_err(|e| format!("repair: flush allocator: {}", e))?;
+            sb.refcount_tree_root = alloc.refcount_tree_root();
+            sb.checksum_tree_root = alloc.checksum_tree_root();
+            crate::checkpoint::checkpoint_commit(dev, sb, alloc)
+                .map_err(|e| format!("repair: checkpoint commit (bitmap digest): {}", e))?;
+            repair_report.post_repair_clean = fsck(dev, alloc, sb).is_clean();
+            return Ok(repair_report);
+        }
         repair_report.post_repair_clean = true;
         return Ok(repair_report);
     }
@@ -3641,21 +3700,9 @@ pub fn fsck_repair(
     // short. The key-absent case is already handled above by
     // `reachable_incomplete`; this catches genuine damage that reports as an
     // Error without necessarily setting that flag.
-    let incomplete: Vec<&str> = repair_report.initial_report.findings.iter()
-        .filter(|f| matches!(f.severity, Severity::Error | Severity::Critical))
-        .filter(|f| matches!(f.category,
-            "snapshot" | "container_omap" | "volume_catalog" | "omap"
-            | "btree" | "refcount_btree" | "checksum_btree" | "polarity"
-            | "unverified" | "cross_volume" | "retained"
-            // A live inode, overflow chain, directory or xattr tree that could
-            // not be read leaves the blocks behind it unwalked too (#3).
-            | "overflow" | "inode" | "directory" | "xattr"))
-        .map(|f| f.category)
-        .collect();
+    let incomplete = incomplete_walk_categories(&repair_report.initial_report);
     if !incomplete.is_empty() {
-        let mut kinds: Vec<&str> = incomplete.clone();
-        kinds.sort_unstable();
-        kinds.dedup();
+        let kinds = incomplete;
         return Err(format!(
             "refusing to repair: {} could not be walked in full ({}), so the set \
              of reachable blocks is short and anything freed as an orphan may be \
@@ -3704,13 +3751,35 @@ pub fn fsck_repair(
     // a filesystem that no longer exists: the rebuild allocated new directory
     // trees and abandoned the damaged ones. Freeing against the stale set would
     // reclaim the blocks the rebuild just wrote.
-    let (computed_refs, reachable) = if namespace.is_empty() && repair_report.usage_corrected == 0 {
-        (computed_refs, reachable)
+    //
+    // Everything reachable at the start (the durable checkpoint S, whose
+    // sequence `sb` still carries, and the retained S-1) stays allocated
+    // until this repair's own commit (t-2148/t-2153 #16). The re-detect
+    // retains only S-1, so the blocks the rebuild replaced, which S still
+    // references, were force-freed and the bitmap was flushed before the new
+    // slot was written. A crash in between recovered S with live blocks
+    // free. After the commit S is the retained generation, so its blocks
+    // are kept anyway, and the ones only S holds are released the ordinary
+    // way later.
+    let (computed_refs, reachable, durable) = if namespace.is_empty() && repair_report.usage_corrected == 0 {
+        (computed_refs, reachable, None)
     } else {
         let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
-        let (_r, refs, reach) = fsck_inner_with_retained(
+        let (recheck, refs, reach) = fsck_inner_with_retained(
             dev, alloc as &Allocator, sb as &Superblock, retained.as_ref());
-        (refs, reach)
+        // The re-check used to be discarded (`_r`). If the rebuilt state
+        // cannot be walked in full, freeing against it is as unsafe as it
+        // was in Phase 1. Nothing is committed yet, so refusing here leaves
+        // the image as it was found.
+        let short = incomplete_walk_categories(&recheck);
+        if !short.is_empty() {
+            return Err(format!(
+                "refusing to repair: after the namespace rebuild {} could not be \
+                 walked in full ({}); nothing was committed.",
+                if short.len() == 1 { "a structure" } else { "structures" },
+                short.join(", ")));
+        }
+        (refs, reach, Some(reachable))
     };
 
     // Phase 4b: Free blocks nothing reaches — now including the abandoned
@@ -3718,7 +3787,9 @@ pub fn fsck_repair(
     for addr in 0..sb.block_count {
         let used = alloc.is_used(addr)
             .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
-        if used && !reachable.contains(&addr) {
+        let held_at_start = durable.as_ref().map_or(false, |d| d.contains(&addr));
+        if used && !reachable.contains(&addr) && !held_at_start {
+            scrub_orphan_keybag(dev, addr)?;
             alloc.force_free(addr)
                 .map_err(|e| format!("repair: force_free orphan block {}: {}", addr, e))?;
             repair_report.orphans_freed += 1;
@@ -3743,6 +3814,63 @@ pub fn fsck_repair(
     sb.checksum_tree_root = alloc.checksum_tree_root();
     crate::checkpoint::checkpoint_commit(dev, sb, alloc)
         .map_err(|e| format!("repair: checkpoint commit: {}", e))?;
+
+    // Phase 5b: Free what only the old generations held (t-2153, #16
+    // follow-up). Phase 4b keeps every block that was reachable when the
+    // repair started: from S, the durable checkpoint, and from S-1, the one
+    // S retains. Some of them the repaired state S+1 no longer reaches: the
+    // trees the rebuild replaced, and blocks only S-1 held (a session that
+    // ended without a releasing commit leaves those). S+1 retains S, so they
+    // cannot be freed yet. One more commit retains only S+1; then each such
+    // block that is still unreachable, by a complete walk, is freed, and a
+    // last commit records that. A crash in between leaks them at worst, and
+    // the next repair frees them. Before, nothing freed them: the repair
+    // reported not-clean, and fsck reported orphans until a second repair.
+    let (now, _, reach_now) = fsck_inner_with_retained(dev, alloc as &Allocator, sb as &Superblock, None);
+    let mut retire: Vec<u64> = Vec::new();
+    if incomplete_walk_categories(&now).is_empty() && !now.reachable_incomplete {
+        for &addr in &start_reach {
+            if addr < sb.block_count && !reach_now.contains(&addr)
+                && alloc.is_used(addr).map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?
+            {
+                retire.push(addr);
+            }
+        }
+    }
+    if !retire.is_empty() {
+        alloc.flush(dev)
+            .map_err(|e| format!("repair: flush allocator: {}", e))?;
+        sb.refcount_tree_root = alloc.refcount_tree_root();
+        sb.checksum_tree_root = alloc.checksum_tree_root();
+        crate::checkpoint::checkpoint_commit(dev, sb, alloc)
+            .map_err(|e| format!("repair: checkpoint commit (retire the old generation): {}", e))?;
+        let retained = crate::checkpoint::previous_checkpoint(dev, sb.checkpoint_seq);
+        let (recheck, _refs, reach) = fsck_inner_with_retained(
+            dev, alloc as &Allocator, sb as &Superblock, retained.as_ref());
+        // Only against a complete walk; otherwise leave them allocated.
+        if incomplete_walk_categories(&recheck).is_empty() && !recheck.reachable_incomplete {
+            let mut freed = 0;
+            for &addr in &retire {
+                let used = alloc.is_used(addr)
+                    .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
+                if used && !reach.contains(&addr) {
+                    scrub_orphan_keybag(dev, addr)?;
+                    alloc.force_free(addr)
+                        .map_err(|e| format!("repair: free retired block {}: {}", addr, e))?;
+                    freed += 1;
+                }
+            }
+            if freed > 0 {
+                repair_report.orphans_freed += freed;
+                alloc.flush(dev)
+                    .map_err(|e| format!("repair: flush allocator: {}", e))?;
+                sb.refcount_tree_root = alloc.refcount_tree_root();
+                sb.checksum_tree_root = alloc.checksum_tree_root();
+                crate::checkpoint::checkpoint_commit(dev, sb, alloc)
+                    .map_err(|e| format!("repair: checkpoint commit (retired blocks): {}", e))?;
+            }
+        }
+    }
 
     // Phase 6: Re-run fsck to verify post-repair state.
     let post_report = fsck(dev, alloc, sb);

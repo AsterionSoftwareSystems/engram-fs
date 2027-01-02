@@ -39,6 +39,40 @@ const DEAD_PID: u32 = 4_000_000_000;
 
 // -------------------------------------------------------------------- lock --
 
+/// t-2153: kill(pid, 0) == EPERM is a live process owned by another user.
+/// PID 1 always exists; as a normal user it answers EPERM, as root 0.
+/// Either way the lock is held, not stale.
+#[test]
+fn lock_held_by_another_users_live_process_is_not_stale() {
+    let dir = TempDir::new().expect("temp dir");
+    let img = dir.path().join("x.img").to_string_lossy().into_owned();
+    std::fs::write(lock_path(&img), "1\n").unwrap();
+    assert_eq!(lock_state(&img), LockState::Held(1));
+    let err = acquire_lock(&img).err().expect("a live holder's lock must be refused");
+    assert_eq!(err.class, ErrClass::Busy);
+    assert_eq!(std::fs::read_to_string(lock_path(&img)).unwrap(), "1\n", "the holder's lock file was replaced");
+}
+
+/// t-2153: many starters at once, exactly one takes the lock (O_EXCL). The
+/// check-then-write let every one of them see "unlocked" and succeed.
+#[test]
+fn concurrent_acquire_lock_has_exactly_one_winner() {
+    let dir = TempDir::new().expect("temp dir");
+    let img = dir.path().join("race.img").to_string_lossy().into_owned();
+    for round in 0..20 {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8).map(|_| {
+            let (b, img) = (barrier.clone(), img.clone());
+            std::thread::spawn(move || { b.wait(); acquire_lock(&img).ok() })
+        }).collect();
+        let guards: Vec<_> = handles.into_iter().filter_map(|h| h.join().unwrap()).collect();
+        assert_eq!(guards.len(), 1, "round {}: {} starters took the lock", round, guards.len());
+        drop(guards);
+        assert!(!lock_path(&img).exists());
+    }
+}
+
+
 #[test]
 fn lock_path_is_the_image_path_plus_suffix() {
     assert_eq!(
@@ -86,7 +120,7 @@ fn acquire_lock_writes_our_pid_and_drop_removes_the_file() {
     {
         let _guard = acquire_lock(&image).expect("lock is free");
         let content = std::fs::read_to_string(lock_path(&image)).expect("lock file exists");
-        assert_eq!(content, format!("{}\n", std::process::id()));
+        assert_eq!(content, format!("{}\nflock\n", std::process::id()));
         assert_eq!(lock_state(&image), LockState::Held(std::process::id()));
     }
     assert!(!lock_path(&image).exists(), "guard must remove the lock file");
@@ -120,7 +154,7 @@ fn acquire_lock_takes_over_a_stale_lock() {
 
     let guard = acquire_lock(&image).expect("a stale lock is replaceable");
     let content = std::fs::read_to_string(lock_path(&image)).expect("lock file exists");
-    assert_eq!(content, format!("{}\n", std::process::id()));
+    assert_eq!(content, format!("{}\nflock\n", std::process::id()));
     drop(guard);
     assert!(!lock_path(&image).exists());
 }

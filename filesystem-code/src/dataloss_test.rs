@@ -807,6 +807,18 @@ fn f5_retained_generation_covers_every_volume() {
     }
     let freed = x_blocks.iter().filter(|&&b| !alloc.is_used(b).unwrap()).count();
     eprintln!("AUDIT X blocks freed by repair: {} of {}", freed, x_blocks.len());
+    // t-2153 (#16 follow-up): repair may free X, but only after its own
+    // commits have moved c2 out of retention (two generations back), so the
+    // repair ends clean. What #5 forbids is freeing blocks the RETAINED
+    // generation holds, and the gate below blessing c2 regardless.
+    if freed > 0 {
+        let prev_now = crate::checkpoint::previous_checkpoint(&dev, sb.checkpoint_seq)
+            .map(|p| p.checkpoint_seq);
+        assert_ne!(prev_now, Some(c2_seq),
+            "repair freed {} blocks of c2 while c2 is still the retained generation", freed);
+        assert!(rep.as_ref().map_or(false, |r| r.post_repair_clean),
+            "repair freed c2's blocks yet did not end clean");
+    }
 
     // Rollback gate over c2, AFTER repair freed its blocks.
     let c2 = crate::checkpoint::checkpoint_rollback(&mut dev, c2_seq);
@@ -820,7 +832,6 @@ fn f5_retained_generation_covers_every_volume() {
     } else {
         eprintln!("AUDIT checkpoint_rollback(c2) failed: {:?}", c2.err());
     }
-    assert_eq!(freed, 0, "repair freed {} blocks the retained generation holds", freed);
 }
 
 // ── #6 ─────────────────────────────────────────────────────────────

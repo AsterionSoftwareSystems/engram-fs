@@ -371,6 +371,26 @@ pub fn defrag_file(
     // Collect all old block addresses.
     let old_addrs: Vec<BlockAddress> = inode.all_block_addrs().collect();
 
+    // Verify every source block against its recorded CRC before anything
+    // moves. The copy below records a fresh CRC of what it read, so copying
+    // a rotted block laundered the rot into a new block that then verified
+    // clean (t-2153). On a mismatch the file stays as it is, where a read or
+    // a scrub still reports the damage. It is a skip, not an error, so one
+    // damaged file does not end the pass for every file after it (Jim's
+    // review of PR #10).
+    for &old_addr in &old_addrs {
+        if let Err(e) = crate::volume::verify_data_block(dev, alloc, old_addr, None, vol.key_id()) {
+            return Ok(DefragResult {
+                inode_id,
+                old_extents: inode.extents.len(),
+                new_extents: inode.extents.len(),
+                blocks_moved: 0,
+                skipped: true,
+                reason: Some(format!("block {} failed verification: {}", old_addr, e)),
+            });
+        }
+    }
+
     // Allocate contiguous run(s).
     let runs = alloc.alloc_run(total_blocks)
         .map_err(|e| format!("alloc_run for inode {}: {}", inode_id, e))?;

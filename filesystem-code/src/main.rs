@@ -1521,15 +1521,30 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
     }
 
     alloc.flush(&mut dev).map_err(|e| format!("flush: {}", e))?;
-    sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+    // The sub-version is what turns the legacy plaintext-CRC fallback off
+    // (19f1945). A block this rebuild could not verify may be intact: it is
+    // checked here only with the device's default key, so a per-file-FEK
+    // block, or one of a volume on its own key slot, matches neither CRC.
+    // Raising the sub-version then would make such a block read as EIO
+    // where it read fine before (t-2153, Jim's review of PR #10). So the
+    // verified entries are committed, and the sub-version stays where it is
+    // while any entry is unverified; the fallback keeps serving those.
+    if corrupt == 0 {
+        sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+    }
     engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
         .map_err(|e| format!("commit: {}", e))?;
 
-    eprintln!("Rebuilt {} checksum(s) ({} already current, {} corrupt) — image is now 8k; \
-               keyless scrub works from here on.", rewritten, already, corrupt);
     if corrupt > 0 {
-        return Err(format!("{} block(s) failed verification during rebuild", corrupt));
+        eprintln!("Rebuilt {} checksum(s) ({} already current); {} block(s) could not be \
+                   verified. The image stays at sub-version {}, so reads keep accepting \
+                   their old checksums; the keyless scrub is not yet exact.",
+                   rewritten, already, corrupt, sb.sub_version);
+        return Err(format!("{} block(s) failed verification during rebuild; \
+                            sub-version left at {}", corrupt, sb.sub_version));
     }
+    eprintln!("Rebuilt {} checksum(s) ({} already current) — image is now 8k; \
+               keyless scrub works from here on.", rewritten, already);
     Ok(())
 }
 
@@ -2684,6 +2699,8 @@ fn run_rekey(image: &str, old_passphrase: &str, new_passphrase: &str) -> Result<
     checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
 
     eprintln!("Passphrase changed successfully. Data is unchanged (same VEK).");
+    eprintln!("Note: rekey does not rotate the volume key. Anyone who already holds the key, or an \
+               older copy of the image and its old passphrase, keeps access.");
     Ok(())
 }
 
@@ -2815,6 +2832,8 @@ fn run_rekey_v2(
     checkpoint_commit(dev, sb, alloc).map_err(|e| format!("commit: {}", e))?;
 
     eprintln!("Passphrase changed successfully. Data is unchanged (same VEK).");
+    eprintln!("Note: rekey does not rotate the volume key. Anyone who already holds the key, or an \
+               older copy of the image and its old passphrase, keeps access.");
     Ok(())
 }
 
@@ -2839,145 +2858,17 @@ fn run_rekey_v2(
 /// Every crash state is therefore either a valid v1 image (old keybag block
 /// and old record intact) or a valid v2 image — never something in between.
 fn run_migrate(image: &str, passphrase: &str) -> Result<(), String> {
-    use engram_fs::block::zero_block;
-    use engram_fs::checkpoint::checkpoint_commit;
-    use engram_fs::crypto::{vek_id, CkbEntry, ContainerKeybag, Keybag, VolumeKeybag,
-                            SLOT_KIND_PASSPHRASE};
-    use engram_fs::volume::VolumeCatalog;
-    use rand::RngCore;
-
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
-
-    if sb.ckb_block != 0 {
-        return Err("image already has a container keybag — it is already on \
-                    the v2 key hierarchy".into());
-    }
-
-    let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false)?;
-    // The same predicate the other v1 keybag paths use — `encrypted` with a
-    // keybag block — narrowed to the v1 volume-wide family: mode 2 (per-file)
-    // has no volume-wide target to migrate to, and modes >= 3 are v2 already.
-    if !record.encrypted || record.keybag_block == 0 {
-        return Err("volume is not encrypted — nothing to migrate".into());
-    }
-    if record.encryption_mode >= 3 {
-        return Err("volume already uses the v2 key hierarchy".into());
-    }
-    if record.encryption_mode == 2 {
-        return Err("volume uses per-file v1 encryption — migrate covers \
-                    volume-wide v1 (modes 0/1) only".into());
-    }
-
-    // Proof BEFORE any write: the passphrase must recover the VEK from the
-    // v1 keybag, or nothing below may happen.
-    let mut kb_block = zero_block();
-    dev.read_block_plain(record.keybag_block, &mut kb_block)
-        .map_err(|e| format!("read keybag: {}", e))?;
-    let keybag = Keybag::from_block(&kb_block)
-        .map_err(|e| format!("parse keybag: {}", e))?;
-    let vek = keybag.unlock(passphrase.as_bytes())
-        .map_err(|e| format!("unlock keybag: {}", e))?;
-
-    // Build the v2 volume keybag around that SAME VEK, under a fresh random
-    // volume UUID (the salt input that binds the slot to this volume).
-    let mut volume_uuid = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut volume_uuid);
-    let mut vkb = VolumeKeybag::new(volume_uuid);
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    vkb.slots_mut()[0]
-        .fill(&volume_uuid, &vek, passphrase.as_bytes(), SLOT_KIND_PASSPHRASE, b"", created)
-        .map_err(|e| format!("create keybag: {}", e))?;
-    vkb.vek_id = vek_id(&volume_uuid, &vek);
-    vkb.set_generation(1);
-
-    // Four FRESH blocks. record.keybag_block is never reused — overwriting
-    // the v1 keybag before the commit is what made the first cut of this
-    // unrecoverable (FINDING 1).
-    let vkb_block = alloc.alloc().map_err(|e| format!("alloc keybag block: {}", e))?;
-    let vkb_mirror = alloc.alloc().map_err(|e| format!("alloc keybag mirror: {}", e))?;
-    let ckb_block = alloc.alloc().map_err(|e| format!("alloc container keybag: {}", e))?;
-    let ckb_mirror = alloc.alloc().map_err(|e| format!("alloc container keybag mirror: {}", e))?;
-
-    let vkb_data = vkb.to_block();
-    dev.write_block_plain(vkb_block, &vkb_data)
-        .map_err(|e| format!("write keybag: {}", e))?;
-    dev.write_block_plain(vkb_mirror, &vkb_data)
-        .map_err(|e| format!("write keybag mirror: {}", e))?;
-
-    let mut ckb = ContainerKeybag::new();
-    ckb.set_generation(1);
-    ckb.upsert(CkbEntry {
-        volume_uuid,
-        vkb_block,
-        vkb_mirror,
-        vkb_generation: vkb.generation(),
-        vek_id: vkb.vek_id,
-        flags: 0,
-    });
-    let ckb_data = ckb.to_block();
-    dev.write_block_plain(ckb_block, &ckb_data)
-        .map_err(|e| format!("write container keybag: {}", e))?;
-    dev.write_block_plain(ckb_mirror, &ckb_data)
-        .map_err(|e| format!("write container keybag mirror: {}", e))?;
-    // The keybags must be durable before the checkpoint that points at them.
-    dev.sync().map_err(|e| format!("sync keybags: {}", e))?;
-
-    // ── POINT OF NO RETURN ───────────────────────────────────────────
-    // The record flip + the superblock locator, in one commit. Before it:
-    // a valid v1 image. After it: a valid v2 image.
-    let mut updated = record.clone();
-    updated.encryption_mode = 3;
-    updated.volume_uuid = volume_uuid;
-    updated.keybag_block = vkb_block;
-    updated.vkb_mirror = vkb_mirror;
-
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-    let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
-    catalog.update(&dev, &mut alloc, &mut container_omap, &updated)
-        .map_err(|e| format!("update volume record: {}", e))?;
-    container_omap.flush(&dev, &mut alloc)
-        .map_err(|e| format!("flush container omap: {}", e))?;
-
-    sb.container_omap_root = container_omap.root();
-    sb.container_omap_next_oid = container_omap.next_oid();
-    sb.volume_catalog_root = catalog.root();
-    sb.ckb_block = ckb_block;
-    sb.ckb_mirror = ckb_mirror;
-    sb.ckb_generation = ckb.generation();
-    sb.ckb_crc32c = engram_fs::checksum::crc32c(&ckb_data);
-    alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
-    sb.refcount_tree_root = alloc.refcount_tree_root();
-    sb.checksum_tree_root = alloc.checksum_tree_root();
-    checkpoint_commit(&mut dev, &mut sb, &mut alloc).map_err(|e| format!("commit: {}", e))?;
-
-    // AFTER the commit: release the v1 keybag block. A crash losing this
-    // second commit leaves an allocated-but-unreferenced block — the next
-    // fsck reports and reclaims it; the volume is already fully v2. The same
-    // is true of an ERROR here: the point of no return is behind us, the
-    // image is fully v2 and re-migrate would be refused, so a janitorial
-    // failure is reported as success-with-a-warning, not "migrate failed".
-    let release_old_keybag = (|| -> Result<(), String> {
-        alloc.unref_block(record.keybag_block)
-            .map_err(|e| format!("release v1 keybag block: {}", e))?;
-        alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
-        sb.refcount_tree_root = alloc.refcount_tree_root();
-        sb.checksum_tree_root = alloc.checksum_tree_root();
-        checkpoint_commit(&mut dev, &mut sb, &mut alloc)
-            .map_err(|e| format!("commit: {}", e))?;
-        Ok(())
-    })();
-    if let Err(e) = release_old_keybag {
+    let release = engram_fs::migrate::migrate_v1_to_v2(&mut dev, &mut alloc, &mut sb, passphrase)?;
+    if let Err(e) = release {
         eprintln!("migrate: the volume IS migrated — the v2 commit already \
                    landed. Only releasing the old v1 keybag block failed \
-                   ({}); fsck will reclaim it.", e);
+                   ({}). Its bytes still open with the old passphrase until \
+                   `fsck --repair` zeroes and frees it.", e);
     }
 
-    eprintln!("Migrated volume '{}' to the v2 key hierarchy (mode 3). \
-               Data is unchanged (same VEK); the passphrase still opens it.",
-        record.name);
+    eprintln!("Migrated volume 'root' to the v2 key hierarchy (mode 3). \
+               Data is unchanged (same VEK); the passphrase still opens it.");
     Ok(())
 }
 
