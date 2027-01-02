@@ -16,6 +16,7 @@ pub mod volume;
 pub mod clone;
 pub mod fuse_fs;
 pub mod imagelock;
+pub mod migrate;
 #[cfg(test)]
 pub mod faultdev;
 pub mod fsck;

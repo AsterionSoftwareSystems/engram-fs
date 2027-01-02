@@ -444,3 +444,77 @@ fn zz_t2150_f18_migrate_then_rekey_leaves_v1_keybag_openable() {
     assert!(!old_opens,
         "the freed v1 keybag block still unwraps the volume key with the revoked passphrase");
 }
+
+// ── t-2153, #18 residual: migrate's crash points ──
+
+fn v1_keybag_opens(dev: &BlockDevice, block: BlockAddress, pass: &[u8]) -> bool {
+    let mut raw = zero_block();
+    dev.read_block_raw(block, &mut raw).unwrap();
+    crate::crypto::Keybag::from_block(&raw).map_or(false, |kb| kb.unlock(pass).is_ok())
+}
+
+/// Fail every write of a migrate in turn. Each outcome must open with the
+/// passphrase: either still v1 (record and v1 keybag intact) or v2. Where it
+/// is v2 and the v1 keybag survived (the crash came before the release),
+/// `fsck --repair` must zero it and free it.
+#[test]
+fn t2153_f18_migrate_every_crash_point_leaves_an_openable_image() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().join("base.img");
+    let pass = "made-up-pass-18b";
+    let v1_block = forge_v1(&base, pass.as_bytes());
+
+    let total = {
+        let p = dir.path().join("probe.img");
+        std::fs::copy(&base, &p).unwrap();
+        let (mut dev, mut sb, mut alloc) = open(&p);
+        let a = crate::faultdev::Armed::measuring();
+        crate::migrate::migrate_v1_to_v2(&mut dev, &mut alloc, &mut sb, pass).unwrap().unwrap();
+        let n = crate::faultdev::writes_seen();
+        drop(a);
+        n
+    };
+    assert!(total > 4);
+
+    let (mut saw_v1, mut saw_v2_leftover) = (false, false);
+    for k in 1..=total {
+        let img = dir.path().join(format!("k{}.img", k));
+        std::fs::copy(&base, &img).unwrap();
+        {
+            let (mut dev, mut sb, mut alloc) = open(&img);
+            let a = crate::faultdev::Armed::measuring();
+            a.rearm(k, crate::faultdev::Fault::Fail);
+            let _ = crate::migrate::migrate_v1_to_v2(&mut dev, &mut alloc, &mut sb, pass);
+        }
+        let (dev, sb, _alloc) = open(&img);
+        let (rec, _) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        if rec.encryption_mode < 3 {
+            saw_v1 = true;
+            assert_eq!(rec.keybag_block, v1_block, "k={}: v1 record lost its keybag", k);
+            assert!(v1_keybag_opens(&dev, v1_block, pass.as_bytes()),
+                "k={}: the image is still v1 but its keybag no longer opens", k);
+            continue;
+        }
+        let vkb = crate::fuse_fs::read_volume_keybag(&dev, rec.keybag_block, rec.vkb_mirror).unwrap();
+        assert!(vkb.unlock(pass.as_bytes()).is_ok(), "k={}: v2 keybag does not open", k);
+        if !v1_keybag_opens(&dev, v1_block, pass.as_bytes()) {
+            continue;
+        }
+        saw_v2_leftover = true;
+        drop((dev, sb));
+        // The v2 commit releases, so the v1 block is already an orphan; the
+        // operator repairs.
+        // The repair the operator runs (the binary sets up every key). Its
+        // exit status is not asserted: on this fixture the repair's own
+        // commit leaves two superseded allocator nodes behind, on main too
+        // (reported separately, t-2153). What #18 needs is below.
+        let _ = std::process::Command::new(engram_bin())
+            .args(["fsck", img.to_str().unwrap(), "--repair", "--yes", "--passphrase", pass])
+            .output().unwrap();
+        let (dev, _, alloc) = open(&img);
+        assert!(!alloc.is_used(v1_block).unwrap(), "k={}: the v1 keybag block was not freed", k);
+        assert!(!v1_keybag_opens(&dev, v1_block, pass.as_bytes()),
+            "k={}: after repair the freed v1 keybag still opens with the old passphrase", k);
+    }
+    assert!(saw_v1 && saw_v2_leftover, "the sweep must reach both sides of the v2 commit");
+}

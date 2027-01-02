@@ -3581,6 +3581,25 @@ fn repair_namespace(
     Ok(total)
 }
 
+/// Before repair frees an orphan: if it still holds a v1 keybag, zero it
+/// (t-2153, #18 residual). A migrate that crashes after its v2 commit, or
+/// whose release step fails, leaves the v1 keybag block allocated and
+/// unreferenced, and its bytes still unwrap the VEK with the old passphrase,
+/// even after a rekey revoked that passphrase in the v2 keybag. Freeing
+/// alone would keep those bytes until the block is reused. Nothing reaches
+/// an orphan, so overwriting it is safe whenever it is freed.
+fn scrub_orphan_keybag(dev: &BlockDevice, addr: u64) -> Result<(), String> {
+    let mut raw = crate::block::zero_block();
+    if dev.read_block_raw(addr, &mut raw).is_err() {
+        return Ok(());
+    }
+    if crate::crypto::Keybag::from_block(&raw).is_ok() {
+        dev.write_block_plain(addr, &crate::block::zero_block())
+            .map_err(|e| format!("repair: zero orphaned v1 keybag at block {}: {}", addr, e))?;
+    }
+    Ok(())
+}
+
 /// Categories of Error or Critical findings that mean a walk fell short, so
 /// the set of reachable blocks is incomplete and anything freed as an orphan
 /// may be live. Sorted, without duplicates.
@@ -3768,6 +3787,7 @@ pub fn fsck_repair(
             .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
         let held_at_start = durable.as_ref().map_or(false, |d| d.contains(&addr));
         if used && !reachable.contains(&addr) && !held_at_start {
+            scrub_orphan_keybag(dev, addr)?;
             alloc.force_free(addr)
                 .map_err(|e| format!("repair: force_free orphan block {}: {}", addr, e))?;
             repair_report.orphans_freed += 1;
@@ -3832,6 +3852,7 @@ pub fn fsck_repair(
                 let used = alloc.is_used(addr)
                     .map_err(|e| format!("repair: read bitmap for block {}: {}", addr, e))?;
                 if used && !reach.contains(&addr) {
+                    scrub_orphan_keybag(dev, addr)?;
                     alloc.force_free(addr)
                         .map_err(|e| format!("repair: free retired block {}: {}", addr, e))?;
                     freed += 1;
