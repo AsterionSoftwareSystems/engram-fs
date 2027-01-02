@@ -1,0 +1,25 @@
+[package]
+name = "engram-fs"
+version = "0.7.0"
+edition = "2021"
+description = "Virtual filesystem with APFS-like structure (Linux/macOS FUSE frontend)"
+license = "GPL-3.0-only"
+
+[lib]
+name = "engram_fs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "engram-fs"
+path = "src/main.rs"
+
+[dependencies]
+engram-core = { path = "../engram-core" }
+fuser = { version = "0.15", features = ["abi-7-31"] }
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"
+ctrlc = "3.4"
+
+[dev-dependencies]
+tempfile = "3"

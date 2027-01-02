@@ -9,8 +9,8 @@
 //! It never touches an image, never writes a file and never mutates anything,
 //! so it is safe to run anywhere (§11.3).
 
-use engram_fs::ctl::args::{self, Format, Parsed};
-use engram_fs::ctl::{schema_for, SPEC_VERSION};
+use engram_core::ctl::args::{self, Format, Parsed};
+use engram_core::ctl::{schema_for, SPEC_VERSION};
 
 fn argv(items: &[&str]) -> Vec<String> {
     let mut out = vec!["engramctl".to_string()];
@@ -424,7 +424,7 @@ fn envelope(out: &Output) -> Json {
 fn image(dir: &tempfile::TempDir, name: &str) -> String {
     let path = dir.path().join(name);
     let path = path.to_string_lossy().to_string();
-    engram_fs::fuse_fs::mkfs(&path, 4096).expect("mkfs");
+    engram_core::fuse_fs::mkfs(&path, 4096).expect("mkfs");
     path
 }
 
@@ -738,7 +738,7 @@ fn every_read_only_command_emits_a_parsable_envelope() {
 fn the_diagnostic_registry_is_ascii_and_well_formed() {
     // §0.5: ASCII only in everything engramctl emits — the registry is printed
     // verbatim by `diag codes` and quoted in every diagnostic line.
-    for entry in engram_fs::ctl::diag::REGISTRY {
+    for entry in engram_core::ctl::diag::REGISTRY {
         assert!(entry.code.is_ascii(), "code {:?}", entry.code);
         assert!(entry.title.is_ascii(), "title of {}: {:?}", entry.code, entry.title);
         assert!(entry.hint.is_ascii(), "hint of {}: {:?}", entry.code, entry.hint);

@@ -108,7 +108,7 @@ fn main() {
     // both hand out the same blocks. One gate for every mutating verb —
     // adding a command without adding it here fails safe (unguarded reads).
     if let Some(image) = mutating_target(&args) {
-        if let Err(e) = engram_fs::fuse_fs::ensure_not_mounted(image) {
+        if let Err(e) = engram_core::fuse_fs::ensure_not_mounted(image) {
             eprintln!("Error: {}", e);
             process::exit(2);
         }
@@ -134,7 +134,7 @@ fn main() {
                     }
                 };
                 let passphrase = args[5].as_bytes();
-                if let Err(e) = engram_fs::fuse_fs::mkfs_encrypted(image, blocks, passphrase) {
+                if let Err(e) = engram_core::fuse_fs::mkfs_encrypted(image, blocks, passphrase) {
                     eprintln!("mkfs --encrypt failed: {}", e);
                     process::exit(1);
                 }
@@ -157,9 +157,9 @@ fn main() {
                 };
                 let all = args.iter().any(|a| a == "--checksum-all");
                 let r = if all {
-                    engram_fs::fuse_fs::mkfs_checksummed(image, blocks)
+                    engram_core::fuse_fs::mkfs_checksummed(image, blocks)
                 } else {
-                    engram_fs::fuse_fs::mkfs(image, blocks)
+                    engram_core::fuse_fs::mkfs(image, blocks)
                 };
                 if let Err(e) = r {
                     eprintln!("mkfs failed: {}", e);
@@ -177,7 +177,7 @@ fn main() {
                 process::exit(1);
             }
             let image = &args[2];
-            if let Err(e) = engram_fs::fuse_fs::populate_test_data(image) {
+            if let Err(e) = engram_core::fuse_fs::populate_test_data(image) {
                 eprintln!("populate failed: {}", e);
                 process::exit(1);
             }
@@ -237,10 +237,10 @@ fn main() {
             }
             let pass_bytes = passphrase.as_ref().map(|p| p.as_bytes());
             let result = if args[1] == "mount-ro" {
-                engram_fs::fuse_fs::mount_readonly_volume_with_passphrase(
+                engram_fs::mount::mount_readonly_volume_with_passphrase(
                     image, mountpoint, &volume_name, pass_bytes)
             } else {
-                engram_fs::fuse_fs::mount_readwrite_with_prune(
+                engram_fs::mount::mount_readwrite_with_prune(
                     image, mountpoint, &volume_name, pass_bytes, auto_snapshot,
                     max_auto_snapshots)
             };
@@ -258,7 +258,7 @@ fn main() {
             }
             let image = &args[2];
             let outdir = &args[3];
-            let mut opts = engram_fs::rescue::RescueOptions::default();
+            let mut opts = engram_core::rescue::RescueOptions::default();
             for a in &args[4..] {
                 match a.as_str() {
                     "--report-only" => opts.report_only = true,
@@ -269,7 +269,7 @@ fn main() {
                     }
                 }
             }
-            match engram_fs::rescue::rescue(
+            match engram_core::rescue::rescue(
                 std::path::Path::new(image), std::path::Path::new(outdir), &opts)
             {
                 Ok(report) => {
@@ -529,7 +529,7 @@ fn main() {
                 usage();
                 process::exit(1);
             }
-            let result = engram_fs::fuse_fs::mount_snapshot(&args[2], &args[3], &args[4]);
+            let result = engram_fs::mount::mount_snapshot(&args[2], &args[3], &args[4]);
             if let Err(e) = result {
                 eprintln!("mount-snap failed: {}", e);
                 process::exit(1);
@@ -775,7 +775,7 @@ fn main() {
                             }
                         }
                     }
-                    if let Err(e) = engram_fs::fuse_fs::volume_create(image, name, quota, reserve, passphrase.as_deref().map(|p| p.as_bytes())) {
+                    if let Err(e) = engram_core::fuse_fs::volume_create(image, name, quota, reserve, passphrase.as_deref().map(|p| p.as_bytes())) {
                         eprintln!("volume create failed: {}", e);
                         process::exit(1);
                     }
@@ -801,7 +801,7 @@ fn main() {
                             }
                         }
                     }
-                    if let Err(e) = engram_fs::fuse_fs::volume_delete(
+                    if let Err(e) = engram_core::fuse_fs::volume_delete(
                         &args[3], &args[4],
                         passphrase.as_deref().map(|p| p.as_bytes())) {
                         eprintln!("volume delete failed: {}", e);
@@ -814,7 +814,7 @@ fn main() {
                         usage();
                         process::exit(1);
                     }
-                    if let Err(e) = engram_fs::fuse_fs::volume_list(&args[3]) {
+                    if let Err(e) = engram_core::fuse_fs::volume_list(&args[3]) {
                         eprintln!("volume list failed: {}", e);
                         process::exit(1);
                     }
@@ -895,7 +895,7 @@ fn main() {
                     }
                 };
             }
-            match engram_fs::fuse_fs::compress_file(image, path, level) {
+            match engram_core::fuse_fs::compress_file(image, path, level) {
                 Ok(stats) => {
                     if stats.blocks_after < stats.blocks_before || stats.original_size == 0 {
                         eprintln!("Compressed '{}': {} → {} bytes ({:.1}x), {} → {} blocks",
@@ -921,7 +921,7 @@ fn main() {
             }
             let image = &args[2];
             let path = &args[3];
-            match engram_fs::fuse_fs::decompress_file(image, path) {
+            match engram_core::fuse_fs::decompress_file(image, path) {
                 Ok(()) => {
                     eprintln!("Decompressed '{}'", path);
                 }
@@ -1033,7 +1033,7 @@ fn main() {
             let mut analyze_only = false;
             let mut dry_run = false;
             let mut online = false;
-            let mut threshold = engram_fs::defrag::DEFAULT_THRESHOLD;
+            let mut threshold = engram_core::defrag::DEFAULT_THRESHOLD;
             let mut volume_name = "root".to_string();
             let mut passphrase: Option<String> = None;
             // The positional argument is the first thing that is not a flag,
@@ -1233,22 +1233,22 @@ fn main() {
 // ── Diagnostic tool helpers ─────────────────────────────────────────
 
 fn open_image(image: &str) -> Result<(
-    engram_fs::block::BlockDevice,
-    engram_fs::allocator::Allocator,
-    engram_fs::superblock::Superblock,
+    engram_core::block::BlockDevice,
+    engram_core::allocator::Allocator,
+    engram_core::superblock::Superblock,
 ), String> {
     open_image_with_passphrase(image, None)
 }
 
 fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
-    engram_fs::block::BlockDevice,
-    engram_fs::allocator::Allocator,
-    engram_fs::superblock::Superblock,
+    engram_core::block::BlockDevice,
+    engram_core::allocator::Allocator,
+    engram_core::superblock::Superblock,
 ), String> {
     use std::path::Path;
-    use engram_fs::block::BlockDevice;
-    use engram_fs::checkpoint::checkpoint_recover;
-    use engram_fs::allocator::Allocator;
+    use engram_core::block::BlockDevice;
+    use engram_core::checkpoint::checkpoint_recover;
+    use engram_core::allocator::Allocator;
 
     let path = Path::new(image);
     let mut dev = BlockDevice::open(path)
@@ -1284,9 +1284,9 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
     if let Some(pass) = passphrase {
         let mut last_err: Option<String> = None;
         let names: Vec<String> = {
-            let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+            let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
             if sb.volume_catalog_root != 0 {
-                let catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+                let catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
                 catalog.list(&dev, &container_omap)
                     .map_err(|e| format!("list volumes: {}", e))?
                     .into_iter()
@@ -1298,11 +1298,11 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
             }
         };
         for name in names {
-            let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, &name, false)?;
+            let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, &name, false)?;
             if !record.encrypted {
                 continue;
             }
-            match engram_fs::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes()) {
+            match engram_core::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes()) {
                 Ok(_) => { last_err = None; break; }
                 Err(e) => { last_err = Some(e); }
             }
@@ -1327,9 +1327,9 @@ fn open_image_with_passphrase(image: &str, passphrase: Option<&str>) -> Result<(
 /// demand a credential and name a volume, while the image held two.
 fn volume_wide_encrypted_volumes(image: &str) -> Result<Vec<(String, u8)>, String> {
     use std::path::Path;
-    use engram_fs::block::BlockDevice;
-    use engram_fs::checkpoint::checkpoint_recover;
-    use engram_fs::volume::VolumeCatalog;
+    use engram_core::block::BlockDevice;
+    use engram_core::checkpoint::checkpoint_recover;
+    use engram_core::volume::VolumeCatalog;
 
     let mut dev = BlockDevice::open(Path::new(image))
         .map_err(|e| format!("open image: {}", e))?;
@@ -1342,7 +1342,7 @@ fn volume_wide_encrypted_volumes(image: &str) -> Result<Vec<(String, u8)>, Strin
     }
 
     let catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let volumes = catalog.list(&dev, &container_omap)
         .map_err(|e| format!("list volumes: {}", e))?;
     // Mirror `unlock_volume`'s own test rather than `== 1`: it installs a device
@@ -1408,7 +1408,7 @@ fn require_passphrase_for_encrypted(
 fn run_fsck(image: &str, passphrase: Option<&str>) -> Result<bool, String> {
     require_passphrase_for_encrypted(image, "fsck", passphrase)?;
     let (mut dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
-    let report = engram_fs::fsck::fsck(&mut dev, &alloc, &sb);
+    let report = engram_core::fsck::fsck(&mut dev, &alloc, &sb);
     eprintln!("Image:               {} ({} blocks, {} bytes)",
         image, sb.block_count, sb.block_count * 4096);
     eprintln!("{}", report);
@@ -1423,7 +1423,7 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
 
     if !yes {
         // Dry-run mode: show what would be repaired.
-        let plan = engram_fs::fsck::fsck_repair_plan(&mut dev, &alloc, &sb);
+        let plan = engram_core::fsck::fsck_repair_plan(&mut dev, &alloc, &sb);
         eprintln!("\n--- Initial fsck ---");
         eprintln!("{}", plan.initial_report);
         eprintln!("--- Repair plan (dry-run) ---");
@@ -1441,7 +1441,7 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
         Ok(plan.initial_report.is_clean())
     } else {
         // Apply repairs.
-        let repair_report = engram_fs::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb)?;
+        let repair_report = engram_core::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb)?;
         eprintln!("\n--- Initial fsck ---");
         eprintln!("{}", repair_report.initial_report);
         eprintln!("--- Repair applied ---");
@@ -1458,7 +1458,7 @@ fn run_fsck_repair(image: &str, yes: bool, passphrase: Option<&str>) -> Result<b
 /// truth. Requires the passphrase for exactly that reason — a keyless rebuild
 /// could only copy whatever the disk holds.
 fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), String> {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     // Only "any" is asked here: the rebuild upgrades the container-wide
     // checksum tree, which needs a credential whenever ANY volume is
@@ -1478,9 +1478,9 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
     }
 
     // Collect first: the rewrite below mutates the tree being walked.
-    let tree = engram_fs::btree::BTree::with_root(sb.checksum_tree_root).plain();
+    let tree = engram_core::btree::BTree::with_root(sb.checksum_tree_root).plain();
     let mut entries: Vec<(u64, u32)> = Vec::new();
-    if sb.checksum_tree_root != 0 && sb.checksum_tree_root != engram_fs::block::BLOCK_ADDR_INVALID {
+    if sb.checksum_tree_root != 0 && sb.checksum_tree_root != engram_core::block::BLOCK_ADDR_INVALID {
         let mut nodes = Vec::new();
         tree.walk_all(&dev, &mut nodes, |k, v| {
             if k.len() >= 8 && v.len() >= 4 {
@@ -1500,7 +1500,7 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
         let mut stored = zero_block();
         dev.read_block_raw(addr, &mut stored)
             .map_err(|e| format!("read block {}: {}", addr, e))?;
-        let stored_crc = engram_fs::checksum::crc32c(&stored);
+        let stored_crc = engram_core::checksum::crc32c(&stored);
         if stored_crc == old_crc {
             // Already ciphertext-covering (or an unencrypted-range block).
             already += 1;
@@ -1510,7 +1510,7 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
         // The volume key is installed; the plain reader decrypts.
         dev.read_block(addr, &mut plain)
             .map_err(|e| format!("read block {}: {}", addr, e))?;
-        if engram_fs::checksum::crc32c(&plain) == old_crc {
+        if engram_core::checksum::crc32c(&plain) == old_crc {
             alloc.record_checksum(addr, stored_crc);
             rewritten += 1;
         } else {
@@ -1530,9 +1530,9 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
     // verified entries are committed, and the sub-version stays where it is
     // while any entry is unverified; the fallback keeps serving those.
     if corrupt == 0 {
-        sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
+        sb.sub_version = engram_core::superblock::CURRENT_SUB_VERSION;
     }
-    engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+    engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
         .map_err(|e| format!("commit: {}", e))?;
 
     if corrupt > 0 {
@@ -1549,7 +1549,7 @@ fn run_rebuild_checksums(image: &str, passphrase: Option<&str>) -> Result<(), St
 }
 
 fn run_scrub(image: &str, full: bool, resume: bool, passphrase: Option<&str>) -> Result<bool, String> {
-    use engram_fs::fsck::{ScrubState, scrub_resumable};
+    use engram_core::fsck::{ScrubState, scrub_resumable};
 
     // Volume-wide encrypted, no credential: scrub still works, against the
     // recorded checksums alone. They cover the bytes ON DISK — ciphertext —
@@ -1573,7 +1573,7 @@ fn run_scrub(image: &str, full: bool, resume: bool, passphrase: Option<&str>) ->
                 return Err("checksums are stale (pre-8k image)".into());
             }
             eprintln!("Scrubbing {} (keyless: recorded checksums vs stored bytes)", image);
-            let report = engram_fs::fsck::scrub_recorded_checksums(&dev, &sb);
+            let report = engram_core::fsck::scrub_recorded_checksums(&dev, &sb);
             eprintln!("{}", report);
             let _ = &mut dev;
             return Ok(report.checksum_errors == 0);
@@ -1625,7 +1625,7 @@ fn fmt_addr(addr: u64) -> String {
 }
 
 fn run_info(image: &str) -> Result<(), String> {
-    use engram_fs::snapshot::SnapshotCatalog;
+    use engram_core::snapshot::SnapshotCatalog;
 
     let (mut dev, alloc, sb) = open_image(image)?;
 
@@ -1654,8 +1654,8 @@ fn run_info(image: &str) -> Result<(), String> {
     eprintln!("    free_blocks:         {}", free);
     eprintln!("    shared_blocks:       {} (refcount cache entries)", shared);
     eprintln!("    refcount_tree_root:  {}", fmt_addr(sb.refcount_tree_root));
-    if sb.checksum_tree_root != 0 && sb.checksum_tree_root != engram_fs::block::BLOCK_ADDR_INVALID {
-        let tree = engram_fs::btree::BTree::with_root(sb.checksum_tree_root).plain();
+    if sb.checksum_tree_root != 0 && sb.checksum_tree_root != engram_core::block::BLOCK_ADDR_INVALID {
+        let tree = engram_core::btree::BTree::with_root(sb.checksum_tree_root).plain();
         let mut n = 0u64;
         let _ = tree.for_each(&dev, |_k, _v| { n += 1; true });
         eprintln!("    checksum_tree_root:  {} ({} data block checksums)", fmt_addr(sb.checksum_tree_root), n);
@@ -1664,8 +1664,8 @@ fn run_info(image: &str) -> Result<(), String> {
     }
     eprintln!();
     if sb.volume_catalog_root != 0 {
-        use engram_fs::volume::VolumeCatalog;
-        use engram_fs::fuse_fs::load_container_omap;
+        use engram_core::volume::VolumeCatalog;
+        use engram_core::fuse_fs::load_container_omap;
         eprintln!("  Volume Catalog");
         eprintln!("    catalog_root:        {}", sb.volume_catalog_root);
         let container_omap = load_container_omap(&sb);
@@ -1702,7 +1702,7 @@ fn run_info(image: &str) -> Result<(), String> {
     if sb.snapshot_catalog_root != 0 {
         eprintln!("    catalog_root:        {}", sb.snapshot_catalog_root);
         let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-        let c_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let c_omap = engram_core::fuse_fs::load_container_omap(&sb);
         match catalog.list(&dev, &c_omap) {
             Ok(snaps) => {
                 eprintln!("    count:               {}", snaps.len());
@@ -1737,7 +1737,7 @@ fn run_label_set(image: &str, label: &str) -> Result<(), String> {
     alloc.flush(&mut dev).map_err(|e| format!("flush allocator: {}", e))?;
     sb.refcount_tree_root = alloc.refcount_tree_root();
     sb.checksum_tree_root = alloc.checksum_tree_root();
-    engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+    engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
         .map_err(|e| format!("checkpoint: {}", e))?;
     dev.sync().map_err(|e| format!("sync: {}", e))?;
     eprintln!("Container label set to: {}", label);
@@ -1746,8 +1746,8 @@ fn run_label_set(image: &str, label: &str) -> Result<(), String> {
 
 fn run_checkpoint_list(image: &str) -> Result<(), String> {
     use std::path::Path;
-    use engram_fs::block::BlockDevice;
-    use engram_fs::checkpoint::checkpoint_list;
+    use engram_core::block::BlockDevice;
+    use engram_core::checkpoint::checkpoint_list;
 
     let mut dev = BlockDevice::open(Path::new(image))
         .map_err(|e| format!("open image: {}", e))?;
@@ -1763,9 +1763,9 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
     // whose blocks the allocator still owns can be restored; the rest are
     // addresses that now belong to other files. Say which is which here, or
     // the list reads as 64 offers when at most two are real.
-    let newest = engram_fs::checkpoint::checkpoint_recover(&mut dev)
+    let newest = engram_core::checkpoint::checkpoint_recover(&mut dev)
         .map_err(|e| format!("read current checkpoint: {}", e))?;
-    let alloc = engram_fs::allocator::Allocator::load(
+    let alloc = engram_core::allocator::Allocator::load(
         &mut dev, newest.checkpoint_seq, newest.bitmap_start, newest.refcount_tree_root,
         newest.block_count, newest.cib_start,
     ).map_err(|e| format!("load allocator: {}", e))?;
@@ -1773,10 +1773,10 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
     eprintln!("Valid checkpoints ({}):", checkpoints.len());
     eprintln!("  {:>6}  {:>12}  {}", "SLOT", "SEQ", "ROLLBACK TARGET");
     for (slot, seq) in &checkpoints {
-        let state = match engram_fs::checkpoint::checkpoint_rollback(&mut dev, *seq) {
+        let state = match engram_core::checkpoint::checkpoint_rollback(&mut dev, *seq) {
             Ok(target) => {
                 let (missing, unwalked) =
-                    engram_fs::fsck::checkpoint_missing_blocks(&dev, &target, &alloc);
+                    engram_core::fsck::checkpoint_missing_blocks(&dev, &target, &alloc);
                 if !unwalked.is_empty() {
                     // The set of referenced blocks is known-short: "nothing
                     // missing" cannot be claimed, and "yes" would be a lie.
@@ -1804,9 +1804,9 @@ fn run_checkpoint_list(image: &str) -> Result<(), String> {
 /// nothing until `sync()`, which the dry-run path never reaches.
 fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Result<(), String> {
     use std::path::Path;
-    use engram_fs::block::BlockDevice;
-    use engram_fs::allocator::Allocator;
-    use engram_fs::checkpoint::{checkpoint_rollback, checkpoint_commit, checkpoint_list, recover_orphans};
+    use engram_core::block::BlockDevice;
+    use engram_core::allocator::Allocator;
+    use engram_core::checkpoint::{checkpoint_rollback, checkpoint_commit, checkpoint_list, recover_orphans};
 
     let mut dev = BlockDevice::open(Path::new(image))
         .map_err(|e| format!("open image: {}", e))?;
@@ -1814,7 +1814,7 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
     // commit must outbid every forward checkpoint, or recovery would still
     // pick the newest one — while the bitmap has already been rewritten for
     // the rolled-back state (use-after-free for the forward state's blocks).
-    let current_max = engram_fs::checkpoint::checkpoint_recover(&mut dev)
+    let current_max = engram_core::checkpoint::checkpoint_recover(&mut dev)
         .map(|s| s.checkpoint_seq)
         .map_err(|e| format!("read current checkpoint: {}", e))?;
     let mut sb = checkpoint_rollback(&mut dev, target_seq)
@@ -1844,7 +1844,7 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
     // those does not restore the old filesystem, it fabricates one over live
     // data — and the orphan sweep below would then free everything the
     // fabricated tree fails to reach. Refuse before writing anything.
-    let (missing, unwalked) = engram_fs::fsck::checkpoint_missing_blocks(&dev, &sb, &alloc);
+    let (missing, unwalked) = engram_core::fsck::checkpoint_missing_blocks(&dev, &sb, &alloc);
     if !unwalked.is_empty() {
         // A generation whose trees will not read has an unknown reference
         // set: nothing it points at can be proved still allocated, so the
@@ -1935,9 +1935,9 @@ fn run_checkpoint_rollback(image: &str, target_seq: u64, dry_run: bool) -> Resul
 }
 
 fn run_snapshot_create(image: &str, name: &str, volume_name: &str) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_create};
-    use engram_fs::checkpoint::checkpoint_commit;
-    use engram_fs::fuse_fs::load_volume;
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_create};
+    use engram_core::checkpoint::checkpoint_commit;
+    use engram_core::fuse_fs::load_volume;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
@@ -1948,7 +1948,7 @@ fn run_snapshot_create(image: &str, name: &str, volume_name: &str) -> Result<(),
     } else {
         SnapshotCatalog::new()
     };
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
 
     let rec = snapshot_create(&dev, &mut alloc, &omap, &sb, &mut catalog, &mut container_omap, name, vol_record.volume_id)
         .map_err(|e| format!("{}", e))?;
@@ -1968,8 +1968,8 @@ fn run_snapshot_create(image: &str, name: &str, volume_name: &str) -> Result<(),
 }
 
 fn run_snapshot_list(image: &str, volume_filter: Option<&str>) -> Result<(), String> {
-    use engram_fs::snapshot::SnapshotCatalog;
-    use engram_fs::fuse_fs::load_volume;
+    use engram_core::snapshot::SnapshotCatalog;
+    use engram_core::fuse_fs::load_volume;
 
     let (dev, _alloc, sb) = open_image(image)?;
 
@@ -1987,7 +1987,7 @@ fn run_snapshot_list(image: &str, volume_filter: Option<&str>) -> Result<(), Str
     };
 
     let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let snapshots = catalog.list(&dev, &container_omap).map_err(|e| format!("{}", e))?;
 
     let filtered: Vec<_> = snapshots.iter()
@@ -2011,14 +2011,14 @@ fn run_snapshot_list(image: &str, volume_filter: Option<&str>) -> Result<(), Str
 /// the snapshot's exclusive space, which is exactly what deletion would free.
 /// Pin a snapshot against deletion, or release the pin.
 fn run_snapshot_lock(image: &str, name: &str, locked: bool) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_set_lock};
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_set_lock};
+    use engram_core::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
     if sb.snapshot_catalog_root == 0 {
         return Err("this image has no snapshots".into());
     }
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let mut catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
 
     snapshot_set_lock(&dev, &mut alloc, &mut catalog, &mut container_omap, name, locked)
@@ -2045,8 +2045,8 @@ fn run_snapshot_lock(image: &str, name: &str, locked: bool) -> Result<(), String
 }
 
 fn run_snapshot_delete(image: &str, name: &str, dry_run: bool) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_delete, snapshot_exclusive_space};
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_delete, snapshot_exclusive_space};
+    use engram_core::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
@@ -2055,7 +2055,7 @@ fn run_snapshot_delete(image: &str, name: &str, dry_run: bool) -> Result<(), Str
     }
 
     let mut catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
 
     if dry_run {
         let rec = catalog.lookup(&dev, &container_omap, name)
@@ -2094,7 +2094,7 @@ fn run_snapshot_delete(image: &str, name: &str, dry_run: bool) -> Result<(), Str
 }
 
 fn run_snapshot_space(image: &str, name: &str) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_exclusive_space};
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_exclusive_space};
 
     let (dev, alloc, sb) = open_image(image)?;
 
@@ -2103,7 +2103,7 @@ fn run_snapshot_space(image: &str, name: &str) -> Result<(), String> {
     }
 
     let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let (blocks, bytes) = snapshot_exclusive_space(&dev, &alloc, &catalog, &container_omap, name)
         .map_err(|e| format!("{}", e))?;
 
@@ -2117,7 +2117,7 @@ fn run_diff(
     to_name: &str,
     passphrase: Option<&str>,
 ) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, SnapshotRecord, snapshot_diff};
+    use engram_core::snapshot::{SnapshotCatalog, SnapshotRecord, snapshot_diff};
 
     let (dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
 
@@ -2126,7 +2126,7 @@ fn run_diff(
     }
 
     let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
 
     // Look up --from snapshot (always a real snapshot name)
     let snap_a = catalog.lookup(&dev, &container_omap, from_name)
@@ -2135,7 +2135,7 @@ fn run_diff(
     // --to can be "live" (current state) or a snapshot name
     let snap_b = if to_name == "live" {
         // Build a pseudo-record from the current superblock state
-        let (record, _omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false)?;
+        let (record, _omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false)?;
         SnapshotRecord {
             name: "live".to_string(),
             created: 0,
@@ -2161,22 +2161,22 @@ fn run_diff(
         eprintln!("{} change(s) between '{}' and '{}':", entries.len(), from_name, to_name);
         for entry in &entries {
             let size_info = match entry.change {
-                engram_fs::snapshot::ChangeType::Added => {
+                engram_core::snapshot::ChangeType::Added => {
                     format!("  ({} bytes)", entry.new_size.unwrap_or(0))
                 }
-                engram_fs::snapshot::ChangeType::Deleted => {
+                engram_core::snapshot::ChangeType::Deleted => {
                     format!("  ({} bytes)", entry.old_size.unwrap_or(0))
                 }
-                engram_fs::snapshot::ChangeType::Modified => {
+                engram_core::snapshot::ChangeType::Modified => {
                     format!("  ({} → {} bytes)",
                         entry.old_size.unwrap_or(0),
                         entry.new_size.unwrap_or(0))
                 }
             };
             let type_str = match entry.inode_type {
-                engram_fs::inode::InodeType::File => "File",
-                engram_fs::inode::InodeType::Directory => "Dir",
-                engram_fs::inode::InodeType::Symlink => "Sym",
+                engram_core::inode::InodeType::File => "File",
+                engram_core::inode::InodeType::Directory => "Dir",
+                engram_core::inode::InodeType::Symlink => "Sym",
             };
             eprintln!("  {}  {} {}{}", entry.change, type_str, entry.name, size_info);
         }
@@ -2190,7 +2190,7 @@ fn run_history(
     path: Option<&str>,
     passphrase: Option<&str>,
 ) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_open};
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_open};
 
     let (mut dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
 
@@ -2200,7 +2200,7 @@ fn run_history(
     }
 
     let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let mut snapshots = catalog.list(&dev, &container_omap).map_err(|e| format!("{}", e))?;
 
     if snapshots.is_empty() {
@@ -2272,19 +2272,19 @@ fn format_timestamp_ns(ns: u64) -> String {
     let mm = (time_of_day % secs_per_hour) / secs_per_min;
     let ss = time_of_day % secs_per_min;
 
-    let (y, m, d) = engram_fs::fuse_fs::civil_from_days(days as i64);
+    let (y, m, d) = engram_core::fuse_fs::civil_from_days(days as i64);
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, hh, mm, ss)
 }
 
 fn run_clone(image: &str, src_path: &str, dest_path: &str) -> Result<(), String> {
-    use engram_fs::clone::{clone_file_with_omap, clone_directory_with_omap};
-    use engram_fs::inode::{InodeType, ROOT_INODE};
-    use engram_fs::volume::Volume;
+    use engram_core::clone::{clone_file_with_omap, clone_directory_with_omap};
+    use engram_core::inode::{InodeType, ROOT_INODE};
+    use engram_core::volume::Volume;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
     // Load volume and omap from catalog or legacy superblock.
-    let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true)
+    let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true)
         .map_err(|e| format!("load volume: {}", e))?;
     let mut omap = omap;
     let mut vol = Volume::open_versioned(record, sb.sampling_factor);
@@ -2332,7 +2332,7 @@ fn run_clone(image: &str, src_path: &str, dest_path: &str) -> Result<(), String>
     // Persist through the shared path: the volume catalog is the authority on
     // a multi-volume image, and updating only the legacy superblock fields
     // left it pointing at blocks the omap flush had already freed.
-    engram_fs::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
+    engram_core::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
 
     Ok(())
 }
@@ -2344,10 +2344,10 @@ fn run_restore(
     dest_path: &str,
     passphrase: Option<&str>,
 ) -> Result<(), String> {
-    use engram_fs::clone::{restore_file_from_snapshot, restore_dir_from_snapshot};
-    use engram_fs::inode::{InodeType, ROOT_INODE};
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_open};
-    use engram_fs::volume::Volume;
+    use engram_core::clone::{restore_file_from_snapshot, restore_dir_from_snapshot};
+    use engram_core::inode::{InodeType, ROOT_INODE};
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_open};
+    use engram_core::volume::Volume;
 
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
 
@@ -2360,13 +2360,13 @@ fn run_restore(
         return Err("no snapshots exist in this image".into());
     }
     let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let snap_record = catalog.lookup(&dev, &container_omap, snapshot_name)
         .map_err(|e| format!("{}", e))?;
     let snap_vol_id = if snap_record.volume_id == 0 { 1 } else { snap_record.volume_id };
 
     let volume_name = if sb.volume_catalog_root != 0 {
-        let vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.list(&dev, &container_omap)
             .map_err(|e| format!("volume catalog: {}", e))?
             .into_iter()
@@ -2379,7 +2379,7 @@ fn run_restore(
         "root".to_string()
     };
 
-    let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, &volume_name, true)
+    let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, &volume_name, true)
         .map_err(|e| format!("load volume: {}", e))?;
     let mut omap = omap;
     let mut vol = Volume::open_versioned(record, sb.sampling_factor);
@@ -2428,7 +2428,7 @@ fn run_restore(
     // Persist through the shared path: the volume catalog is the authority on
     // a multi-volume image, and updating only the legacy superblock fields
     // left it pointing at blocks the omap flush had already freed.
-    engram_fs::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
+    engram_core::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
 
     Ok(())
 }
@@ -2449,10 +2449,10 @@ fn parse_vol_path(spec: &str) -> Result<(&str, &str), String> {
 }
 
 fn run_move(image: &str, src_spec: &str, dst_spec: &str) -> Result<(), String> {
-    use engram_fs::inode::ROOT_INODE;
-    use engram_fs::volume::{Volume, VolumeCatalog, move_file_cross_volume};
-    use engram_fs::checkpoint::checkpoint_commit;
-    use engram_fs::fuse_fs::load_volume;
+    use engram_core::inode::ROOT_INODE;
+    use engram_core::volume::{Volume, VolumeCatalog, move_file_cross_volume};
+    use engram_core::checkpoint::checkpoint_commit;
+    use engram_core::fuse_fs::load_volume;
 
     let (src_vol_name, src_path) = parse_vol_path(src_spec)?;
     let (dst_vol_name, dst_path) = parse_vol_path(dst_spec)?;
@@ -2521,7 +2521,7 @@ fn run_move(image: &str, src_spec: &str, dst_spec: &str) -> Result<(), String> {
     dst_vol.record.next_oid = dst_omap.next_oid();
 
     // Update volume catalog.
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
     catalog.update(&dev, &mut alloc, &mut container_omap, &src_vol.record)
         .map_err(|e| format!("update src volume in catalog: {}", e))?;
@@ -2560,8 +2560,8 @@ fn run_move(image: &str, src_spec: &str, dst_spec: &str) -> Result<(), String> {
 }
 
 fn run_volume_rename(image: &str, old_name: &str, new_name: &str) -> Result<(), String> {
-    use engram_fs::volume::VolumeCatalog;
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::volume::VolumeCatalog;
+    use engram_core::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
@@ -2569,7 +2569,7 @@ fn run_volume_rename(image: &str, old_name: &str, new_name: &str) -> Result<(), 
         return Err("image has no volume catalog".into());
     }
 
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
     catalog.rename(&dev, &mut alloc, &mut container_omap, old_name, new_name)
         .map_err(|e| format!("{}", e))?;
@@ -2589,8 +2589,8 @@ fn run_volume_rename(image: &str, old_name: &str, new_name: &str) -> Result<(), 
 }
 
 fn run_volume_set_quota(image: &str, name: &str, blocks: u64) -> Result<(), String> {
-    use engram_fs::volume::VolumeCatalog;
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::volume::VolumeCatalog;
+    use engram_core::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
@@ -2598,7 +2598,7 @@ fn run_volume_set_quota(image: &str, name: &str, blocks: u64) -> Result<(), Stri
         return Err("image has no volume catalog".into());
     }
 
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
     catalog.set_quota(&dev, &mut alloc, &mut container_omap, name, blocks)
         .map_err(|e| format!("{}", e))?;
@@ -2622,8 +2622,8 @@ fn run_volume_set_quota(image: &str, name: &str, blocks: u64) -> Result<(), Stri
 }
 
 fn run_volume_set_reserve(image: &str, name: &str, blocks: u64) -> Result<(), String> {
-    use engram_fs::volume::VolumeCatalog;
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::volume::VolumeCatalog;
+    use engram_core::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
@@ -2631,7 +2631,7 @@ fn run_volume_set_reserve(image: &str, name: &str, blocks: u64) -> Result<(), St
         return Err("image has no volume catalog".into());
     }
 
-    let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
     catalog.set_reserve(&dev, &mut alloc, &mut container_omap, name, blocks, sb.block_count)
         .map_err(|e| format!("{}", e))?;
@@ -2655,14 +2655,14 @@ fn run_volume_set_reserve(image: &str, name: &str, blocks: u64) -> Result<(), St
 }
 
 fn run_rekey(image: &str, old_passphrase: &str, new_passphrase: &str) -> Result<(), String> {
-    use engram_fs::crypto::Keybag;
-    use engram_fs::block::zero_block;
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::crypto::Keybag;
+    use engram_core::block::zero_block;
+    use engram_core::checkpoint::checkpoint_commit;
 
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
 
     // Find the encrypted volume (check root first, then scan catalog).
-    let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false)?;
+    let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false)?;
     if !record.encrypted || record.keybag_block == 0 {
         return Err("volume is not encrypted — nothing to rekey".into());
     }
@@ -2737,21 +2737,21 @@ fn run_rekey(image: &str, old_passphrase: &str, new_passphrase: &str) -> Result<
 ///     than the checkpoint that names it — fsck's torn-rekey warning
 ///     applies, and any commit re-vouches it.
 fn run_rekey_v2(
-    dev: &mut engram_fs::block::BlockDevice,
-    alloc: &mut engram_fs::allocator::Allocator,
-    sb: &mut engram_fs::superblock::Superblock,
-    record: &engram_fs::volume::VolumeRecord,
+    dev: &mut engram_core::block::BlockDevice,
+    alloc: &mut engram_core::allocator::Allocator,
+    sb: &mut engram_core::superblock::Superblock,
+    record: &engram_core::volume::VolumeRecord,
     old_passphrase: &str,
     new_passphrase: &str,
 ) -> Result<(), String> {
-    use engram_fs::checkpoint::checkpoint_commit;
-    use engram_fs::crypto::vek_id;
+    use engram_core::checkpoint::checkpoint_commit;
+    use engram_core::crypto::vek_id;
 
     // A corrupt record must not turn into a write to block 0 (the
     // superblock): the rekey overwrites BOTH keybag blocks unconditionally,
     // so a missing mirror locator refuses before anything is written.
     if record.vkb_mirror == 0
-        || record.vkb_mirror == engram_fs::block::BLOCK_ADDR_INVALID
+        || record.vkb_mirror == engram_core::block::BLOCK_ADDR_INVALID
     {
         return Err(format!(
             "volume record has no valid keybag mirror (vkb_mirror = {}) — \
@@ -2759,7 +2759,7 @@ fn run_rekey_v2(
             record.vkb_mirror));
     }
 
-    let mut vkb = engram_fs::fuse_fs::read_volume_keybag(
+    let mut vkb = engram_core::fuse_fs::read_volume_keybag(
         dev, record.keybag_block, record.vkb_mirror)?;
 
     if record.volume_uuid != [0; 16] && vkb.volume_uuid != record.volume_uuid {
@@ -2798,11 +2798,11 @@ fn run_rekey_v2(
     // Advance the CKB watermark so a rolled-back older VKB is recognisable.
     // The VEK is unchanged, hence the same vek_id — set anyway, the entry
     // rewrite costs nothing and keeps the receipt honest by construction.
-    let mut ckb = engram_fs::fuse_fs::read_container_keybag(dev, sb)?;
+    let mut ckb = engram_core::fuse_fs::read_container_keybag(dev, sb)?;
     let mut entry = match ckb.find(&record.volume_uuid) {
         Some((_, e)) => e.clone(),
         None => {
-            let mut e = engram_fs::crypto::CkbEntry::empty();
+            let mut e = engram_core::crypto::CkbEntry::empty();
             e.volume_uuid = record.volume_uuid;
             e.vkb_block = record.keybag_block;
             e.vkb_mirror = record.vkb_mirror;
@@ -2822,7 +2822,7 @@ fn run_rekey_v2(
     // points at it (the slot write). A crash here is case (c) above.
     dev.sync().map_err(|e| format!("sync keybags: {}", e))?;
     sb.ckb_generation = ckb.generation();
-    sb.ckb_crc32c = engram_fs::checksum::crc32c(&ckb_data);
+    sb.ckb_crc32c = engram_core::checksum::crc32c(&ckb_data);
 
     // Checkpoint to persist (the commit also recomputes ckb_crc32c from the
     // durable bytes — same value, recomputed against what landed).
@@ -2859,7 +2859,7 @@ fn run_rekey_v2(
 /// and old record intact) or a valid v2 image — never something in between.
 fn run_migrate(image: &str, passphrase: &str) -> Result<(), String> {
     let (mut dev, mut alloc, mut sb) = open_image(image)?;
-    let release = engram_fs::migrate::migrate_v1_to_v2(&mut dev, &mut alloc, &mut sb, passphrase)?;
+    let release = engram_core::migrate::migrate_v1_to_v2(&mut dev, &mut alloc, &mut sb, passphrase)?;
     if let Err(e) = release {
         eprintln!("migrate: the volume IS migrated — the v2 commit already \
                    landed. Only releasing the old v1 keybag block failed \
@@ -2882,14 +2882,14 @@ fn run_defrag(
 ) -> Result<(), String> {
     if analyze_only {
         let (dev, _alloc, sb) = open_image_with_passphrase(image, passphrase)?;
-        let report = engram_fs::fuse_fs::defrag_analyze(&dev, &sb, volume_name, threshold)?;
+        let report = engram_core::fuse_fs::defrag_analyze(&dev, &sb, volume_name, threshold)?;
         eprintln!("{}", report);
     } else {
         let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
         // defrag_run persists everything itself (omap, catalog, commit) —
         // committing here with a dropped omap used to free blocks the
         // on-disk inodes still referenced.
-        let report = engram_fs::fuse_fs::defrag_run(&mut dev, &mut alloc, &mut sb, volume_name, threshold, dry_run)?;
+        let report = engram_core::fuse_fs::defrag_run(&mut dev, &mut alloc, &mut sb, volume_name, threshold, dry_run)?;
         eprintln!("{}", report);
     }
     Ok(())
@@ -2955,9 +2955,9 @@ fn run_send(
     volume_name: &str,
     passphrase: Option<&str>,
 ) -> Result<(), String> {
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_open, snapshot_diff};
-    use engram_fs::fuse_fs::load_volume;
-    use engram_fs::sendrecv;
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_open, snapshot_diff};
+    use engram_core::fuse_fs::load_volume;
+    use engram_core::sendrecv;
 
     let (dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
 
@@ -2967,7 +2967,7 @@ fn run_send(
     // If per-file encrypted, unlock so reads can decrypt.
     if record.encrypted {
         if let Some(pass) = passphrase {
-            let _ = engram_fs::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes())?;
+            let _ = engram_core::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes())?;
         }
     }
 
@@ -2975,7 +2975,7 @@ fn run_send(
     if sb.snapshot_catalog_root == 0 {
         return Err("no snapshots in this image".into());
     }
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
     let catalog = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
 
     // Look up the target snapshot.
@@ -3020,20 +3020,20 @@ fn run_receive(
     volume_name: &str,
     passphrase: Option<&str>,
 ) -> Result<(), String> {
-    use engram_fs::fuse_fs::load_volume;
-    use engram_fs::sendrecv;
+    use engram_core::fuse_fs::load_volume;
+    use engram_core::sendrecv;
 
     let (mut dev, mut alloc, mut sb) = open_image_with_passphrase(image, passphrase)?;
 
     // Load volume.
     let (record, mut omap) = load_volume(&dev, &sb, volume_name, false)?;
-    let mut vol = engram_fs::volume::Volume::open(record.clone(), sb.sampling_factor);
+    let mut vol = engram_core::volume::Volume::open(record.clone(), sb.sampling_factor);
 
     // If per-file encrypted, unlock so writes can re-encrypt.
     let mut per_file_vek = None;
     if record.encrypted {
         if let Some(pass) = passphrase {
-            per_file_vek = engram_fs::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes())?;
+            per_file_vek = engram_core::fuse_fs::unlock_volume(&dev, &record, pass.as_bytes())?;
         }
     }
     if let Some(vek) = per_file_vek {
@@ -3063,12 +3063,12 @@ fn run_receive(
             // An incremental stream may only delete what its own base snapshot
             // held; without that base it gets no delete authority at all.
             let base = if sb.snapshot_catalog_root != 0 {
-                let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-                let catalog = engram_fs::snapshot::SnapshotCatalog::with_root(
+                let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+                let catalog = engram_core::snapshot::SnapshotCatalog::with_root(
                     sb.snapshot_catalog_root);
                 catalog.lookup(&dev, &container_omap, &header.parent_name)
                     .ok()
-                    .map(|rec| engram_fs::snapshot::snapshot_open(&rec, sb.sampling_factor))
+                    .map(|rec| engram_core::snapshot::snapshot_open(&rec, sb.sampling_factor))
             } else {
                 None
             };
@@ -3087,7 +3087,7 @@ fn run_receive(
     // legacy superblock fields. Updating only the catalog left sb.volume_root
     // and sb.omap_root pointing at the pre-receive volume, so the command
     // reported success on an image fsck could no longer even open.
-    engram_fs::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
+    engram_core::fuse_fs::commit_volume_state(&mut dev, &mut alloc, &mut sb, &mut vol, &mut omap)?;
 
     eprintln!("Receive complete: {} inodes created, {} deleted, {} modified, {} bytes written",
         report.inodes_created, report.inodes_deleted, report.inodes_modified, report.bytes_written);
@@ -3103,7 +3103,7 @@ fn run_receive(
 fn run_trim(image: &str, dry_run: bool, force: bool, passphrase: Option<&str>) -> Result<(), String> {
     let (mut dev, alloc, sb) = open_image_with_passphrase(image, passphrase)?;
 
-    let report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, dry_run, force)?;
+    let report = engram_core::fuse_fs::trim_image(&mut dev, &alloc, &sb, dry_run, force)?;
 
     if dry_run {
         eprintln!("Dry run: would trim {} blocks ({} bytes) in {} runs",

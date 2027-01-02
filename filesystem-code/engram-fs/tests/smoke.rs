@@ -5,15 +5,15 @@
 
 use tempfile::TempDir;
 
-use engram_fs::allocator::Allocator;
-use engram_fs::block::BlockDevice;
-use engram_fs::checkpoint::FIRST_DATA_BLOCK;
-use engram_fs::fsck;
-use engram_fs::inode::{InodeType, ROOT_INODE};
-use engram_fs::omap::{ObjectMap, OID_FIRST};
-use engram_fs::snapshot::{ChangeType, SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_diff};
-use engram_fs::superblock::Superblock;
-use engram_fs::volume::Volume;
+use engram_core::allocator::Allocator;
+use engram_core::block::BlockDevice;
+use engram_core::checkpoint::FIRST_DATA_BLOCK;
+use engram_core::fsck;
+use engram_core::inode::{InodeType, ROOT_INODE};
+use engram_core::omap::{ObjectMap, OID_FIRST};
+use engram_core::snapshot::{ChangeType, SnapshotCatalog, snapshot_create, snapshot_delete, snapshot_diff};
+use engram_core::superblock::Superblock;
+use engram_core::volume::Volume;
 
 /// Build a Superblock from current state (for fsck / snapshot).
 fn build_sb(
@@ -270,11 +270,11 @@ fn smoke_d_xattr_snapshot_fsck() {
 
 #[test]
 fn smoke_f_chunk_allocation_fsck() {
-    use engram_fs::bitmap::bitmap_blocks_needed;
-    use engram_fs::allocator::refcount_blocks_needed;
-    use engram_fs::spaceherd::cib_blocks_needed;
-    use engram_fs::block::BLOCK_SIZE;
-    use engram_fs::checkpoint;
+    use engram_core::bitmap::bitmap_blocks_needed;
+    use engram_core::allocator::refcount_blocks_needed;
+    use engram_core::spaceherd::cib_blocks_needed;
+    use engram_core::block::BLOCK_SIZE;
+    use engram_core::checkpoint;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_f.img");
@@ -432,7 +432,7 @@ fn smoke_e_integrity_sampling_fsck() {
 
 #[test]
 fn smoke_g_resumable_scrub() {
-    use engram_fs::fsck::{ScrubState, scrub_resumable};
+    use engram_core::fsck::{ScrubState, scrub_resumable};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_g.img");
@@ -508,11 +508,11 @@ fn smoke_g_resumable_scrub() {
 
 #[test]
 fn smoke_i_compression() {
-    use engram_fs::bitmap::bitmap_blocks_needed;
-    use engram_fs::allocator::refcount_blocks_needed;
-    use engram_fs::spaceherd::cib_blocks_needed;
-    use engram_fs::compress::{compress_file_offline, decompress_file_offline, DEFAULT_ZSTD_LEVEL};
-    use engram_fs::fsck::scrub_resumable;
+    use engram_core::bitmap::bitmap_blocks_needed;
+    use engram_core::allocator::refcount_blocks_needed;
+    use engram_core::spaceherd::cib_blocks_needed;
+    use engram_core::compress::{compress_file_offline, decompress_file_offline, DEFAULT_ZSTD_LEVEL};
+    use engram_core::fsck::scrub_resumable;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_i.img");
@@ -658,19 +658,19 @@ fn smoke_h_multi_volume() {
     let path_str = path.to_str().unwrap();
 
     // Step 1: mkfs creates image with "root" volume in catalog.
-    engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 5000).unwrap();
 
     // Step 2: Create "data" volume with quota=50.
-    engram_fs::fuse_fs::volume_create(path_str, "data", 50, 0, None).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "data", 50, 0, None).unwrap();
 
     // Step 3: Write files to "root" volume.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
         let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"root volume data").unwrap();
@@ -682,8 +682,8 @@ fn smoke_h_multi_volume() {
         omap.flush(&dev, &mut alloc).unwrap();
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -697,17 +697,17 @@ fn smoke_h_multi_volume() {
         sb.used_blocks = vol.record.used_blocks;
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // Step 4: Write files to "data" volume.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
         let file = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_at_with_omap(&dev, &mut alloc, &mut omap, file.id, 0, b"data volume content").unwrap();
@@ -719,8 +719,8 @@ fn smoke_h_multi_volume() {
         omap.flush(&dev, &mut alloc).unwrap();
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -728,15 +728,15 @@ fn smoke_h_multi_volume() {
         sb.container_omap_next_oid = container_omap.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // Step 5: Verify volume list shows both volumes with correct data.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         let vols = catalog.list(&dev, &container_omap).unwrap();
         assert_eq!(vols.len(), 2, "should have 2 volumes");
         assert_eq!(vols[0].name, "root");
@@ -749,7 +749,7 @@ fn smoke_h_multi_volume() {
     // Step 6: fsck must be CLEAN.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
@@ -762,26 +762,26 @@ fn smoke_h_multi_volume() {
 
 #[test]
 fn smoke_j_multi_volume_full_lifecycle() {
-    use engram_fs::volume::{VolumeCatalog, move_file_cross_volume};
+    use engram_core::volume::{VolumeCatalog, move_file_cross_volume};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_j.img");
     let path_str = path.to_str().unwrap();
 
     // ── Step 1: mkfs + create "data" volume ──
-    engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "data", 100, 10, None).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 5000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "data", 100, 10, None).unwrap();
 
     // ── Step 2: Write files to both volumes ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         // Write to root.
-        let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (rec_root, mut omap_root) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let mut vol_root = Volume::open_versioned(rec_root, 0);
         let f = vol_root.create_inode_with_omap(&dev, &mut alloc, &mut omap_root, InodeType::File).unwrap();
         vol_root.write_file_with_omap(&dev, &mut alloc, &mut omap_root, f.id, b"root file data").unwrap();
@@ -792,7 +792,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         vol_root.record.next_oid = omap_root.next_oid();
 
         // Write to data.
-        let (rec_data, mut omap_data) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
+        let (rec_data, mut omap_data) = engram_core::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
         let mut vol_data = Volume::open_versioned(rec_data, 0);
         let f2 = vol_data.create_inode_with_omap(&dev, &mut alloc, &mut omap_data, InodeType::File).unwrap();
         vol_data.write_file_with_omap(&dev, &mut alloc, &mut omap_data, f2.id, b"data vol content").unwrap();
@@ -802,7 +802,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         vol_data.record.omap_root = omap_data.root();
         vol_data.record.next_oid = omap_data.next_oid();
 
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol_root.record).unwrap();
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol_data.record).unwrap();
@@ -817,23 +817,23 @@ fn smoke_j_multi_volume_full_lifecycle() {
         sb.used_blocks = vol_root.record.used_blocks;
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // ── Step 3: Per-volume snapshot on root ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
-        let (rec, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let (rec, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
-            engram_fs::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+            engram_core::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
         } else {
-            engram_fs::snapshot::SnapshotCatalog::new()
+            engram_core::snapshot::SnapshotCatalog::new()
         };
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let snap_rec = snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut snap_catalog, &mut container_omap, "root_snap", rec.volume_id).unwrap();
         assert_eq!(snap_rec.volume_id, rec.volume_id);
         sb.snapshot_catalog_root = snap_catalog.root();
@@ -842,13 +842,13 @@ fn smoke_j_multi_volume_full_lifecycle() {
         sb.container_omap_next_oid = container_omap.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // ── Step 4: fsck CLEAN after snapshot ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
@@ -859,14 +859,14 @@ fn smoke_j_multi_volume_full_lifecycle() {
     // ── Step 5: Cross-volume move root:/moveme.txt → data:/moved.txt ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let (rec_root, mut omap_root) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (rec_root, mut omap_root) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let mut vol_root = Volume::open_versioned(rec_root, 0);
-        let (rec_data, mut omap_data) = engram_fs::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
+        let (rec_data, mut omap_data) = engram_core::fuse_fs::load_volume(&dev, &sb, "data", true).unwrap();
         let mut vol_data = Volume::open_versioned(rec_data, 0);
 
         let new_id = move_file_cross_volume(
@@ -893,7 +893,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
         vol_root.record.next_oid = omap_root.next_oid();
         vol_data.record.omap_root = omap_data.root();
         vol_data.record.next_oid = omap_data.next_oid();
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol_root.record).unwrap();
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol_data.record).unwrap();
@@ -906,17 +906,17 @@ fn smoke_j_multi_volume_full_lifecycle() {
         sb.next_oid = omap_root.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // ── Step 6: Volume rename ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.rename(&dev, &mut alloc, &mut container_omap, "data", "archive").unwrap();
         sb.volume_catalog_root = catalog.root();
@@ -925,12 +925,12 @@ fn smoke_j_multi_volume_full_lifecycle() {
         sb.container_omap_next_oid = container_omap.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         // Verify rename.
         let mut dev2 = BlockDevice::open(&path).unwrap();
-        let sb2 = engram_fs::checkpoint::checkpoint_recover(&mut dev2).unwrap();
-        let container_omap2 = engram_fs::fuse_fs::load_container_omap(&sb2);
+        let sb2 = engram_core::checkpoint::checkpoint_recover(&mut dev2).unwrap();
+        let container_omap2 = engram_core::fuse_fs::load_container_omap(&sb2);
         let cat2 = VolumeCatalog::with_root(sb2.volume_catalog_root);
         assert!(cat2.lookup_by_name(&dev2, &container_omap2, "data").is_err());
         let rec = cat2.lookup_by_name(&dev2, &container_omap2, "archive").unwrap();
@@ -940,11 +940,11 @@ fn smoke_j_multi_volume_full_lifecycle() {
     // ── Step 7: Set quota on renamed volume ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.set_quota(&dev, &mut alloc, &mut container_omap, "archive", 200).unwrap();
         sb.volume_catalog_root = catalog.root();
@@ -953,11 +953,11 @@ fn smoke_j_multi_volume_full_lifecycle() {
         sb.container_omap_next_oid = container_omap.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         let mut dev2 = BlockDevice::open(&path).unwrap();
-        let sb2 = engram_fs::checkpoint::checkpoint_recover(&mut dev2).unwrap();
-        let container_omap2 = engram_fs::fuse_fs::load_container_omap(&sb2);
+        let sb2 = engram_core::checkpoint::checkpoint_recover(&mut dev2).unwrap();
+        let container_omap2 = engram_core::fuse_fs::load_container_omap(&sb2);
         let cat2 = VolumeCatalog::with_root(sb2.volume_catalog_root);
         let rec = cat2.lookup_by_name(&dev2, &container_omap2, "archive").unwrap();
         assert_eq!(rec.quota_blocks, 200);
@@ -967,7 +967,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
     {
         // "archive" still has snapshot "root_snap" pointing at the old "root" volume,
         // but the volume itself has content. volume_delete checks if volume is empty.
-        let result = engram_fs::fuse_fs::volume_delete(path_str, "archive", None);
+        let result = engram_core::fuse_fs::volume_delete(path_str, "archive", None);
         // volume_delete should fail because the volume is not empty.
         assert!(result.is_err(), "deleting non-empty volume should fail");
     }
@@ -975,7 +975,7 @@ fn smoke_j_multi_volume_full_lifecycle() {
     // ── Step 9: Final fsck CLEAN ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
@@ -997,15 +997,15 @@ fn smoke_k_encryption() {
     let passphrase = b"test-passphrase-42";
 
     // ── Step 1: mkfs --encrypt ──
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
 
     // ── Step 1b: fsck right after mkfs (no files added) ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
 
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
@@ -1017,16 +1017,16 @@ fn smoke_k_encryption() {
     // ── Step 2: Open encrypted image, write files, checkpoint ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
         // Unlock volume with correct passphrase.
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         assert!(record.encrypted, "volume must be encrypted");
         assert!(record.keybag_block > 0, "keybag_block must be set");
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let mut vol = Volume::open_versioned(record, 0);
 
@@ -1056,8 +1056,8 @@ fn smoke_k_encryption() {
         dev.sync().unwrap();
 
 
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -1066,7 +1066,7 @@ fn smoke_k_encryption() {
 
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         // Restore VEK (not needed since we drop dev, but for correctness).
     }
@@ -1074,12 +1074,12 @@ fn smoke_k_encryption() {
     // ── Step 3: Reopen with correct passphrase → verify data intact ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let vol = Volume::open(record, 0);
 
@@ -1098,8 +1098,8 @@ fn smoke_k_encryption() {
     // ── Step 4: Open WITHOUT passphrase → encrypted data blocks are ciphertext ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         // Do NOT unlock — no VEK installed.
         // Attempting to read volume data will get ciphertext (or fail gracefully).
         assert!(record.encrypted, "volume should still be marked encrypted");
@@ -1111,20 +1111,20 @@ fn smoke_k_encryption() {
     // ── Step 5: Wrong passphrase → unlock fails ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let result = engram_fs::fuse_fs::unlock_volume(&dev, &record, b"wrong-passphrase");
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let result = engram_core::fuse_fs::unlock_volume(&dev, &record, b"wrong-passphrase");
         assert!(result.is_err(), "wrong passphrase must fail to unlock");
     }
 
     // ── Step 6: fsck with passphrase → CLEAN ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
 
         // Unlock before fsck.
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
@@ -1137,25 +1137,25 @@ fn smoke_k_encryption() {
     let new_passphrase = b"new-secret-passphrase-99";
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
         // Read and rekey the keybag. mkfs --encrypt is on the v2 hierarchy:
         // refill the slot under the new passphrase and write BOTH copies —
         // writing only the primary would leave the mirror opening the volume
         // with the old passphrase.
-        let mut vkb = engram_fs::fuse_fs::read_volume_keybag(
+        let mut vkb = engram_core::fuse_fs::read_volume_keybag(
             &dev, record.keybag_block, record.vkb_mirror).unwrap();
         let (slot_idx, vek) = vkb.unlock(passphrase).unwrap();
         vkb.set_generation(vkb.generation() + 1);
         let uuid = vkb.volume_uuid;
         vkb.slots_mut()[slot_idx]
             .fill(&uuid, &vek, new_passphrase,
-                engram_fs::crypto::SLOT_KIND_PASSPHRASE, b"", 0)
+                engram_core::crypto::SLOT_KIND_PASSPHRASE, b"", 0)
             .unwrap();
 
         // Write new keybag to both blocks.
@@ -1166,26 +1166,26 @@ fn smoke_k_encryption() {
         // Checkpoint.
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // ── Step 8: Old passphrase fails after rekey ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let result = engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let result = engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase);
         assert!(result.is_err(), "old passphrase must fail after rekey");
     }
 
     // ── Step 9: New passphrase works, data intact ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
 
         let vol = Volume::open(record, 0);
         // Find secret.txt inode and verify data.
@@ -1198,9 +1198,9 @@ fn smoke_k_encryption() {
     // ── Step 10: Final fsck CLEAN with new passphrase ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, new_passphrase).unwrap();
 
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
@@ -1214,12 +1214,12 @@ fn smoke_k_encryption() {
 
 #[test]
 fn smoke_l_trim_defrag() {
-    use engram_fs::bitmap::bitmap_blocks_needed;
-    use engram_fs::allocator::refcount_blocks_needed;
-    use engram_fs::spaceherd::cib_blocks_needed;
-    use engram_fs::block::BLOCK_SIZE;
-    use engram_fs::inode::Extent;
-    use engram_fs::defrag::{analyze_fragmentation, defrag_volume, DEFAULT_THRESHOLD};
+    use engram_core::bitmap::bitmap_blocks_needed;
+    use engram_core::allocator::refcount_blocks_needed;
+    use engram_core::spaceherd::cib_blocks_needed;
+    use engram_core::block::BLOCK_SIZE;
+    use engram_core::inode::Extent;
+    use engram_core::defrag::{analyze_fragmentation, defrag_volume, DEFAULT_THRESHOLD};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_l.img");
@@ -1370,7 +1370,7 @@ fn smoke_l_trim_defrag() {
     // punch path itself, and the superblock here is mid-update (the test builds
     // the final one below), so the verify pass would have nothing coherent to
     // check. The refusal path has its own coverage in space_test.rs.
-    let trim_report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
+    let trim_report = engram_core::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
     assert!(trim_report.blocks_trimmed > 0, "should have free blocks to trim");
 
     // ── Step 9: Final fsck → CLEAN ──
@@ -1389,9 +1389,9 @@ fn smoke_l_trim_defrag() {
 
 #[test]
 fn smoke_m_trim_defrag_encrypted() {
-    use engram_fs::block::{BLOCK_SIZE, zero_block};
-    use engram_fs::inode::Extent;
-    use engram_fs::defrag::{analyze_fragmentation, defrag_volume, DEFAULT_THRESHOLD};
+    use engram_core::block::{BLOCK_SIZE, zero_block};
+    use engram_core::inode::Extent;
+    use engram_core::defrag::{analyze_fragmentation, defrag_volume, DEFAULT_THRESHOLD};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_m.img");
@@ -1399,18 +1399,18 @@ fn smoke_m_trim_defrag_encrypted() {
     let passphrase = b"defrag-trim-test-42";
 
     // ── Step 1: mkfs --encrypt ──
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
 
     // ── Step 2: Open encrypted, create fragmented files, checkpoint ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         // Create 2 fragmented files with 20 scattered extents each (>= MIN_BLOCKS_FOR_DEFRAG=16).
@@ -1469,8 +1469,8 @@ fn smoke_m_trim_defrag_encrypted() {
 
         dev.sync().unwrap();
 
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -1480,16 +1480,16 @@ fn smoke_m_trim_defrag_encrypted() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
     }
 
     // ── Step 3: Reopen, analyze fragmentation ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let frag_report = analyze_fragmentation(&dev, record.inode_tree_root, &omap, DEFAULT_THRESHOLD).unwrap();
         assert_eq!(frag_report.fragmented_files, 2, "2 encrypted fragmented files");
@@ -1498,13 +1498,13 @@ fn smoke_m_trim_defrag_encrypted() {
     // ── Step 4: Reopen, defrag ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let defrag_report = defrag_volume(&dev, &mut alloc, &mut vol, &mut omap,
@@ -1537,8 +1537,8 @@ fn smoke_m_trim_defrag_encrypted() {
 
         dev.sync().unwrap();
 
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -1548,34 +1548,34 @@ fn smoke_m_trim_defrag_encrypted() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
     }
 
     // ── Step 5: Offline trim on encrypted image ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
 
         // Unlock before trim (needed to read bitmap).
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let trim_report = engram_fs::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
+        let trim_report = engram_core::fuse_fs::trim_image(&mut dev, &alloc, &sb, false, true).unwrap();
         assert!(trim_report.blocks_trimmed > 0, "encrypted image should have free blocks to trim");
     }
 
     // ── Step 6: Final fsck → CLEAN ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
 
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root, sb.block_count, sb.cib_start,
@@ -1590,8 +1590,8 @@ fn smoke_m_trim_defrag_encrypted() {
 
 #[test]
 fn smoke_n_partial_clone() {
-    use engram_fs::block::BLOCK_SIZE;
-    use engram_fs::clone::clone_range_with_omap;
+    use engram_core::block::BLOCK_SIZE;
+    use engram_core::clone::clone_range_with_omap;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_n.img");
@@ -1674,16 +1674,16 @@ fn smoke_n_partial_clone() {
 
 #[test]
 fn smoke_o_cab_verification() {
-    use engram_fs::spaceherd::{SpaceHerd, cib_blocks_needed, cab_blocks_needed,
+    use engram_core::spaceherd::{SpaceHerd, cib_blocks_needed, cab_blocks_needed,
                                 CHUNK_SIZE, CAB_THRESHOLD};
-    use engram_fs::checkpoint;
+    use engram_core::checkpoint;
 
     let dir = TempDir::new().unwrap();
 
     // ── Part 1: Normal mkfs (small image) has no CAB ──
     let path1 = dir.path().join("smoke_o_no_cab.img");
     let path1_str = path1.to_str().unwrap();
-    engram_fs::fuse_fs::mkfs(path1_str, 5000).unwrap();
+    engram_core::fuse_fs::mkfs(path1_str, 5000).unwrap();
 
     let mut dev1 = BlockDevice::open(&path1).unwrap();
     let sb1 = checkpoint::checkpoint_recover(&mut dev1).unwrap();
@@ -1765,8 +1765,8 @@ fn smoke_o_cab_verification() {
 /// → verify data + refcounts + fsck CLEAN.
 #[test]
 fn smoke_p_snapshot_restore() {
-    use engram_fs::block::BLOCK_SIZE;
-    use engram_fs::clone::{restore_file_from_snapshot, restore_dir_from_snapshot};
+    use engram_core::block::BLOCK_SIZE;
+    use engram_core::clone::{restore_file_from_snapshot, restore_dir_from_snapshot};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_p.img");
@@ -2001,7 +2001,7 @@ fn smoke_q_snapshot_diff() {
     // ── Part 6: Diff snap1 → live (snapshot vs live volume) ──
     // The live state = snap2 state (we just created snap2 from it), so snap1→live
     // should match snap1→snap2.
-    use engram_fs::snapshot::SnapshotRecord;
+    use engram_core::snapshot::SnapshotRecord;
     let live_record = SnapshotRecord {
         name: "live".to_string(),
         created: 0,
@@ -2132,8 +2132,8 @@ fn smoke_r_allocation_locality() {
 
 #[test]
 fn smoke_s_auto_snapshot_history() {
-    use engram_fs::snapshot::snapshot_open;
-    use engram_fs::omap::ObjectType;
+    use engram_core::snapshot::snapshot_open;
+    use engram_core::omap::ObjectType;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_s.img");
@@ -2245,7 +2245,7 @@ fn smoke_s_auto_snapshot_history() {
 
 #[test]
 fn smoke_t_online_fsck() {
-    use engram_fs::block::BLOCK_SIZE;
+    use engram_core::block::BLOCK_SIZE;
 
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("smoke_online_fsck.img");
@@ -2403,7 +2403,7 @@ fn smoke_u_timestamps() {
     let mut file_inode = vol.get_inode_with_omap(&dev, &omap, child.id).unwrap();
     file_inode.accessed = specific_ts;
     file_inode.modified = specific_ts;
-    file_inode.changed = engram_fs::inode::now_ns();
+    file_inode.changed = engram_core::inode::now_ns();
     vol.update_inode_with_omap(&mut dev, &mut alloc, &mut omap, &file_inode).unwrap();
 
     let after_touch = vol.get_inode_with_omap(&dev, &omap, child.id).unwrap();
@@ -2493,10 +2493,10 @@ fn smoke_w_mkfs_multichunk_layout() {
     for blocks in [1000u64, 40000, 70000] {
         let path = dir.path().join(format!("mkfs_{}.img", blocks));
         let p = path.to_str().unwrap();
-        engram_fs::fuse_fs::mkfs(p, blocks).unwrap();
+        engram_core::fuse_fs::mkfs(p, blocks).unwrap();
 
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(
         &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
                                     sb.block_count, sb.cib_start).unwrap();
@@ -2600,7 +2600,7 @@ fn smoke_y_data_checksum_detects_corruption() {
     assert!(report.blocks_verified > 0);
 
     // Flip one bit behind the filesystem's back.
-    let mut block = engram_fs::block::zero_block();
+    let mut block = engram_core::block::zero_block();
     dev.read_block(data_addr, &mut block).unwrap();
     block[100] ^= 0x01;
     dev.write_block(data_addr, &block).unwrap();
@@ -2621,7 +2621,7 @@ fn smoke_y_data_checksum_detects_corruption() {
 /// while reporting success.
 #[test]
 fn smoke_z_offline_writes_are_checksummed() {
-    use engram_fs::checkpoint::checkpoint_commit;
+    use engram_core::checkpoint::checkpoint_commit;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_z.img");
@@ -2679,7 +2679,7 @@ fn smoke_z_offline_writes_are_checksummed() {
 /// learn to ignore fsck.
 #[test]
 fn smoke_aa_repeated_sessions_leak_nothing() {
-    use engram_fs::checkpoint::{checkpoint_commit, checkpoint_commit_retaining, checkpoint_recover};
+    use engram_core::checkpoint::{checkpoint_commit, checkpoint_commit_retaining, checkpoint_recover};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_aa.img");
@@ -2737,12 +2737,12 @@ enum Polarity { Plaintext, Ciphertext, Neither }
 
 fn polarity_census(
     dev: &BlockDevice,
-    vek: &engram_fs::crypto::Vek,
+    vek: &engram_core::crypto::Vek,
     first: u64,
     last: u64,
 ) -> Vec<(u64, Polarity)> {
-    use engram_fs::block::zero_block;
-    use engram_fs::btree::BTreeNode;
+    use engram_core::block::zero_block;
+    use engram_core::btree::BTreeNode;
 
     let mut out = Vec::new();
     for addr in first..last {
@@ -2751,7 +2751,7 @@ fn polarity_census(
         if dev.read_block_raw(addr, &mut raw).is_err() { continue }
         let plain_ok = BTreeNode::from_block(&raw, addr).is_ok();
         let mut dec = raw;
-        engram_fs::crypto::aes_xts_decrypt_block(vek, addr, &mut dec);
+        engram_core::crypto::aes_xts_decrypt_block(vek, addr, &mut dec);
         let cipher_ok = BTreeNode::from_block(&dec, addr).is_ok();
         let p = match (plain_ok, cipher_ok) {
             (true, _) => Polarity::Plaintext,
@@ -2773,17 +2773,17 @@ fn polarity_census(
 /// hands back None).
 fn vek_for_census(
     dev: &BlockDevice,
-    record: &engram_fs::volume::VolumeRecord,
+    record: &engram_core::volume::VolumeRecord,
     passphrase: &[u8],
-) -> engram_fs::crypto::Vek {
+) -> engram_core::crypto::Vek {
     if record.encryption_mode >= 3 {
-        engram_fs::fuse_fs::read_volume_keybag(dev, record.keybag_block, record.vkb_mirror)
+        engram_core::fuse_fs::read_volume_keybag(dev, record.keybag_block, record.vkb_mirror)
             .unwrap()
             .unlock(passphrase).unwrap().1
     } else {
-        let mut kb = engram_fs::block::zero_block();
+        let mut kb = engram_core::block::zero_block();
         dev.read_block_plain(record.keybag_block, &mut kb).unwrap();
-        engram_fs::crypto::Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap()
+        engram_core::crypto::Keybag::from_block(&kb).unwrap().unlock(passphrase).unwrap()
     }
 }
 
@@ -2792,14 +2792,14 @@ fn vek_for_census(
 /// ever reports Ciphertext there is reporting its own noise.
 #[test]
 fn polarity_census_reports_plaintext_on_an_unencrypted_image() {
-    use engram_fs::crypto::Keybag;
+    use engram_core::crypto::Keybag;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("census.img");
-    engram_fs::fuse_fs::mkfs(path.to_str().unwrap(), 2000).unwrap();
+    engram_core::fuse_fs::mkfs(path.to_str().unwrap(), 2000).unwrap();
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     // Any key at all: on an unencrypted image nothing was ever encrypted with
     // it, so every hit must land in the Plaintext column.
     let (_, vek) = Keybag::create(b"a key that encrypted nothing").unwrap();
@@ -2821,27 +2821,27 @@ fn polarity_census_reports_plaintext_on_an_unencrypted_image() {
 // the mount loads the allocator before it has a passphrase to unlock with.
 #[test]
 fn smoke_ab_encrypted_refcount_tree_polarity() {
-    use engram_fs::block::{BLOCK_ADDR_INVALID, zero_block};
-    use engram_fs::btree::{BTREE_MAGIC, BTREE_MAGIC_V2};
+    use engram_core::block::{BLOCK_ADDR_INVALID, zero_block};
+    use engram_core::btree::{BTREE_MAGIC, BTREE_MAGIC_V2};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ab.img");
     let path_str = path.to_str().unwrap();
     let passphrase = b"refcount-polarity-42";
 
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
 
     // ── Step 1: write files, then snapshot → refcount tree becomes non-empty ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start,
         ).unwrap();
 
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let volume_id = record.volume_id;
         let mut vol = Volume::open_versioned(record, 0);
 
@@ -2879,7 +2879,7 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
         } else {
             SnapshotCatalog::new()
         };
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut snap_catalog,
             &mut container_omap, "snap_enc", volume_id).unwrap();
         sb.snapshot_catalog_root = snap_catalog.root();
@@ -2887,7 +2887,7 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
         // Commit exactly as fuse_fs::checkpoint_inner does.
         dev.sync().unwrap();
 
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -2897,7 +2897,7 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
     }
 
@@ -2908,8 +2908,8 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
     let encrypt_start;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
         refcount_root = sb.refcount_tree_root;
         checksum_root = sb.checksum_tree_root;
@@ -2942,9 +2942,9 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
     //            still resolve to a node, not to noise ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         // `load_volume` never touches the refcount tree, so these addresses
         // have no cache entry and the reads must reach the disk — no cache hit
@@ -2970,9 +2970,9 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
     // ── Step 4: the consequence — Allocator::load after unlock ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         // The control: the same load with no key installed succeeds, which is
         // what makes this an ASYMMETRY rather than plain corruption.
@@ -2998,7 +2998,7 @@ fn smoke_ab_encrypted_refcount_tree_polarity() {
     // ── Step 5: the keyless control — this ordering works today ──
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start,
@@ -3019,13 +3019,13 @@ fn smoke_ac_encrypted_cold_container_read() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ac.img");
     let passphrase = b"cold-container-read-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
     // Learn the layout, and the VEK, without disturbing anything.
     let (catalog_root, container_root, encrypt_start, vek) = {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         // `unlock_volume` installs the key on the device and hands back None
         // for volume-wide mode, so the census takes the VEK from the keybag.
         let vek = vek_for_census(&dev, &record, passphrase);
@@ -3047,16 +3047,16 @@ fn smoke_ac_encrypted_cold_container_read() {
     // A device that has never read these addresses, with the key installed
     // before anything touches them. No cache entry can stand in for the disk.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
     drop(dev);
 
     let mut cold = BlockDevice::open(&path).unwrap();
-    let sb2 = engram_fs::checkpoint::checkpoint_recover(&mut cold).unwrap();
-    engram_fs::fuse_fs::unlock_volume(&cold, &record, passphrase).unwrap();
+    let sb2 = engram_core::checkpoint::checkpoint_recover(&mut cold).unwrap();
+    engram_core::fuse_fs::unlock_volume(&cold, &record, passphrase).unwrap();
 
-    let container_omap = engram_fs::fuse_fs::load_container_omap(&sb2);
-    let catalog = engram_fs::volume::VolumeCatalog::with_root(sb2.volume_catalog_root);
+    let container_omap = engram_core::fuse_fs::load_container_omap(&sb2);
+    let catalog = engram_core::volume::VolumeCatalog::with_root(sb2.volume_catalog_root);
     let listed = catalog.list(&cold, &container_omap);
     assert!(listed.is_ok(),
         "the volume catalog must enumerate on a cold device with the key already \
@@ -3078,20 +3078,20 @@ fn smoke_ac_encrypted_cold_container_read() {
 // fails — rather than succeeding and leaking.
 #[test]
 fn smoke_ad_volume_data_never_lands_plaintext() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ad.img");
     let passphrase = b"confidentiality-invariant-42";
     const FILL: u8 = 0xBB;
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
     // Everything the image knows about itself is readable with no passphrase,
     // which is the whole reason the container structures are stored in the
     // clear — and the reason a tool can get this far without unlocking.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
     assert!(record.encrypted && record.encryption_mode != 2);
 
     // The tool notices the image is encrypted. It does not unlock it. Under
@@ -3157,19 +3157,19 @@ fn h22_compat_gate_prints_the_class_partition() {
     let path = dir.path().join("gate.img");
     let path_str = path.to_str().unwrap();
     let passphrase = b"compat-gate-fixed-workload";
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 4000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 4000, passphrase).unwrap();
 
     // A fixed workload: files, a snapshot to materialise the refcount tree,
     // recorded checksums to materialise the checksum tree, one checkpoint.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start,
         ).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let volume_id = record.volume_id;
         let mut vol = Volume::open_versioned(record, 0);
 
@@ -3197,13 +3197,13 @@ fn h22_compat_gate_prints_the_class_partition() {
         let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
             SnapshotCatalog::with_root(sb.snapshot_catalog_root)
         } else { SnapshotCatalog::new() };
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut snap_catalog,
             &mut container_omap, "gate", volume_id).unwrap();
         sb.snapshot_catalog_root = snap_catalog.root();
 
         dev.sync().unwrap();
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_catalog_root = catalog.root();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -3212,12 +3212,12 @@ fn h22_compat_gate_prints_the_class_partition() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
     let vek = vek_for_census(&dev, &record, passphrase);
     let encrypt_start = record.keybag_block + 1;
 
@@ -3244,21 +3244,21 @@ fn h22_compat_gate_prints_the_class_partition() {
 // halves: it is readable, and it heals.
 #[test]
 fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ae.img");
     let passphrase = b"legacy-catalog-polarity-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
     // A normal image with a snapshot. Its catalog is written in the clear.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let vid = record.volume_id;
         let mut vol = Volume::open_versioned(record, 0);
 
@@ -3276,18 +3276,18 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
         vol.record.next_oid = omap.next_oid();
 
         let mut cat = SnapshotCatalog::new();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut cat, &mut co, "kept", vid).unwrap();
         sb.snapshot_catalog_root = cat.root();
         dev.sync().unwrap();
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // Turn it into what an older build would have left: the same node, in the
@@ -3296,11 +3296,11 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
     let node_addr;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         let vek = vek_for_census(&dev, &record, passphrase);
 
-        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let co = engram_core::fuse_fs::load_container_omap(&sb);
         node_addr = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
 
         let mut raw = zero_block();
@@ -3309,9 +3309,9 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
         // nodes are written in the pre-trailer format. Either magic means the
         // block is a readable node, which is all this fixture needs.
         let m = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        assert!(m == engram_fs::btree::BTREE_MAGIC || m == engram_fs::btree::BTREE_MAGIC_V2,
+        assert!(m == engram_core::btree::BTREE_MAGIC || m == engram_core::btree::BTREE_MAGIC_V2,
             "fixture: the catalog node should start out in the clear, got {:#010x}", m);
-        engram_fs::crypto::aes_xts_encrypt_block(&vek, node_addr, &mut raw);
+        engram_core::crypto::aes_xts_encrypt_block(&vek, node_addr, &mut raw);
         dev.write_block_plain(node_addr, &raw).unwrap();
         dev.sync().unwrap();
     }
@@ -3320,10 +3320,10 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
     // and the offline tools actually have.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
-        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let co = engram_core::fuse_fs::load_container_omap(&sb);
         let cat = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
         let listed = cat.list(&dev, &co)
             .expect("a catalog written by an older build must still enumerate");
@@ -3334,15 +3334,15 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
     // And it heals: the next mutation rewrites it in the declared class.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let vid = record.volume_id;
 
         let mut cat = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut cat, &mut co, "second", vid).unwrap();
         sb.snapshot_catalog_root = cat.root();
         dev.sync().unwrap();
@@ -3350,17 +3350,17 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let co = engram_fs::fuse_fs::load_container_omap(&sb);
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let co = engram_core::fuse_fs::load_container_omap(&sb);
     let healed = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
     let mut raw = zero_block();
     dev.read_block_raw(healed, &mut raw).unwrap();
     let m = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    assert!(m == engram_fs::btree::BTREE_MAGIC || m == engram_fs::btree::BTREE_MAGIC_V2,
+    assert!(m == engram_core::btree::BTREE_MAGIC || m == engram_core::btree::BTREE_MAGIC_V2,
         "the catalog should be back in the clear after a mutation, at block {} (magic {:#010x})",
         healed, m);
 
@@ -3375,19 +3375,19 @@ fn smoke_ae_a_legacy_encrypted_snapshot_catalog_still_reads_and_then_heals() {
 // blocks at all — and every block a live snapshot held looked like an orphan.
 #[test]
 fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_af.img");
-    engram_fs::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
+    engram_core::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
 
     let data_addrs;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let vid = record.volume_id;
         let mut vol = Volume::open_versioned(record, 0);
 
@@ -3407,7 +3407,7 @@ fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
         vol.record.next_oid = omap.next_oid();
 
         let mut cat = SnapshotCatalog::new();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         snapshot_create(&mut dev, &mut alloc, &omap, &sb, &mut cat, &mut co, "held", vid).unwrap();
         sb.snapshot_catalog_root = cat.root();
 
@@ -3416,7 +3416,7 @@ fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
         // its own and the walk has nothing to get wrong.
         vol.remove_dir_entry_with_omap(&dev, &mut alloc, &mut omap, ROOT_INODE, "snapped.bin").unwrap();
         let gone = vol.delete_inode_with_omap(&dev, &mut alloc, &mut omap, f.id).unwrap();
-        engram_fs::clone::release_file_blocks(&mut alloc, &mut vol, &gone).unwrap();
+        engram_core::clone::release_file_blocks(&mut alloc, &mut vol, &gone).unwrap();
         vol.sync_record();
         omap.flush(&dev, &mut alloc).unwrap();
         sb.volume_root = vol.inode_tree_root();
@@ -3425,22 +3425,22 @@ fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
         vol.record.next_oid = omap.next_oid();
 
         dev.sync().unwrap();
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // Damage the catalog node itself — media damage, not a polarity question,
     // so the legacy probe cannot rescue it and must not pretend to.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let co = engram_core::fuse_fs::load_container_omap(&sb);
         let node = co.lookup(&dev, sb.snapshot_catalog_root).unwrap();
         let mut buf = zero_block();
         dev.read_block_raw(node, &mut buf).unwrap();
@@ -3450,11 +3450,11 @@ fn smoke_af_orphan_recovery_refuses_an_unreadable_snapshot_catalog() {
     }
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
-    let rep = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
+    let rep = engram_core::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
         .expect("the scan proceeds; the partition carries the failure");
     assert!(rep.unwalked.iter().any(|u| u.contains("snapshot catalog")),
         "the partition must name what it could not read: {:?}", rep.unwalked);
@@ -3485,16 +3485,16 @@ fn smoke_ag_keyless_orphan_recovery_on_an_encrypted_image_frees_nothing() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ag.img");
     let passphrase = b"keyless-orphan-scan-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
     let data_addrs;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -3514,26 +3514,26 @@ fn smoke_ag_keyless_orphan_recovery_on_an_encrypted_image_frees_nothing() {
         vol.record.next_oid = omap.next_oid();
 
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
     assert!(!data_addrs.is_empty());
 
     // Exactly the mount's crashed path: no key has been installed.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     assert!(!dev.is_encrypted(), "the fixture must reach this with no key, like the mount does");
 
-    let rep = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
+    let rep = engram_core::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
         .expect("the scan proceeds keyless; the partition carries the failures");
     assert!(!rep.unwalked.is_empty(),
         "with no key installed the volume's trees are ciphertext and must be \
@@ -3562,18 +3562,18 @@ fn smoke_ag_keyless_orphan_recovery_on_an_encrypted_image_frees_nothing() {
 // walks beside them, not a closed hole.
 #[test]
 fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ah.img");
-    engram_fs::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
+    engram_core::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
 
     let (dir_inode, data_addrs) = {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let d = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::Directory).unwrap();
@@ -3597,15 +3597,15 @@ fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         let ino = vol.get_inode_with_omap(&dev, &omap, d.id).unwrap();
         (ino, addrs)
@@ -3617,8 +3617,8 @@ fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
     let dir_phys;
     {
         let dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut BlockDevice::open(&path).unwrap()).unwrap();
-        let omap = engram_fs::omap::ObjectMap::with_root(sb.omap_root, sb.next_oid);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut BlockDevice::open(&path).unwrap()).unwrap();
+        let omap = engram_core::omap::ObjectMap::with_root(sb.omap_root, sb.next_oid);
         // A directory's tree root lives in its first extent, as an OID that
         // resolves through the volume omap — the same value recover_orphans
         // collects into `dir_roots`.
@@ -3633,11 +3633,11 @@ fn smoke_ah_orphan_recovery_refuses_an_unreadable_directory() {
     }
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
-    let rep = engram_fs::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
+    let rep = engram_core::checkpoint::recover_orphans(&mut dev, &mut alloc, &sb)
         .expect("the scan proceeds; the partition carries the failure");
     assert!(!rep.unwalked.is_empty(),
         "a directory that will not read must be reported unwalked");
@@ -3670,16 +3670,16 @@ fn smoke_ai_a_locked_volume_is_named_and_repair_refuses() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ai.img");
     let passphrase = b"locked-volume-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 4000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 4000, passphrase).unwrap();
 
     // Give it real content, so there are blocks to wrongly free.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0x99u8; 40000]).unwrap();
@@ -3694,20 +3694,20 @@ fn smoke_ai_a_locked_volume_is_named_and_repair_refuses() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // fsck with the volume locked: no unlock, exactly what a keyless open sees.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
@@ -3722,7 +3722,7 @@ fn smoke_ai_a_locked_volume_is_named_and_repair_refuses() {
 
     // And repair refuses outright.
     let mut sb2 = sb.clone();
-    let r = engram_fs::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb2);
+    let r = engram_core::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb2);
     assert!(r.is_err(), "repair ran against an image with an unverified volume");
     let msg = r.unwrap_err();
     assert!(msg.contains("refusing to repair"), "must refuse, not fail incidentally: {}", msg);
@@ -3738,21 +3738,21 @@ fn smoke_ai_a_locked_volume_is_named_and_repair_refuses() {
 // never bless whatever the disk happens to hold.
 #[test]
 fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_aj.img");
     let passphrase = b"pre8k-upgrade-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 4000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 4000, passphrase).unwrap();
 
     let data_addr;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0xABu8; 12000]).unwrap();
@@ -3763,7 +3763,7 @@ fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
         // Forge the pre-8k state: a PLAINTEXT checksum for a sampled block,
         // and the old sub-version.
         alloc.record_checksum(data_addr,
-            engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]));
+            engram_core::checksum::crc32c(&[0xABu8; engram_core::block::BLOCK_SIZE]));
 
         vol.sync_record();
         omap.flush(&dev, &mut alloc).unwrap();
@@ -3774,8 +3774,8 @@ fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
@@ -3783,19 +3783,19 @@ fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.sub_version = 10; // pre-8k
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // The forged entry mismatches the stored ciphertext, by construction.
     {
         let dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(
+        let sb = engram_core::checkpoint::checkpoint_recover(
             &mut BlockDevice::open(&path).unwrap()).unwrap();
         assert_eq!(sb.sub_version, 10);
         let mut raw = zero_block();
         dev.read_block_raw(data_addr, &mut raw).unwrap();
-        assert_ne!(engram_fs::checksum::crc32c(&raw),
-            engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]),
+        assert_ne!(engram_core::checksum::crc32c(&raw),
+            engram_core::checksum::crc32c(&[0xABu8; engram_core::block::BLOCK_SIZE]),
             "fixture: the stored bytes must be ciphertext");
     }
 
@@ -3803,32 +3803,32 @@ fn smoke_aj_pre8k_checksums_read_stale_and_rebuild_upgrades_them() {
     // upgrade translates it — after verifying the plaintext still matches.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         alloc.set_checksum_tree_root(sb.checksum_tree_root);
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         // The translation, as run_rebuild_checksums does it.
         let mut stored = zero_block();
         dev.read_block_raw(data_addr, &mut stored).unwrap();
         let mut plain = zero_block();
         dev.read_block(data_addr, &mut plain).unwrap();
-        assert_eq!(engram_fs::checksum::crc32c(&plain),
-            engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]),
+        assert_eq!(engram_core::checksum::crc32c(&plain),
+            engram_core::checksum::crc32c(&[0xABu8; engram_core::block::BLOCK_SIZE]),
             "the old entry must verify against the plaintext before translation");
-        alloc.record_checksum(data_addr, engram_fs::checksum::crc32c(&stored));
+        alloc.record_checksum(data_addr, engram_core::checksum::crc32c(&stored));
         alloc.flush(&mut dev).unwrap();
-        sb.sub_version = engram_fs::superblock::CURRENT_SUB_VERSION;
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        sb.sub_version = engram_core::superblock::CURRENT_SUB_VERSION;
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // After the upgrade, the keyless sweep verifies clean.
     let dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(
+    let sb = engram_core::checkpoint::checkpoint_recover(
         &mut BlockDevice::open(&path).unwrap()).unwrap();
-    assert_eq!(sb.sub_version, engram_fs::superblock::CURRENT_SUB_VERSION);
+    assert_eq!(sb.sub_version, engram_core::superblock::CURRENT_SUB_VERSION);
     let report = fsck::scrub_recorded_checksums(&dev, &sb);
     assert_eq!(report.checksum_errors, 0,
         "after the rebuild the recorded set covers stored bytes:\n{}", report);
@@ -3849,16 +3849,16 @@ fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
     let path = dir.path().join("smoke_aj2.img");
     let img = path.to_str().unwrap();
     let passphrase = "pre8k-partial-42";
-    engram_fs::fuse_fs::mkfs_encrypted(img, 4000, passphrase.as_bytes()).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(img, 4000, passphrase.as_bytes()).unwrap();
 
     let (good, odd);
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase.as_bytes()).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase.as_bytes()).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
         vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, &vec![0xABu8; 3 * 4096]).unwrap();
@@ -3872,11 +3872,11 @@ fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
         // Pre-8k: a plaintext CRC. For `odd`, the CRC of a plaintext the
         // default key does not produce, as a per-file-FEK or other-slot block
         // has: the rebuild cannot verify it, the legacy reader accepts it.
-        alloc.record_checksum(good, engram_fs::checksum::crc32c(&[0xABu8; engram_fs::block::BLOCK_SIZE]));
-        let mut raw = engram_fs::block::zero_block();
+        alloc.record_checksum(good, engram_core::checksum::crc32c(&[0xABu8; engram_core::block::BLOCK_SIZE]));
+        let mut raw = engram_core::block::zero_block();
         dev.read_block(odd, &mut raw).unwrap();
         raw[0] ^= 1;
-        alloc.record_checksum(odd, engram_fs::checksum::crc32c(&raw));
+        alloc.record_checksum(odd, engram_core::checksum::crc32c(&raw));
 
         vol.sync_record();
         omap.flush(&dev, &mut alloc).unwrap();
@@ -3887,8 +3887,8 @@ fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
@@ -3896,7 +3896,7 @@ fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
         sb.sub_version = 10; // pre-8k
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_engram-fs"))
@@ -3905,7 +3905,7 @@ fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
     assert!(!out.status.success(), "an unverified block must make the rebuild fail");
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
@@ -3913,10 +3913,10 @@ fn smoke_aj2_rebuild_with_an_unverified_block_keeps_the_sub_version() {
         "the rebuild raised the sub-version with a block unverified; stderr:\n{}",
         String::from_utf8_lossy(&out.stderr));
     // The verified entry was still translated.
-    let mut stored = engram_fs::block::zero_block();
+    let mut stored = engram_core::block::zero_block();
     dev.read_block_raw(good, &mut stored).unwrap();
     assert_eq!(alloc.block_checksum(&dev, good),
-        Some(engram_fs::checksum::crc32c(&stored)), "the verified entry was not rewritten");
+        Some(engram_core::checksum::crc32c(&stored)), "the verified entry was not rewritten");
     let _ = odd;
 }
 
@@ -3934,22 +3934,22 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ak.img");
     let passphrase = b"v2-hierarchy-round-trip-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
     // The mkfs layout contract: mode 3, a CKB locator in the superblock, a
     // volume UUID on the record — and the CKB entry must agree with the VKB
     // it points at, on every field either side records.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         assert_eq!(record.encryption_mode, 3, "mkfs must emit a v2 volume");
         assert_ne!(sb.ckb_block, 0, "the superblock must locate a container keybag");
         assert_ne!(record.volume_uuid, [0; 16], "a v2 volume must carry a volume UUID");
 
-        let vkb = engram_fs::fuse_fs::read_volume_keybag(
+        let vkb = engram_core::fuse_fs::read_volume_keybag(
             &dev, record.keybag_block, record.vkb_mirror).unwrap();
-        let ckb = engram_fs::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
+        let ckb = engram_core::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
         let (_, entry) = ckb.find(&record.volume_uuid)
             .expect("the CKB must carry an entry for the root volume");
         assert_eq!(entry.vkb_block, record.keybag_block);
@@ -3962,11 +3962,11 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     // the keyless sweep below has something to verify.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -3978,9 +3978,9 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
         // is exactly what lets them verify with no key installed.
         let inode = vol.get_inode_with_omap(&dev, &omap, f.id).unwrap();
         for addr in inode.all_block_addrs() {
-            let mut stored = engram_fs::block::zero_block();
+            let mut stored = engram_core::block::zero_block();
             dev.read_block_stored(addr, &mut stored).unwrap();
-            alloc.record_checksum(addr, engram_fs::checksum::crc32c(&stored));
+            alloc.record_checksum(addr, engram_core::checksum::crc32c(&stored));
         }
 
         vol.sync_record();
@@ -3992,15 +3992,15 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         // The zero census: with a real key slot registered, not one write
         // went out undeclared.
@@ -4011,11 +4011,11 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     // Cold reopen: unlock, read back byte-identical.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let vol = Volume::open(record, 0);
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
@@ -4028,9 +4028,9 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     // Wrong passphrase refused.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let result = engram_fs::fuse_fs::unlock_volume(&dev, &record, b"wrong-passphrase");
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let result = engram_core::fuse_fs::unlock_volume(&dev, &record, b"wrong-passphrase");
         assert!(result.is_err(), "wrong passphrase must fail to unlock");
     }
 
@@ -4039,7 +4039,7 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     // the tree-walking scrub refuse a locked mode-3 volume by design).
     {
         let dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(
+        let sb = engram_core::checkpoint::checkpoint_recover(
             &mut BlockDevice::open(&path).unwrap()).unwrap();
         let report = fsck::scrub_recorded_checksums(&dev, &sb);
         assert!(report.is_clean(), "the keyless sweep must be CLEAN:\n{}", report);
@@ -4050,9 +4050,9 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
     // fsck with the passphrase: CLEAN, CKB audit included (FINDING 5).
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
@@ -4074,8 +4074,8 @@ fn smoke_ak_v2_hierarchy_round_trips_with_a_zero_census() {
 // up to — but not including — the commit.
 #[test]
 fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
-    use engram_fs::block::zero_block;
-    use engram_fs::crypto::{Keybag, VolumeKeybag, ContainerKeybag, CkbEntry,
+    use engram_core::block::zero_block;
+    use engram_core::crypto::{Keybag, VolumeKeybag, ContainerKeybag, CkbEntry,
                             SLOT_KIND_PASSPHRASE, vek_id};
 
     let dir = TempDir::new().unwrap();
@@ -4090,13 +4090,13 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
     {
         let mut dev = BlockDevice::create(&path, blocks).unwrap();
         let bitmap_start = FIRST_DATA_BLOCK;
-        let bitmap_blocks = engram_fs::bitmap::bitmap_blocks_needed(blocks);
+        let bitmap_blocks = engram_core::bitmap::bitmap_blocks_needed(blocks);
         let cib_start = bitmap_start + bitmap_blocks;
-        let cib_blocks = engram_fs::spaceherd::cib_blocks_needed(blocks);
-        let cab_blks = engram_fs::spaceherd::cab_blocks_needed(cib_blocks);
+        let cib_blocks = engram_core::spaceherd::cib_blocks_needed(blocks);
+        let cab_blks = engram_core::spaceherd::cab_blocks_needed(cib_blocks);
         let cab_start_addr = if cab_blks > 0 { cib_start + cib_blocks } else { 0 };
         let refcount_start = cib_start + cib_blocks + cab_blks;
-        let refcount_blocks = engram_fs::allocator::refcount_blocks_needed(blocks);
+        let refcount_blocks = engram_core::allocator::refcount_blocks_needed(blocks);
         let metadata_blocks =
             FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + cab_blks + refcount_blocks;
 
@@ -4127,7 +4127,7 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
 
         dev.sync().unwrap();
         let mut container_omap = ObjectMap::new(OID_FIRST).plain();
-        let mut catalog = engram_fs::volume::VolumeCatalog::new();
+        let mut catalog = engram_core::volume::VolumeCatalog::new();
         catalog.insert(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         container_omap.flush(&dev, &mut alloc).unwrap();
 
@@ -4150,7 +4150,7 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
+        engram_core::checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
         dev.sync().unwrap();
     }
 
@@ -4160,12 +4160,12 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
     let v1_keybag_bytes;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         assert_eq!(record.encryption_mode, 1, "fixture: this must be a v1 volume");
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -4183,15 +4183,15 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         let mut kb = zero_block();
         dev.read_block_raw(keybag_block, &mut kb).unwrap();
@@ -4204,7 +4204,7 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
     // the catalog update and checkpoint commit that would flip the image.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
 
@@ -4252,11 +4252,11 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
 
     // ── The crash state must be a valid v1 image.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
     let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     assert_eq!(sb.ckb_block, 0, "the committed superblock must still have no CKB");
-    let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
     assert_eq!(record.encryption_mode, 1, "the committed record must still be v1");
     assert_eq!(record.keybag_block, keybag_block);
     assert_eq!(record.volume_uuid, [0; 16]);
@@ -4269,7 +4269,7 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
         "migrate must never touch the v1 keybag block before the commit");
 
     // It still unlocks with the original passphrase, and the data reads.
-    engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+    engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
     let vol = Volume::open(record, 0);
     let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
     let entry = entries.iter().find(|e| e.name == "migrate-me.txt")
@@ -4300,21 +4300,21 @@ fn smoke_al_a_crash_during_migrate_leaves_a_valid_v1_image() {
 // in-block copies (offsets 0 and 2048) at once.
 #[test]
 fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_am.img");
     let passphrase = b"torn-vkb-primary-42";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, passphrase).unwrap();
 
     // A file to read back through the mirror unlock.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -4332,24 +4332,24 @@ fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // Wreck the primary: garbage over the whole block takes out both
     // in-block copies at once.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let garbage = [0xA5u8; engram_fs::block::BLOCK_SIZE];
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let garbage = [0xA5u8; engram_core::block::BLOCK_SIZE];
         dev.write_block_plain(record.keybag_block, &garbage).unwrap();
         dev.sync().unwrap();
     }
@@ -4358,17 +4358,17 @@ fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
     // anyway — through the mirror — and the file must read byte-identical.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
         let mut primary = zero_block();
         dev.read_block_raw(record.keybag_block, &mut primary).unwrap();
-        assert!(engram_fs::crypto::VolumeKeybag::from_block(&primary).is_err(),
+        assert!(engram_core::crypto::VolumeKeybag::from_block(&primary).is_err(),
             "fixture: the wrecked primary must not parse as a keybag");
 
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase)
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase)
             .expect("unlock must fall back to the VKB mirror");
 
         let vol = Volume::open(record, 0);
@@ -4392,14 +4392,14 @@ fn smoke_am_a_torn_vkb_primary_falls_back_to_the_mirror() {
 // re-implementation would keep passing even if that path regressed.
 #[test]
 fn smoke_an_rekey_revokes_the_old_passphrase_on_both_copies() {
-    use engram_fs::block::zero_block;
-    use engram_fs::crypto::VolumeKeybag;
+    use engram_core::block::zero_block;
+    use engram_core::crypto::VolumeKeybag;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_an.img");
     let old_passphrase = b"old-passphrase-42";
     let new_passphrase = b"new-passphrase-99";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
 
     // Rekey old → new through the real ctl command (both VKB copies, then
     // the CKB watermark, barrier, commit — ctl::key::write_vkb_pair).
@@ -4408,9 +4408,9 @@ fn smoke_an_rekey_revokes_the_old_passphrase_on_both_copies() {
     // New passphrase unlocks.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase)
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, new_passphrase)
             .expect("new passphrase must unlock after rekey");
     }
 
@@ -4418,9 +4418,9 @@ fn smoke_an_rekey_revokes_the_old_passphrase_on_both_copies() {
     // copy parsed separately — the mirror must not keep the old wrap.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        assert!(engram_fs::fuse_fs::unlock_volume(&dev, &record, old_passphrase).is_err(),
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        assert!(engram_core::fuse_fs::unlock_volume(&dev, &record, old_passphrase).is_err(),
             "old passphrase must fail after rekey");
 
         for which in [record.keybag_block, record.vkb_mirror] {
@@ -4436,12 +4436,12 @@ fn smoke_an_rekey_revokes_the_old_passphrase_on_both_copies() {
     // The CKB watermark advanced to the VKB's new generation.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let vkb = engram_fs::fuse_fs::read_volume_keybag(
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let vkb = engram_core::fuse_fs::read_volume_keybag(
             &dev, record.keybag_block, record.vkb_mirror).unwrap();
         assert_eq!(vkb.generation(), 2, "rekey bumps the VKB generation");
-        let ckb = engram_fs::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
+        let ckb = engram_core::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
         let entry = ckb.find(&record.volume_uuid).unwrap().1;
         assert_eq!(entry.vkb_generation, vkb.generation(),
             "the CKB watermark must track the VKB generation");
@@ -4456,7 +4456,7 @@ fn smoke_an_rekey_revokes_the_old_passphrase_on_both_copies() {
 // ctl::key::write_vkb_pair, and an inline re-implementation would keep
 // passing even if that path regressed.
 fn ctl_key_rekey(dir: &TempDir, path: &std::path::Path, old: &[u8], new: &[u8]) {
-    use engram_fs::ctl::args::{Ctx, Flags, Format, Invocation};
+    use engram_core::ctl::args::{Ctx, Flags, Format, Invocation};
 
     let old_file = dir.path().join("old.pass");
     let new_file = dir.path().join("new.pass");
@@ -4474,7 +4474,7 @@ fn ctl_key_rekey(dir: &TempDir, path: &std::path::Path, old: &[u8], new: &[u8]) 
              Some(new_file.to_string_lossy().into_owned())),
         ]),
     ).expect("key rekey is a registered command");
-    engram_fs::ctl::key::dispatch(&ctx, &inv).expect("rekey must succeed");
+    engram_core::ctl::key::dispatch(&ctx, &inv).expect("rekey must succeed");
 }
 
 // ── Smoke AO: a rolled-back VKB is refused by the CKB watermark ──────
@@ -4487,13 +4487,13 @@ fn ctl_key_rekey(dir: &TempDir, path: &std::path::Path, old: &[u8], new: &[u8]) 
 // and the refusal must be the watermark error, not a generic wrong-pass.
 #[test]
 fn smoke_ao_a_rolled_back_keybag_is_refused_by_the_watermark() {
-    use engram_fs::block::zero_block;
+    use engram_core::block::zero_block;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ao.img");
     let old_passphrase = b"old-passphrase-42";
     let new_passphrase = b"new-passphrase-99";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
 
     // Snapshot the pre-rekey VKB blocks, raw.
     let keybag_block;
@@ -4502,8 +4502,8 @@ fn smoke_ao_a_rolled_back_keybag_is_refused_by_the_watermark() {
     let pre_rekey_mirror;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         keybag_block = record.keybag_block;
         vkb_mirror = record.vkb_mirror;
         let mut primary = zero_block();
@@ -4533,9 +4533,9 @@ fn smoke_ao_a_rolled_back_keybag_is_refused_by_the_watermark() {
     // restored.
     for (which, pass) in [("old", old_passphrase), ("new", new_passphrase)] {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let err = engram_fs::fuse_fs::unlock_volume(&dev, &record, pass)
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let err = engram_core::fuse_fs::unlock_volume(&dev, &record, pass)
             .expect_err("a rolled-back keybag must not unlock");
         assert!(err.contains("rolled back"),
             "{} passphrase must hit the watermark refusal, got: {}", which, err);
@@ -4553,25 +4553,25 @@ fn smoke_ao_a_rolled_back_keybag_is_refused_by_the_watermark() {
 // gen 1, mirror at gen 2, watermark at 2.
 #[test]
 fn smoke_ap_read_volume_keybag_picks_the_higher_generation_across_blocks() {
-    use engram_fs::crypto::{SLOT_KIND_PASSPHRASE, vek_id};
+    use engram_core::crypto::{SLOT_KIND_PASSPHRASE, vek_id};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("smoke_ap.img");
     let old_passphrase = b"old-passphrase-42";
     let new_passphrase = b"new-passphrase-99";
-    engram_fs::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path.to_str().unwrap(), 3000, old_passphrase).unwrap();
 
     // The torn state: rekey to gen 2 but write the new keybag to the MIRROR
     // ONLY; the primary keeps gen 1. The CKB watermark advances to 2, as it
     // would have before the crash.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
-        let mut vkb = engram_fs::fuse_fs::read_volume_keybag(
+        let mut vkb = engram_core::fuse_fs::read_volume_keybag(
             &dev, record.keybag_block, record.vkb_mirror).unwrap();
         assert_eq!(vkb.generation(), 1, "mkfs emits generation 1");
         let (slot_idx, vek) = vkb.unlock(old_passphrase).unwrap();
@@ -4582,7 +4582,7 @@ fn smoke_ap_read_volume_keybag_picks_the_higher_generation_across_blocks() {
         let vkb_data = vkb.to_block();
         dev.write_block_plain(record.vkb_mirror, &vkb_data).unwrap();
 
-        let mut ckb = engram_fs::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
+        let mut ckb = engram_core::fuse_fs::read_container_keybag(&dev, &sb).unwrap();
         let mut entry = ckb.find(&record.volume_uuid)
             .expect("the CKB must carry the root volume's entry").1.clone();
         entry.vkb_generation = vkb.generation();
@@ -4593,10 +4593,10 @@ fn smoke_ap_read_volume_keybag_picks_the_higher_generation_across_blocks() {
         dev.write_block_plain(sb.ckb_block, &ckb_data).unwrap();
         dev.write_block_plain(sb.ckb_mirror, &ckb_data).unwrap();
         sb.ckb_generation = ckb.generation();
-        sb.ckb_crc32c = engram_fs::checksum::crc32c(&ckb_data);
+        sb.ckb_crc32c = engram_core::checksum::crc32c(&ckb_data);
 
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // Both blocks parse. The reader must pick gen 2: the NEW passphrase
@@ -4604,16 +4604,16 @@ fn smoke_ap_read_volume_keybag_picks_the_higher_generation_across_blocks() {
     // primary fine — is never given the chance.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        let vkb = engram_fs::fuse_fs::read_volume_keybag(
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let vkb = engram_core::fuse_fs::read_volume_keybag(
             &dev, record.keybag_block, record.vkb_mirror).unwrap();
         assert_eq!(vkb.generation(), 2,
             "the gen-2 mirror must beat the gen-1 primary");
 
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, new_passphrase)
+        engram_core::fuse_fs::unlock_volume(&dev, &record, new_passphrase)
             .expect("the newer keybag's passphrase must unlock");
-        let err = engram_fs::fuse_fs::unlock_volume(&dev, &record, old_passphrase)
+        let err = engram_core::fuse_fs::unlock_volume(&dev, &record, old_passphrase)
             .expect_err("the older keybag's passphrase must not be resurrected");
         assert!(err.starts_with("unlock keybag"),
             "gen 2 simply does not wrap the old passphrase: {}", err);
@@ -4635,8 +4635,8 @@ fn smoke_ap_read_volume_keybag_picks_the_higher_generation_across_blocks() {
 // mis-bounded write, so reaching fsck CLEAN is the assertion.
 #[test]
 fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
-    use engram_fs::block::zero_block;
-    use engram_fs::crypto::{Keybag, VolumeKeybag, ContainerKeybag, CkbEntry,
+    use engram_core::block::zero_block;
+    use engram_core::crypto::{Keybag, VolumeKeybag, ContainerKeybag, CkbEntry,
                             SLOT_KIND_PASSPHRASE, vek_id};
 
     let dir = TempDir::new().unwrap();
@@ -4650,13 +4650,13 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
     {
         let mut dev = BlockDevice::create(&path, blocks).unwrap();
         let bitmap_start = FIRST_DATA_BLOCK;
-        let bitmap_blocks = engram_fs::bitmap::bitmap_blocks_needed(blocks);
+        let bitmap_blocks = engram_core::bitmap::bitmap_blocks_needed(blocks);
         let cib_start = bitmap_start + bitmap_blocks;
-        let cib_blocks = engram_fs::spaceherd::cib_blocks_needed(blocks);
-        let cab_blks = engram_fs::spaceherd::cab_blocks_needed(cib_blocks);
+        let cib_blocks = engram_core::spaceherd::cib_blocks_needed(blocks);
+        let cab_blks = engram_core::spaceherd::cab_blocks_needed(cib_blocks);
         let cab_start_addr = if cab_blks > 0 { cib_start + cib_blocks } else { 0 };
         let refcount_start = cib_start + cib_blocks + cab_blks;
-        let refcount_blocks = engram_fs::allocator::refcount_blocks_needed(blocks);
+        let refcount_blocks = engram_core::allocator::refcount_blocks_needed(blocks);
         metadata_blocks =
             FIRST_DATA_BLOCK + bitmap_blocks + cib_blocks + cab_blks + refcount_blocks;
 
@@ -4684,7 +4684,7 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
 
         dev.sync().unwrap();
         let mut container_omap = ObjectMap::new(OID_FIRST).plain();
-        let mut catalog = engram_fs::volume::VolumeCatalog::new();
+        let mut catalog = engram_core::volume::VolumeCatalog::new();
         catalog.insert(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         container_omap.flush(&dev, &mut alloc).unwrap();
 
@@ -4706,7 +4706,7 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
+        engram_core::checkpoint::checkpoint_format(&mut dev, &sb).unwrap();
         dev.sync().unwrap();
     }
 
@@ -4717,7 +4717,7 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
     // blocks ≤ 32768), so the v1 keybag is the first pool allocation and
     // lands exactly AT the frontier; on multi-chunk images `best_chunk` can
     // place it higher and only the "not below" invariant carries.
-    assert_eq!(engram_fs::fuse_fs::container_data_frontier(blocks), metadata_blocks,
+    assert_eq!(engram_core::fuse_fs::container_data_frontier(blocks), metadata_blocks,
         "the frontier is the end of the fixed container-metadata region");
     assert_eq!(keybag_block, metadata_blocks,
         "single-chunk fixture: the v1 keybag is the first pool block, AT the frontier");
@@ -4726,10 +4726,10 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
     // including the release of the old v1 keybag block.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
 
         let mut kb_block = zero_block();
         dev.read_block_plain(keybag_block, &mut kb_block).unwrap();
@@ -4776,8 +4776,8 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
         updated.keybag_block = vkb_block;
         updated.vkb_mirror = vkb_mirror;
 
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut catalog = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut catalog = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &updated).unwrap();
         container_omap.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = container_omap.root();
@@ -4786,34 +4786,34 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
         sb.ckb_block = ckb_block;
         sb.ckb_mirror = ckb_mirror;
         sb.ckb_generation = ckb.generation();
-        sb.ckb_crc32c = engram_fs::checksum::crc32c(&ckb_data);
+        sb.ckb_crc32c = engram_core::checksum::crc32c(&ckb_data);
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         // Janitorial: release the old v1 keybag block into the data pool.
         alloc.unref_block(keybag_block).unwrap();
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
     }
 
     // ── Unlock the migrated volume and WRITE: a file large enough that the
     // allocator reuses low pool blocks — the freed old keybag block among
     // them. Every one of those blocks is below the migrated VKB; the old
     // `keybag_block + 1` boundary would have debug-asserted on the flush.
-    let payload: Vec<u8> = (0..512 * engram_fs::block::BLOCK_SIZE)
+    let payload: Vec<u8> = (0..512 * engram_core::block::BLOCK_SIZE)
         .map(|i| (i % 251) as u8).collect();
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, mut omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let (record, mut omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         assert_eq!(record.encryption_mode, 3, "the migrate commit flipped the record");
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut vol = Volume::open_versioned(record, 0);
 
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap, InodeType::File).unwrap();
@@ -4830,15 +4830,15 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
         dev.sync().unwrap();
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
-        let mut vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
+        let mut vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
         vc.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         sb.volume_catalog_root = vc.root();
         co.flush(&dev, &mut alloc).unwrap();
         sb.container_omap_root = co.root();
         sb.container_omap_next_oid = co.next_oid();
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
 
         // The deterministic form of the same check: the freed old v1 keybag
         // block is pool-eligible now, so a volume-class write may land on it
@@ -4857,11 +4857,11 @@ fn smoke_aq_a_migrated_volume_writes_below_its_migrated_keybag() {
     // ── Cold reopen: unlock, read back byte-identical, fsck CLEAN.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
 
         let vol = Volume::open(record, 0);
         let entries = vol.list_dir_entries_with_omap(&dev, &omap, ROOT_INODE).unwrap();
@@ -4891,14 +4891,14 @@ fn two_volumes_sharing_a_passphrase_do_not_share_a_key() {
     let path_str = path.to_str().unwrap();
     let passphrase = b"the-very-same-words";
 
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "second", 0, 0, Some(passphrase)).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "second", 0, 0, Some(passphrase)).unwrap();
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
 
-    let (root, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-    let (second, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "second", false).unwrap();
+    let (root, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+    let (second, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "second", false).unwrap();
 
     assert!(second.encrypted, "`volume create --passphrase` produced a plaintext volume");
     assert_eq!(second.encryption_mode, 3, "second volume is not volume-wide v2");
@@ -4910,16 +4910,16 @@ fn two_volumes_sharing_a_passphrase_do_not_share_a_key() {
     // The receipts. `vek_id` is a keyed digest over (volume_uuid, VEK), so
     // equal receipts would mean equal keys; unequal receipts prove they are
     // distinct without either VEK ever leaving its keybag.
-    let root_kb = engram_fs::fuse_fs::read_volume_keybag(
+    let root_kb = engram_core::fuse_fs::read_volume_keybag(
         &dev, root.keybag_block, root.vkb_mirror).unwrap();
-    let second_kb = engram_fs::fuse_fs::read_volume_keybag(
+    let second_kb = engram_core::fuse_fs::read_volume_keybag(
         &dev, second.keybag_block, second.vkb_mirror).unwrap();
     assert_ne!(root_kb.vek_id, second_kb.vek_id,
         "the same passphrase produced the same VEK in two volumes — unlocking \
          one would unlock the other's data");
 
     // And each passphrase really does open its own volume.
-    engram_fs::fuse_fs::unlock_volume(&dev, &second, passphrase)
+    engram_core::fuse_fs::unlock_volume(&dev, &second, passphrase)
         .expect("the passphrase given to `volume create` does not open the volume");
 }
 
@@ -4939,13 +4939,13 @@ fn a_created_encrypted_volume_is_ciphertext_on_disk() {
     let path = dir.path().join("created-enc.img");
     let path_str = path.to_str().unwrap();
 
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, b"root-pass").unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 5000, b"root-pass").unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
 
     let (omap_root, keybag_block) = {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (rec, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (rec, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "vault", false).unwrap();
         assert!(rec.omap_root != 0, "created volume has no omap root");
         (rec.omap_root, rec.keybag_block)
     };
@@ -4969,7 +4969,7 @@ fn a_created_encrypted_volume_is_ciphertext_on_disk() {
     f.read_exact(&mut raw).unwrap();
     let mut blk = [0u8; 4096];
     blk.copy_from_slice(&raw);
-    engram_fs::crypto::VolumeKeybag::from_block(&blk)
+    engram_core::crypto::VolumeKeybag::from_block(&blk)
         .expect("the volume keybag is not readable without a key");
 }
 
@@ -4981,22 +4981,22 @@ fn a_created_encrypted_volume_is_ciphertext_on_disk() {
 /// on data that was one slot away the whole time.
 #[test]
 fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
-    use engram_fs::snapshot::snapshot_open;
+    use engram_core::volume::{Volume, VolumeCatalog};
+    use engram_core::snapshot::snapshot_open;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("enc-snap.img");
     let path_str = path.to_str().unwrap();
     let passphrase = b"snapshot-pass";
 
-    engram_fs::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
+    engram_core::fuse_fs::mkfs_encrypted(path_str, 5000, passphrase).unwrap();
 
     // Session 1: unlock, write a file, snapshot, commit.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let mut alloc = Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start).unwrap();
@@ -5009,11 +5009,11 @@ fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
         let mut omap = omap;
         let mut vol = Volume::open_versioned(record, sb.sampling_factor);
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap,
-            engram_fs::inode::InodeType::File).unwrap();
+            engram_core::inode::InodeType::File).unwrap();
         vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"frozen secret").unwrap();
         vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap,
-            engram_fs::inode::ROOT_INODE, "secret.txt", f.id,
-            engram_fs::inode::InodeType::File).unwrap();
+            engram_core::inode::ROOT_INODE, "secret.txt", f.id,
+            engram_core::inode::InodeType::File).unwrap();
         vol.sync_record();
         omap.flush(&dev, &mut alloc).unwrap();
         vol.record.omap_root = omap.root();
@@ -5021,7 +5021,7 @@ fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
 
         // Persist the volume record and mirror it into the legacy sb fields,
         // which is what `snapshot_create` freezes from.
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         sb.volume_root = vol.record.inode_tree_root;
@@ -5031,11 +5031,11 @@ fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
         sb.next_oid = vol.record.next_oid;
 
         let mut snap_catalog = if sb.snapshot_catalog_root != 0 {
-            engram_fs::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
+            engram_core::snapshot::SnapshotCatalog::with_root(sb.snapshot_catalog_root)
         } else {
-            engram_fs::snapshot::SnapshotCatalog::new()
+            engram_core::snapshot::SnapshotCatalog::new()
         };
-        engram_fs::snapshot::snapshot_create(
+        engram_core::snapshot::snapshot_create(
             &dev, &mut alloc, &omap, &sb, &mut snap_catalog,
             &mut container_omap, "s1", vol.record.volume_id).unwrap();
 
@@ -5047,23 +5047,23 @@ fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
     // Session 2: fresh device, unlock, open the SNAPSHOT and read through it.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, passphrase).unwrap();
         let alloc = Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start).unwrap();
 
-        let snap_catalog = engram_fs::snapshot::SnapshotCatalog::with_root(
+        let snap_catalog = engram_core::snapshot::SnapshotCatalog::with_root(
             sb.snapshot_catalog_root);
-        let container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let snap = snap_catalog.lookup(&dev, &container_omap, "s1").unwrap();
 
         let (snap_omap, snap_vol) = snapshot_open(&snap, sb.sampling_factor);
@@ -5086,21 +5086,21 @@ fn a_snapshot_of_an_encrypted_volume_reads_back_decrypted() {
 /// cache, and lost every one of them at unmount.
 #[test]
 fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_core::volume::{Volume, VolumeCatalog};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("mixed.img");
     let path_str = path.to_str().unwrap();
 
     // Plaintext container, then an encrypted sibling with its own key.
-    engram_fs::fuse_fs::mkfs(path_str, 5000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 5000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
 
     // Session on the PLAINTEXT root: write, commit, close.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", true).unwrap();
         let mut alloc = Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start).unwrap();
@@ -5113,17 +5113,17 @@ fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
         let mut omap = omap;
         let mut vol = Volume::open_versioned(record, sb.sampling_factor);
         let f = vol.create_inode_with_omap(&dev, &mut alloc, &mut omap,
-            engram_fs::inode::InodeType::File).unwrap();
+            engram_core::inode::InodeType::File).unwrap();
         vol.write_file_with_omap(&dev, &mut alloc, &mut omap, f.id, b"plaintext data").unwrap();
         vol.add_dir_entry_with_omap(&dev, &mut alloc, &mut omap,
-            engram_fs::inode::ROOT_INODE, "a.txt", f.id,
-            engram_fs::inode::InodeType::File).unwrap();
+            engram_core::inode::ROOT_INODE, "a.txt", f.id,
+            engram_core::inode::InodeType::File).unwrap();
         vol.sync_record();
         omap.flush(&dev, &mut alloc).unwrap();
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
 
-        let mut container_omap = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut container_omap = engram_core::fuse_fs::load_container_omap(&sb);
         let mut catalog = VolumeCatalog::with_root(sb.volume_catalog_root);
         catalog.update(&dev, &mut alloc, &mut container_omap, &vol.record).unwrap();
         container_omap.flush(&dev, &mut alloc).unwrap();
@@ -5133,7 +5133,7 @@ fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc)
             .expect("the plaintext volume's commit was refused — its omap is \
                      on the locked slot again");
         dev.sync().expect("sync refused: a plaintext volume's block is being \
@@ -5143,8 +5143,8 @@ fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
     // Fresh session: the write must have survived.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
         let alloc = Allocator::load(
             &mut dev, sb.checkpoint_seq, sb.bitmap_start, sb.refcount_tree_root,
             sb.block_count, sb.cib_start).unwrap();
@@ -5169,7 +5169,7 @@ fn a_plaintext_volume_beside_an_encrypted_sibling_commits_and_reads_back() {
 /// reachable set is genuinely short — not because it found rot.
 #[test]
 fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_core::volume::{Volume, VolumeCatalog};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("two-vaults.img");
@@ -5178,16 +5178,16 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
     // Plaintext container; two encrypted vaults, each its own key. Give vlt1 a
     // file and a snapshot, so the retained mirror and the snapshot catalog both
     // name an encrypted volume.
-    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vlt1", 0, 0, Some(b"pp1")).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vlt2", 0, 0, Some(b"pp2")).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vlt1", 0, 0, Some(b"pp1")).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vlt2", 0, 0, Some(b"pp2")).unwrap();
 
     // Session on vlt1: write, snapshot, commit (this leaves a retained gen).
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vlt1", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"pp1").unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "vlt1", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, b"pp1").unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         if sb.cab_start != 0 && sb.cab_block_count > 0 {
@@ -5207,7 +5207,7 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
 
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
         cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         co.flush(&dev, &mut alloc).unwrap();
@@ -5222,29 +5222,29 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
     // A second commit so the vlt1 generation above is the RETAINED one.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         alloc.set_checksum_tree_root(sb.checksum_tree_root);
         alloc.set_transaction_id(sb.checkpoint_seq + 1);
         alloc.flush(&mut dev).unwrap();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
     // fsck with ONLY vlt2 unlocked: vlt1 (volume + snapshot + retained mirror)
     // is un-keyed. Every finding about it must be a Warning, never an Error.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let (v2rec, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vlt2", false).unwrap();
-    engram_fs::fuse_fs::unlock_volume(&dev, &v2rec, b"pp2").unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (v2rec, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "vlt2", false).unwrap();
+    engram_core::fuse_fs::unlock_volume(&dev, &v2rec, b"pp2").unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     if sb.cab_start != 0 && sb.cab_block_count > 0 {
@@ -5264,7 +5264,7 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
 
     // Repair refuses: the set is short, even though nothing is corrupt.
     let mut sb2 = sb.clone();
-    let r = engram_fs::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb2);
+    let r = engram_core::fsck::fsck_repair(&mut dev, &mut alloc, &mut sb2);
     assert!(r.is_err() && r.unwrap_err().contains("refusing to repair"),
         "repair must refuse while a sibling is unverified");
 
@@ -5282,9 +5282,9 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
         f.sync_all().unwrap();
     }
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let (v2rec, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vlt2", false).unwrap();
-    engram_fs::fuse_fs::unlock_volume(&dev, &v2rec, b"pp2").unwrap();
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let (v2rec, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "vlt2", false).unwrap();
+    engram_core::fuse_fs::unlock_volume(&dev, &v2rec, b"pp2").unwrap();
     let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
         sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
     alloc.set_checksum_tree_root(sb.checksum_tree_root);
@@ -5303,24 +5303,24 @@ fn an_unkeyed_encrypted_sibling_is_unverified_not_corrupt() {
 /// same transaction, keyed with the volume's own slot.
 #[test]
 fn deleting_an_encrypted_volume_takes_its_snapshots() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
-    use engram_fs::snapshot::SnapshotCatalog;
+    use engram_core::volume::{Volume, VolumeCatalog};
+    use engram_core::snapshot::SnapshotCatalog;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("cascade.img");
     let path_str = path.to_str().unwrap();
 
-    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"pw")).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"pw")).unwrap();
     let vault_id;
 
     // Session on vault: write a file, snapshot it (the snapshot now holds real
     // blocks), then remove the file so the volume is empty and deletable.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"pw").unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, b"pw").unwrap();
         vault_id = record.volume_id;
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
@@ -5341,7 +5341,7 @@ fn deleting_an_encrypted_volume_takes_its_snapshots() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
 
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
         cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         // snapshot_create freezes from the legacy sb mirror.
@@ -5353,7 +5353,7 @@ fn deleting_an_encrypted_volume_takes_its_snapshots() {
         let mut sc = if sb.snapshot_catalog_root != 0 {
             SnapshotCatalog::with_root(sb.snapshot_catalog_root)
         } else { SnapshotCatalog::new() };
-        engram_fs::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
+        engram_core::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
             &mut sc, &mut co, "vsnap", vault_id).unwrap();
 
         // Now empty the volume: unlink the file and free its inode.
@@ -5377,15 +5377,15 @@ fn deleting_an_encrypted_volume_takes_its_snapshots() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
     // The snapshot exists and belongs to the vault.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let co = engram_core::fuse_fs::load_container_omap(&sb);
         let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
         let all = sc.list(&dev, &co).unwrap();
         assert!(all.iter().any(|s| s.name == "vsnap" && s.volume_id == vault_id),
@@ -5393,14 +5393,14 @@ fn deleting_an_encrypted_volume_takes_its_snapshots() {
     }
 
     // Delete the vault WITH its passphrase.
-    engram_fs::fuse_fs::volume_delete(path_str, "vault", Some(b"pw")).unwrap();
+    engram_core::fuse_fs::volume_delete(path_str, "vault", Some(b"pw")).unwrap();
 
     // The snapshot is gone, the vault is gone, and fsck is CLEAN with no
     // "does not match any known volume" left behind.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let co = engram_core::fuse_fs::load_container_omap(&sb);
         let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
         let all = sc.list(&dev, &co).unwrap();
         assert!(!all.iter().any(|s| s.volume_id == vault_id),
@@ -5423,21 +5423,21 @@ fn deleting_an_encrypted_volume_takes_its_snapshots() {
 /// A locked snapshot blocks the whole delete — atomically, naming the snapshot.
 #[test]
 fn volume_delete_refuses_a_locked_snapshot() {
-    use engram_fs::volume::Volume;
-    use engram_fs::snapshot::{SnapshotCatalog, snapshot_set_lock};
+    use engram_core::volume::Volume;
+    use engram_core::snapshot::{SnapshotCatalog, snapshot_set_lock};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("locked.img");
     let path_str = path.to_str().unwrap();
 
-    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"pw")).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"pw")).unwrap();
     let vault_id;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"pw").unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, b"pw").unwrap();
         vault_id = record.volume_id;
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
@@ -5446,7 +5446,7 @@ fn volume_delete_refuses_a_locked_snapshot() {
         }
         alloc.set_checksum_tree_root(sb.checksum_tree_root);
         alloc.set_transaction_id(sb.checkpoint_seq + 1);
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         sb.omap_root = record.omap_root;
         sb.volume_root = record.inode_tree_root;
         sb.next_oid = record.next_oid;
@@ -5455,7 +5455,7 @@ fn volume_delete_refuses_a_locked_snapshot() {
         let mut sc = if sb.snapshot_catalog_root != 0 {
             SnapshotCatalog::with_root(sb.snapshot_catalog_root)
         } else { SnapshotCatalog::new() };
-        engram_fs::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
+        engram_core::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
             &mut sc, &mut co, "keep", vault_id).unwrap();
         snapshot_set_lock(&dev, &mut alloc, &mut sc, &mut co, "keep", true).unwrap();
         co.flush(&dev, &mut alloc).unwrap();
@@ -5465,19 +5465,19 @@ fn volume_delete_refuses_a_locked_snapshot() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
-    let err = engram_fs::fuse_fs::volume_delete(path_str, "vault", Some(b"pw")).unwrap_err();
+    let err = engram_core::fuse_fs::volume_delete(path_str, "vault", Some(b"pw")).unwrap_err();
     assert!(err.contains("locked snapshot") && err.contains("keep"),
         "delete must refuse and name the locked snapshot, got: {}", err);
 
     // Atomic: the vault and its snapshot both survive, fsck CLEAN.
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let co = engram_fs::fuse_fs::load_container_omap(&sb);
-    let vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let co = engram_core::fuse_fs::load_container_omap(&sb);
+    let vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
     assert!(vc.lookup_by_name(&dev, &co, "vault").is_ok(), "the vault was deleted despite the refusal");
     let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
     assert!(sc.list(&dev, &co).unwrap().iter().any(|s| s.name == "keep"),
@@ -5497,15 +5497,15 @@ fn volume_delete_refuses_a_locked_snapshot() {
 /// volume's own key and leaves the stranger untouched.
 #[test]
 fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
-    use engram_fs::snapshot::SnapshotCatalog;
+    use engram_core::volume::{Volume, VolumeCatalog};
+    use engram_core::snapshot::SnapshotCatalog;
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("reused.img");
     let path_str = path.to_str().unwrap();
 
-    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vaultA", 0, 0, Some(b"passA")).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vaultA", 0, 0, Some(b"passA")).unwrap();
     let orphan_id;
 
     // Session: snapshot vaultA (frozen under VaultA's VEK), then remove vaultA
@@ -5513,9 +5513,9 @@ fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
     // older non-cascading delete left behind.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vaultA", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"passA").unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "vaultA", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, b"passA").unwrap();
         orphan_id = record.volume_id;
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
@@ -5524,7 +5524,7 @@ fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
         }
         alloc.set_checksum_tree_root(sb.checksum_tree_root);
         alloc.set_transaction_id(sb.checkpoint_seq + 1);
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         sb.omap_root = record.omap_root;
         sb.volume_root = record.inode_tree_root;
         sb.next_oid = record.next_oid;
@@ -5533,7 +5533,7 @@ fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
         let mut sc = if sb.snapshot_catalog_root != 0 {
             SnapshotCatalog::with_root(sb.snapshot_catalog_root)
         } else { SnapshotCatalog::new() };
-        engram_fs::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
+        engram_core::snapshot::snapshot_create(&dev, &mut alloc, &omap, &sb,
             &mut sc, &mut co, "orphan", orphan_id).unwrap();
         // Drop vaultA from the volume catalog, freeing its id. The snapshot
         // stays. (An old delete also freed the keybag; not needed here — vaultB
@@ -5548,29 +5548,29 @@ fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
         alloc.flush(&mut dev).unwrap();
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
     // A new encrypted volume recycles the freed id.
-    engram_fs::fuse_fs::volume_create(path_str, "vaultB", 0, 0, Some(b"passB")).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vaultB", 0, 0, Some(b"passB")).unwrap();
     let vault_b_id = {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-        let (r, _) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vaultB", false).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let (r, _) = engram_core::fuse_fs::load_volume(&dev, &sb, "vaultB", false).unwrap();
         r.volume_id
     };
     assert_eq!(vault_b_id, orphan_id, "test needs vaultB to recycle vaultA's id");
 
     // The empty vaultB, with its correct passphrase, MUST delete — the stranger
     // must not block it.
-    engram_fs::fuse_fs::volume_delete(path_str, "vaultB", Some(b"passB"))
+    engram_core::fuse_fs::volume_delete(path_str, "vaultB", Some(b"passB"))
         .expect("a healthy empty volume was bricked by a stale same-id orphan");
 
     let mut dev = BlockDevice::open(&path).unwrap();
-    let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
-    let co = engram_fs::fuse_fs::load_container_omap(&sb);
-    let vc = engram_fs::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
+    let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
+    let co = engram_core::fuse_fs::load_container_omap(&sb);
+    let vc = engram_core::volume::VolumeCatalog::with_root(sb.volume_catalog_root);
     assert!(vc.lookup_by_name(&dev, &co, "vaultB").is_err(), "vaultB was not deleted");
     // The stranger is left exactly as it was — not swept under the wrong key.
     let sc = SnapshotCatalog::with_root(sb.snapshot_catalog_root);
@@ -5598,14 +5598,14 @@ fn a_reused_id_orphan_snapshot_does_not_brick_the_delete() {
 /// no key at all, and a per-volume keyed walk only attributes it on top.
 #[test]
 fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
-    use engram_fs::volume::{Volume, VolumeCatalog};
+    use engram_core::volume::{Volume, VolumeCatalog};
 
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("scrub-mixed.img");
     let path_str = path.to_str().unwrap();
 
-    engram_fs::fuse_fs::mkfs(path_str, 6000).unwrap();
-    engram_fs::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
+    engram_core::fuse_fs::mkfs(path_str, 6000).unwrap();
+    engram_core::fuse_fs::volume_create(path_str, "vault", 0, 0, Some(b"vault-pass")).unwrap();
 
     // Write a checksummed file into the encrypted vault. sampling_factor = 1
     // records a checksum for every block; the checksum covers the STORED
@@ -5613,10 +5613,10 @@ fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
     let data_addr;
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let mut sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let mut sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         sb.sampling_factor = 1;
-        let (record, omap) = engram_fs::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
-        engram_fs::fuse_fs::unlock_volume(&dev, &record, b"vault-pass").unwrap();
+        let (record, omap) = engram_core::fuse_fs::load_volume(&dev, &sb, "vault", true).unwrap();
+        engram_core::fuse_fs::unlock_volume(&dev, &record, b"vault-pass").unwrap();
         let mut alloc = Allocator::load(&mut dev, sb.checkpoint_seq, sb.bitmap_start,
             sb.refcount_tree_root, sb.block_count, sb.cib_start).unwrap();
         if sb.cab_start != 0 && sb.cab_block_count > 0 {
@@ -5637,7 +5637,7 @@ fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
         vol.record.omap_root = omap.root();
         vol.record.next_oid = omap.next_oid();
 
-        let mut co = engram_fs::fuse_fs::load_container_omap(&sb);
+        let mut co = engram_core::fuse_fs::load_container_omap(&sb);
         let mut cat = VolumeCatalog::with_root(sb.volume_catalog_root);
         cat.update(&dev, &mut alloc, &mut co, &vol.record).unwrap();
         co.flush(&dev, &mut alloc).unwrap();
@@ -5648,7 +5648,7 @@ fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
         sb.refcount_tree_root = alloc.refcount_tree_root();
         sb.checksum_tree_root = alloc.checksum_tree_root();
         assert_ne!(sb.checksum_tree_root, 0, "no checksums were recorded");
-        engram_fs::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+        engram_core::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
         dev.sync().unwrap();
     }
 
@@ -5656,7 +5656,7 @@ fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
     // ciphertext, so a keyless pass verifies it without decrypting).
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let report = fsck::scrub(&mut dev, &sb, true);
         assert_eq!(report.checksum_errors, 0,
             "clean mixed image must scrub clean without a key:\n{}", report);
@@ -5682,7 +5682,7 @@ fn scrub_detects_rot_in_an_unwalked_encrypted_volume() {
     // must catch the rot regardless.
     {
         let mut dev = BlockDevice::open(&path).unwrap();
-        let sb = engram_fs::checkpoint::checkpoint_recover(&mut dev).unwrap();
+        let sb = engram_core::checkpoint::checkpoint_recover(&mut dev).unwrap();
         let report = fsck::scrub(&mut dev, &sb, true);
         assert!(report.checksum_errors >= 1,
             "scrub reported CLEAN over real rot in an unwalked encrypted volume:\n{}", report);

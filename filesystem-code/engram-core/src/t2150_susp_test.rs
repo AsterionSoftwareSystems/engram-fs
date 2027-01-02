@@ -339,7 +339,12 @@ fn zz_t2150_f17_legacy_repair_frees_live_overflow_data() { f17_run("f17leg", tru
 /// every bin target next to the test executable (`<target>/<profile>/`,
 /// the parent of `deps/`), so that copy is the one built from this source.
 /// CI sets no CARGO_TARGET_DIR, which the old lookup required (PR #10 CI).
-/// Fallbacks: $CARGO_TARGET_DIR/<profile>, then <manifest>/target/<profile>.
+/// Fallbacks: $CARGO_TARGET_DIR/<profile>, then the workspace root's
+/// target/<profile> (t-2149 stage B: this crate is now a workspace member
+/// at `filesystem-code/engram-core`, not the workspace root itself, so the
+/// shared `target/` dir is one level up from `CARGO_MANIFEST_DIR` -- the old
+/// `<manifest>/target/<profile>` fallback pointed at a `target/` that no
+/// longer exists under this crate at all).
 fn engram_bin() -> std::path::PathBuf {
     let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
     let mut candidates = Vec::new();
@@ -351,6 +356,7 @@ fn engram_bin() -> std::path::PathBuf {
     if let Some(t) = std::env::var("CARGO_TARGET_DIR").ok().or(option_env!("CARGO_TARGET_DIR").map(String::from)) {
         candidates.push(std::path::PathBuf::from(t).join(profile).join("engram-fs"));
     }
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join(profile).join("engram-fs"));
     candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(profile).join("engram-fs"));
     candidates.iter().find(|p| p.is_file()).cloned().unwrap_or_else(|| panic!(
         "engram-fs binary not found (looked in {:?}); run the full `cargo test`, which builds it, \

@@ -113,8 +113,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            filesystem-code/engram-winfsp/target
-          key: ${{ runner.os }}-cargo-winfsp-${{ hashFiles('filesystem-code/engram-winfsp/Cargo.lock') }}
+            filesystem-code/target
+          key: ${{ runner.os }}-cargo-winfsp-${{ hashFiles('filesystem-code/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-winfsp-
 
@@ -131,7 +131,9 @@ jobs:
           # separate window for the child, so a panic or early exit would be invisible
           # in the Actions log (winfsp-rs's own memfs.yml sidesteps this entirely by
           # launching from cmd with `start /b`, which keeps the console).
-          $proc = Start-Process -FilePath "target\debug\engram-winfsp.exe" -ArgumentList "M:" -PassThru -NoNewWindow -RedirectStandardOutput "mount-stdout.log" -RedirectStandardError "mount-stderr.log"
+          # Workspace member now (t-2149 stage B): the build output lands in
+          # the workspace root's target/, not a per-crate one.
+          $proc = Start-Process -FilePath "..\target\debug\engram-winfsp.exe" -ArgumentList "M:" -PassThru -NoNewWindow -RedirectStandardOutput "mount-stdout.log" -RedirectStandardError "mount-stderr.log"
           try {
             # winfsp-rs's own memfs.yml test step waits a full 45s before the mount
             # point is expected to be usable on a fresh runner.
