@@ -5229,7 +5229,7 @@ mod tests {
 
         // Read lock file — should contain our PID.
         let contents = std::fs::read_to_string(&path).unwrap();
-        let pid: u32 = contents.trim().parse().unwrap();
+        let pid: u32 = contents.lines().next().unwrap().trim().parse().unwrap();
         assert_eq!(pid, std::process::id());
 
         // Acquire again — should fail (our PID is alive).
@@ -5263,7 +5263,7 @@ mod tests {
         let path = lock.path().to_path_buf();
         assert!(path.exists());
         let contents = std::fs::read_to_string(&path).unwrap();
-        let pid: u32 = contents.trim().parse().unwrap();
+        let pid: u32 = contents.lines().next().unwrap().trim().parse().unwrap();
         assert_eq!(pid, std::process::id());
 
         release_lock_file(lock);

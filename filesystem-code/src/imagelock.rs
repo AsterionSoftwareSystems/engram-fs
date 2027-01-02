@@ -7,10 +7,12 @@
 //!   taken, so a lock whose holder died is free the moment the kernel closes
 //!   its descriptor. Taking over a stale lock is taking the flock: there is
 //!   no check-then-delete, and exactly one contender can win.
-//! * The file still carries the holder's decimal PID and one `\n`, for
+//! * The file still carries the holder's decimal PID on line 1, and
+//!   [`FLOCK_MARK`] on line 2. A marked file whose flock is free is stale
+//!   even if its PID is alive again (reused after a crash). Line 1 is kept for
 //!   people, for `engramctl status`, and for builds older than this one,
-//!   which only read the PID. A flock-free file with a live PID is
-//!   therefore still held (an older build's lock), and an empty one younger
+//!   which only read the PID. An unmarked flock-free file with a live
+//!   PID is therefore still held (an older build's lock), and an empty one younger
 //!   than [`EMPTY_GRACE`] is still being published. Both count as busy.
 //!   A file with content that is not a PID is stale, as before.
 //! * Release removes the file while the flock is still held. A contender
@@ -136,11 +138,24 @@ fn is_empty(f: &File) -> bool {
     f.metadata().map_or(false, |m| m.len() == 0)
 }
 
-fn read_pid(f: &mut File) -> Option<u32> {
+/// Line 2 of a lock written by this protocol. Older builds parse line 1
+/// only, so they still see the PID.
+pub const FLOCK_MARK: &str = "flock";
+
+fn read_lines(f: &mut File) -> Option<String> {
     let mut s = String::new();
     f.seek(SeekFrom::Start(0)).ok()?;
     Read::by_ref(f).take(64).read_to_string(&mut s).ok()?;
-    s.lines().next()?.trim().parse().ok()
+    Some(s)
+}
+
+fn read_pid(f: &mut File) -> Option<u32> {
+    read_lines(f)?.lines().next()?.trim().parse().ok()
+}
+
+/// Written by a holder that kept a flock: its flock, not its PID, decides.
+fn flock_marked(f: &mut File) -> bool {
+    read_lines(f).map_or(false, |s| s.lines().nth(1).map(str::trim) == Some(FLOCK_MARK))
 }
 
 /// `kill(pid, 0)`: alive, or alive but another user's (EPERM).
@@ -162,6 +177,12 @@ fn young(f: &File) -> bool {
 
 /// What a flock-free lock file means: held by an older build, or stale.
 fn judge_unflocked(f: &mut File) -> Probe {
+    // A lock from this protocol whose flock is free is stale, whatever its
+    // PID: after a crash that PID may have been reused by an unrelated
+    // process, which used to keep the lock "held" (Jim's re-check).
+    if flock_marked(f) {
+        return Probe::Stale(read_pid(f).unwrap_or(0));
+    }
     match read_pid(f) {
         Some(pid) if pid_alive(pid) => Probe::Held(pid),
         Some(pid) => Probe::Stale(pid),
@@ -257,7 +278,7 @@ pub fn acquire(image_path: &str) -> Result<(ImageLock, Option<u32>), AcquireErro
         };
         f.set_len(0).map_err(AcquireError::Io)?;
         f.seek(SeekFrom::Start(0)).map_err(AcquireError::Io)?;
-        f.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(AcquireError::Io)?;
+        f.write_all(format!("{}\n{}\n", std::process::id(), FLOCK_MARK).as_bytes()).map_err(AcquireError::Io)?;
         return Ok((ImageLock { file: Some(f), path }, stale));
     }
     Err(AcquireError::Busy(0))

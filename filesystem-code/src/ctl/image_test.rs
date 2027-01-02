@@ -120,7 +120,7 @@ fn acquire_lock_writes_our_pid_and_drop_removes_the_file() {
     {
         let _guard = acquire_lock(&image).expect("lock is free");
         let content = std::fs::read_to_string(lock_path(&image)).expect("lock file exists");
-        assert_eq!(content, format!("{}\n", std::process::id()));
+        assert_eq!(content, format!("{}\nflock\n", std::process::id()));
         assert_eq!(lock_state(&image), LockState::Held(std::process::id()));
     }
     assert!(!lock_path(&image).exists(), "guard must remove the lock file");
@@ -154,7 +154,7 @@ fn acquire_lock_takes_over_a_stale_lock() {
 
     let guard = acquire_lock(&image).expect("a stale lock is replaceable");
     let content = std::fs::read_to_string(lock_path(&image)).expect("lock file exists");
-    assert_eq!(content, format!("{}\n", std::process::id()));
+    assert_eq!(content, format!("{}\nflock\n", std::process::id()));
     drop(guard);
     assert!(!lock_path(&image).exists());
 }

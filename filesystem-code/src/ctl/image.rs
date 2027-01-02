@@ -14,8 +14,9 @@
 //!     `checkpoint_commit`, then `sync`.
 //!   * A read-only open never writes and never takes a lock; it degrades to
 //!     `ENG-W-0901` when the image is mounted (§0.4).
-//!   * The lock file is byte-compatible with `fuse_fs::acquire_lock_file`:
-//!     `<image>.lock` containing the decimal PID and one `\n`.
+//!   * The lock file is the one `fuse_fs::acquire_lock_file` takes
+//!     (crate::imagelock): `<image>.lock`, held by flock, with the decimal PID
+//!     on line 1 (all older builds read only that) and `flock` on line 2.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};

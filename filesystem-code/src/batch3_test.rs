@@ -287,7 +287,7 @@ fn old_empty_lock_is_taken_over() {
     drop(f);
     let (l, stale) = acquire(&img).unwrap();
     assert_eq!(stale, Some(0));
-    assert_eq!(std::fs::read_to_string(l.path()).unwrap(), format!("{}\n", std::process::id()));
+    assert_eq!(std::fs::read_to_string(l.path()).unwrap(), format!("{}\nflock\n", std::process::id()));
     let p = l.path().to_path_buf();
     drop(l);
     assert!(!p.exists(), "release must remove the file");
@@ -325,4 +325,23 @@ fn stale_takeover_has_exactly_one_winner_across_both_binaries() {
         assert_eq!(winners, 1, "round {}: {} holders of one image lock", round, winners);
         assert!(!lock_path(&img).exists(), "round {}: the winner's release left the file", round);
     }
+}
+
+/// Jim's re-check: after a crash, the dead holder's PID can be reused by an
+/// unrelated live process. A lock this protocol wrote is marked on line 2,
+/// and for a marked lock only the flock decides: free flock, stale lock.
+/// An unmarked one (an older build's) with a live PID stays held.
+#[test]
+fn marked_lock_with_a_reused_live_pid_is_stale() {
+    use crate::imagelock::{acquire, lock_path, probe, Probe};
+    let (_d, img) = lock_img();
+    let live = std::process::id();
+    std::fs::write(lock_path(&img), format!("{}\nflock\n", live)).unwrap();
+    assert_eq!(probe(&img), Probe::Stale(live));
+    let (l, stale) = acquire(&img).expect("a marked lock with a free flock is stale");
+    assert_eq!(stale, Some(live));
+    drop(l);
+    std::fs::write(lock_path(&img), format!("{}\n", live)).unwrap();
+    assert_eq!(probe(&img), Probe::Held(live), "an older build's lock must stay held");
+    assert!(acquire(&img).is_err());
 }
