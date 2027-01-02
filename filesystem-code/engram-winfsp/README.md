@@ -10,24 +10,15 @@ logic -- that adaptation is later work, once the core workspace split
 (Jim's design doc, `research/engram-fs/winfsp-design-jim.md`, stage 1) has
 landed.
 
-## Why this directory, not `engram-core`/`engram-winfsp` siblings yet
+## Workspace membership
 
-Jim's design proposes splitting the workspace into `engram-core` /
+Jim's design proposed splitting the workspace into `engram-core` /
 `engram-fs` / `engram-winfsp` / `engramctl` (stage 1 of that doc). That
-split is explicitly deferred: another engineer is actively changing
-`filesystem-code/src` on a separate PR, and restructuring the workspace now
-would collide with that work. This crate is placed as a sibling directory
-under `filesystem-code/` -- `filesystem-code/engram-winfsp/` -- with its own
-independent `Cargo.toml` and no dependency on `engram-fs` at all:
-
-- `filesystem-code/Cargo.toml` has no `[workspace]` table (it's a plain
-  `[package]`), so `cargo build`/`cargo test` run from `filesystem-code/`
-  only ever build that one package. A sibling directory with its own
-  `Cargo.toml` is invisible to it -- **no changes to `filesystem-code/Cargo.toml`
-  or `filesystem-code/src` were needed** to keep this crate out of the
-  existing Linux CI job.
-- This also means the crate can be deleted or moved wholesale once the real
-  workspace split happens, with no churn to the existing crate's manifest.
+split has now landed (t-2149 stage B): `filesystem-code/Cargo.toml` is a
+`[workspace]` manifest and this crate is a member of it, alongside the
+other three. It still has no dependency on `engram-core`/`engram-fs` --
+it is still the standalone, hardcoded `hello.txt` mount described above.
+Wiring it to the real engine is later work.
 
 ## Building
 

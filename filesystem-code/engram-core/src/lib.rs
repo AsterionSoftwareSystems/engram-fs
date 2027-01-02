@@ -14,7 +14,10 @@ pub mod cow;
 pub mod checkpoint;
 pub mod volume;
 pub mod clone;
-pub mod fuse_fs;
+pub mod session;
+pub mod image;
+pub mod names;
+pub mod errors;
 pub mod imagelock;
 pub mod migrate;
 #[cfg(test)]
@@ -29,6 +32,18 @@ pub mod crypto;
 pub mod defrag;
 pub mod sendrecv;
 pub mod ctl;
+
+/// Compatibility shim (t-2149 stage B): every call site that used to say
+/// `crate::fuse_fs::X` when `fuse_fs.rs` was one file now says
+/// `crate::fuse_fs::X` still — it just resolves through here into
+/// [`session`] and [`image`], the two modules the engine half of the old
+/// file actually split into. Avoids a 300+ site rename for code that stays
+/// inside this crate; the `engram-fs` frontend (which moved out) imports
+/// `session`/`image`/`names` directly instead.
+pub mod fuse_fs {
+    pub use crate::session::*;
+    pub use crate::image::*;
+}
 
 #[cfg(test)]
 mod crash_test;

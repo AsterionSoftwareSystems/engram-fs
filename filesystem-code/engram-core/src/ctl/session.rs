@@ -20,8 +20,6 @@
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
-use crate::fuse_fs;
-
 use super::args::{Ctx, Invocation};
 use super::diag::{CtlError, Diagnostic, Severity, Status};
 use super::image::{self, lock_path, lock_state, LockState};
@@ -504,6 +502,40 @@ fn locked_images_here() -> Vec<String> {
 
 // ── session mount / session unmount ────────────────────────────────
 
+/// The actual mount implementation, supplied by whichever binary links it
+/// (t-2149 stage B): `engram-core` has no `fuser` dependency, so it cannot
+/// implement `session mount` itself — `engramctl`'s `main()` registers the
+/// real (fuser-backed) implementation from the `engram-fs` frontend crate
+/// here once at startup. This is the one seam the workspace split could not
+/// make a pure file move: today's monolith let `engramctl` call straight
+/// into `fuse_fs::mount_*`, and splitting fuser out of this crate without
+/// changing that behaviour needs exactly one indirection.
+pub trait MountBackend: Sync {
+    fn mount_snapshot(&self, image_path: &str, mountpoint: &str, snapshot_name: &str)
+        -> Result<(), String>;
+    fn mount_readonly_volume_with_passphrase(
+        &self, image_path: &str, mountpoint: &str, volume_name: &str,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(), String>;
+    fn mount_readwrite_with_prune(
+        &self, image_path: &str, mountpoint: &str, volume_name: &str,
+        passphrase: Option<&[u8]>, auto_snapshot: bool, max_auto_snapshots: usize,
+    ) -> Result<(), String>;
+}
+
+static MOUNT_BACKEND: std::sync::OnceLock<&'static dyn MountBackend> = std::sync::OnceLock::new();
+
+/// Register the real mount backend. Must be called once, before the first
+/// `session mount` dispatch — `engramctl::main` does this before parsing argv.
+pub fn set_mount_backend(backend: &'static dyn MountBackend) {
+    MOUNT_BACKEND.set(backend).ok().expect("mount backend already set");
+}
+
+fn mount_backend() -> &'static dyn MountBackend {
+    *MOUNT_BACKEND.get().expect(
+        "mount backend not set — the binary must call ctl::session::set_mount_backend at startup")
+}
+
 /// `session mount <IMAGE> <MOUNT>` — run the FUSE event loop until unmount.
 fn mount(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     let image_path = inv.target(0)?;
@@ -572,15 +604,16 @@ fn mount(ctx: &Ctx, inv: &Invocation) -> Result<CmdOutput, CtlError> {
     };
 
     let started = Instant::now();
+    let backend = mount_backend();
     let result = match snapshot {
-        Some(name) => fuse_fs::mount_snapshot(image_path, mountpoint, name),
-        None if read_only => fuse_fs::mount_readonly_volume_with_passphrase(
+        Some(name) => backend.mount_snapshot(image_path, mountpoint, name),
+        None if read_only => backend.mount_readonly_volume_with_passphrase(
             image_path,
             mountpoint,
             volume,
             passphrase.as_ref().map(|p| p.as_bytes()),
         ),
-        None => fuse_fs::mount_readwrite_with_prune(
+        None => backend.mount_readwrite_with_prune(
             image_path,
             mountpoint,
             volume,

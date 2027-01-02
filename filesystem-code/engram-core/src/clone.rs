@@ -767,7 +767,7 @@ mod tests;
 
 /// Why `delete_then_release` failed: the inode delete (nothing released yet)
 /// or the release after it (the inode is already gone).
-pub(crate) enum DeleteError {
+pub enum DeleteError {
     Delete(crate::volume::VolumeError),
     Release(String),
 }
@@ -779,7 +779,7 @@ pub(crate) enum DeleteError {
 /// inode whose extents named blocks with refcount 0, which a later sweep could
 /// release again after another file had reused them. If the delete fails now,
 /// nothing was released and the inode is intact.
-pub(crate) fn delete_then_release(
+pub fn delete_then_release(
     dev: &crate::block::BlockDevice,
     alloc: &mut crate::allocator::Allocator,
     vol: &mut crate::volume::Volume,

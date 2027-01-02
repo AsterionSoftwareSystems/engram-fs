@@ -1,0 +1,17 @@
+[package]
+name = "engramctl"
+version = "0.7.0"
+edition = "2021"
+description = "ENGRAM-fs operator interface"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "engramctl"
+path = "src/main.rs"
+
+[dependencies]
+engram-core = { path = "../engram-core" }
+engram-fs = { path = "../engram-fs" }
+
+[dev-dependencies]
+tempfile = "3"

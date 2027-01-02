@@ -7,8 +7,10 @@ description = "Windows mount front-end for engram-fs via WinFsp (t-2149 toolchai
 publish = false
 
 # Toolchain-spike crate: proves the Windows/WinFsp build+mount+read path in
-# isolation before engram-fs's FUSE core is adapted to it (t-2149). Kept out
-# of the workspace root on purpose -- see README.md in this directory.
+# isolation before engram-fs's FUSE core is adapted to it (t-2149). Now a
+# workspace member (stage 1 of research/engram-fs/winfsp-design-jim.md) --
+# still the standalone hardcoded hello.txt mount, not yet wired to
+# engram-core; that adaptation is later work.
 [[bin]]
 name = "engram-winfsp"
 path = "src/main.rs"
