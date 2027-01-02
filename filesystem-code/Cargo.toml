@@ -1,3 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["engram-core", "engram-fs", "engram-winfsp", "engramctl"]
+# engram-winfsp's src/main.rs unconditionally uses the `winfsp` crate, which
+# is only a dependency under cfg(windows) -- it cannot build on the Linux
+# `rust` CI job's plain `cargo build --release` (no -p flag). The dedicated
+# `windows-latest` CI job still builds it directly via its own
+# working-directory, which is unaffected by default-members.
+default-members = ["engram-core", "engram-fs", "engramctl"]

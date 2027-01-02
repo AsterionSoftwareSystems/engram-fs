@@ -43,6 +43,10 @@ pub mod ctl;
 pub mod fuse_fs {
     pub use crate::session::*;
     pub use crate::image::*;
+    pub use crate::names::*;
+    pub use crate::errors::*;
+    #[cfg(test)]
+    pub(crate) use crate::clone::{delete_then_release, DeleteError};
 }
 
 #[cfg(test)]

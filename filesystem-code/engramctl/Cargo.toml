@@ -11,6 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 engram-core = { path = "../engram-core" }
+
+# The only real (fuser-backed) MountBackend today lives in engram-fs, the
+# Linux/macOS FUSE frontend -- engramctl must still build on Windows without
+# pulling in fuser transitively (engram-winfsp supplies a Windows backend in
+# a later stage; main.rs stubs `session mount` with a clear error until then).
+[target.'cfg(unix)'.dependencies]
 engram-fs = { path = "../engram-fs" }
 
 [dev-dependencies]
