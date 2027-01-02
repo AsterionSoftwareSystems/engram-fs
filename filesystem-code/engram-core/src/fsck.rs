@@ -1354,7 +1354,14 @@ pub(crate) fn fsck_inner_with_retained(
     // Every block is either container metadata, stored in the clear, or volume
     // data that must not be. Which one is a property of the owner, and it used
     // to be decided from ambient key state instead — see H22.
-    audit_block_polarity(dev, sb, alloc, &container_nodes, &mut report);
+    //
+    // The complete reachable set goes along, so a plaintext block that
+    // nothing reaches is told apart from a live volume block in the clear
+    // (t-2156). Only a complete set: with a walk short, "unreached" proves
+    // nothing, and every such block is still judged a volume block.
+    let complete = !(unverified_volumes > 0 || reachable_incomplete);
+    audit_block_polarity(dev, sb, alloc, &container_nodes,
+        if complete { Some(&reachable) } else { None }, &mut report);
 
     // The CKB locator in the superblock is how the keybag blocks are found
     // and pinned; its CRC is refreshed by every commit (FINDING 5).
@@ -3907,6 +3914,7 @@ pub fn audit_block_polarity(
     sb: &Superblock,
     alloc: &Allocator,
     container_nodes: &HashSet<BlockAddress>,
+    reachable: Option<&HashSet<BlockAddress>>,
     report: &mut FsckReport,
 ) {
     use crate::block::zero_block;
@@ -3948,6 +3956,7 @@ pub fn audit_block_polarity(
 
     let mut in_the_clear = 0u64;
     let mut encrypted_container = 0u64;
+    let mut orphans_in_clear = 0u64;
 
     for addr in first..sb.block_count {
         if !alloc.is_used(addr).unwrap_or(false) {
@@ -3968,6 +3977,17 @@ pub fn audit_block_polarity(
                      it was written encrypted by a build that decided the class \
                      from key state instead of from its owner", addr));
             }
+        } else if !is_container && parses_raw && clear_direction
+            && reachable.map_or(false, |r| !r.contains(&addr))
+        {
+            // An orphan: allocated, but no current or retained tree reaches
+            // it. Typically an old container node that only a generation now
+            // out of retention held, and container nodes are plaintext by
+            // design. It is not a live volume block, it is reported as an
+            // orphan by the bitmap check, and repair frees it. As an Error
+            // here it also read as an incomplete walk, so repair refused, or
+            // skipped freeing it after its commit (t-2156).
+            orphans_in_clear += 1;
         } else if !is_container && parses_raw && clear_direction {
             // Not corruption. The block is intact and its content is correct;
             // what is wrong is that anyone can read it.
@@ -3988,6 +4008,12 @@ pub fn audit_block_polarity(
     if in_the_clear > 8 {
         report.add(Severity::Error, "polarity", format!(
             "... and {} more volume blocks on disk in the clear", in_the_clear - 8));
+    }
+    if orphans_in_clear > 0 {
+        report.add(Severity::Warning, "polarity", format!(
+            "{} unreachable block(s) above the encryption frontier are in the clear; \
+             they are orphans (see the bitmap findings), not live volume blocks, \
+             and repair frees them", orphans_in_clear));
     }
     if encrypted_container == 0 && in_the_clear == 0 {
         // Precisely what was checked, and nothing more. The test is whether a

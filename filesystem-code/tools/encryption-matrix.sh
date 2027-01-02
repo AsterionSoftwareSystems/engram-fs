@@ -40,11 +40,35 @@ xfail(){ XFAIL=$((XFAIL+1)); say "$1" "xfail (mode-0 verification refused)"; }
 # not damage. 64 blocks * 4096 bytes = 262144.
 img_hash() { tail -c +262145 "$1" | sha256sum | cut -d' ' -f1; }
 
-unmount_now() { fusermount3 -u "$W/mnt" 2>/dev/null || fusermount -u "$W/mnt" 2>/dev/null; sleep 0.4; }
+# Unmounting is not finished when fusermount returns: the daemon's destroy()
+# still writes the final checkpoint. Every check after an unmount (fsck, the
+# hash before --repair) must see the image after that write, so wait for the
+# daemon itself to exit. A fixed sleep here let a late checkpoint land between
+# the pre-repair hash and the post-repair one on a loaded machine, and the
+# matrix blamed repair for it (t-2156). A daemon that does not exit in
+# $EXIT_WAIT seconds is a failure, reported, not waited past.
+EXIT_WAIT=60
+MOUNT_PID=
+unmount_now() {
+    fusermount3 -u "$W/mnt" 2>/dev/null || fusermount -u "$W/mnt" 2>/dev/null
+    [ -n "$MOUNT_PID" ] || return 0
+    local i
+    for i in $(seq 1 $((EXIT_WAIT * 10))); do
+        kill -0 "$MOUNT_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$MOUNT_PID" 2>/dev/null; then
+        echo "daemon $MOUNT_PID still running ${EXIT_WAIT}s after unmount" >&2
+        MOUNT_PID=; return 1
+    fi
+    wait "$MOUNT_PID" 2>/dev/null
+    MOUNT_PID=
+}
 
 do_mount() { # img [extra args...]
     local img="$1"; shift
     setsid "$E" mount "$img" "$W/mnt" "$@" >"$W/mount.log" 2>&1 </dev/null &
+    MOUNT_PID=$!
     for _ in $(seq 1 40); do mountpoint -q "$W/mnt" && return 0; sleep 0.25; done
     return 1
 }
@@ -95,12 +119,12 @@ row() { # name mkfs-cmd... -- mount-args... -- fsck-args...
     # write + churn
     do_mount "$img" "${mount_args[@]}" || { bad "$name" "mount"; return; }
     workload "$W/mnt" 3 || { unmount_now; bad "$name" "workload"; return; }
-    unmount_now
+    unmount_now || { bad "$name" "daemon did not exit after unmount"; return; }
 
     # remount: bytes identical
     do_mount "$img" "${mount_args[@]}" || { bad "$name" "remount"; return; }
     verify_files "$W/mnt" || { unmount_now; bad "$name" "files changed across remount"; return; }
-    unmount_now
+    unmount_now || { bad "$name" "daemon did not exit after unmount"; return; }
 
     # fsck clean?
     local out; out="$("$E" fsck "$img" "${fsck_args[@]}" 2>&1)"
@@ -168,6 +192,33 @@ row_second() {
     ok "$name"
 }
 row_second
+
+# The harness itself: a daemon whose unmount checkpoint is late. It is
+# paused across the unmount and resumed 2 s later, far past any fixed sleep;
+# the image must not change after unmount_now has returned. This is the
+# mode2-perfile "repair touched a healthy image" of t-2156, made
+# deterministic; no repair runs here, so only the harness can fail it.
+row_late_checkpoint() {
+    local name="harness-late-unmount-checkpoint" img="$W/late.img"
+    rm -f "$img"
+    mkfs_mode2 "$img" >/dev/null 2>&1 || { bad "$name" "mkfs"; return; }
+    do_mount "$img" --passphrase "$P" --no-auto-snapshot || { bad "$name" "mount"; return; }
+    workload "$W/mnt" 2 || { unmount_now; bad "$name" "workload"; return; }
+    local pid="$MOUNT_PID"
+    kill -STOP "$pid"
+    ( sleep 2; kill -CONT "$pid" 2>/dev/null ) &
+    local resumer=$!
+    unmount_now || { kill -CONT "$pid" 2>/dev/null; bad "$name" "daemon did not exit after unmount"; return; }
+    local h0 h1
+    h0="$(img_hash "$img")"
+    wait "$resumer" 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    h1="$(img_hash "$img")"
+    [ "$h0" = "$h1" ] || { bad "$name" "image changed after unmount returned (late daemon checkpoint)"; return; }
+    "$E" fsck "$img" --passphrase "$P" 2>&1 | grep -q "Verdict:.*CLEAN" || { bad "$name" "fsck not clean"; return; }
+    ok "$name"
+}
+row_late_checkpoint
 
 echo
 echo "=== matrix: $PASS passed, $XFAIL expected-fail, $FAIL failed ==="
