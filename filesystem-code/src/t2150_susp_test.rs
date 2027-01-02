@@ -335,13 +335,26 @@ fn zz_t2150_f17_legacy_repair_frees_live_overflow_data() { f17_run("f17leg", tru
 
 // ── Finding 18 ────────────────────────────────────────────────────────
 
+/// The engram-fs binary of the same build as this test. `cargo test` builds
+/// every bin target next to the test executable (`<target>/<profile>/`,
+/// the parent of `deps/`), so that copy is the one built from this source.
+/// CI sets no CARGO_TARGET_DIR, which the old lookup required (PR #10 CI).
+/// Fallbacks: $CARGO_TARGET_DIR/<profile>, then <manifest>/target/<profile>.
 fn engram_bin() -> std::path::PathBuf {
-    let target = std::env::var("CARGO_TARGET_DIR")
-        .ok().or(option_env!("CARGO_TARGET_DIR").map(String::from))
-        .expect("CARGO_TARGET_DIR must be set");
-    let p = std::path::PathBuf::from(target).join("release").join("engram-fs");
-    assert!(p.exists(), "build the binary first: cargo build --release --bin engram-fs");
-    p
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().and_then(|deps| deps.parent()) {
+            candidates.push(dir.join("engram-fs"));
+        }
+    }
+    if let Some(t) = std::env::var("CARGO_TARGET_DIR").ok().or(option_env!("CARGO_TARGET_DIR").map(String::from)) {
+        candidates.push(std::path::PathBuf::from(t).join(profile).join("engram-fs"));
+    }
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(profile).join("engram-fs"));
+    candidates.iter().find(|p| p.is_file()).cloned().unwrap_or_else(|| panic!(
+        "engram-fs binary not found (looked in {:?}); run the full `cargo test`, which builds it, \
+         or `cargo build --bin engram-fs` with the same profile", candidates))
 }
 
 /// Forge a v1 (mode 1) image exactly as tests/smoke.rs smoke_al does.
