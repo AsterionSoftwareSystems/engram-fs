@@ -504,17 +504,59 @@ fn t2153_f18_migrate_every_crash_point_leaves_an_openable_image() {
         drop((dev, sb));
         // The v2 commit releases, so the v1 block is already an orphan; the
         // operator repairs.
-        // The repair the operator runs (the binary sets up every key). Its
-        // exit status is not asserted: on this fixture the repair's own
-        // commit leaves two superseded allocator nodes behind, on main too
-        // (reported separately, t-2153). What #18 needs is below.
-        let _ = std::process::Command::new(engram_bin())
-            .args(["fsck", img.to_str().unwrap(), "--repair", "--yes", "--passphrase", pass])
-            .output().unwrap();
+        // The repair the operator runs, in-process with the key installed
+        // as `fsck --passphrase` does it (no prebuilt binary needed). Its
+        // result is not asserted: on this fixture the repair leaves two
+        // blocks orphaned, on main too (t-2156). What #18 needs is below.
+        {
+            let (mut dev, mut sb, mut alloc) = open(&img);
+            let (rec, _) = crate::fuse_fs::load_volume(&dev, &sb, "root", false).unwrap();
+            crate::fuse_fs::unlock_volume(&dev, &rec, pass.as_bytes()).unwrap();
+            let _ = fsck_repair(&mut dev, &mut alloc, &mut sb);
+        }
         let (dev, _, alloc) = open(&img);
         assert!(!alloc.is_used(v1_block).unwrap(), "k={}: the v1 keybag block was not freed", k);
         assert!(!v1_keybag_opens(&dev, v1_block, pass.as_bytes()),
             "k={}: after repair the freed v1 keybag still opens with the old passphrase", k);
     }
     assert!(saw_v1 && saw_v2_leftover, "the sweep must reach both sides of the v2 commit");
+}
+
+/// Jim's re-check 2 probe, asserting: the keybag gate must be strict.
+/// `Keybag::from_block` accepts any block, so the scrub zeroed every orphan
+/// repair freed, destroying what rescue could still carve from it.
+#[test]
+fn t2153_f18_repair_does_not_zero_a_leaked_non_keybag_block() {
+    use crate::crypto::Keybag;
+    // The predicate: real v1 keybag blocks yes, anything else no.
+    let (kb, _) = Keybag::create(b"made-up-pass-gate").unwrap();
+    assert!(Keybag::looks_like_v1_block(&kb.to_block()));
+    let mut legacy = zero_block();
+    legacy[..crate::crypto::KEYBAG_SERIALIZED_SIZE].copy_from_slice(&kb.to_bytes());
+    assert!(Keybag::looks_like_v1_block(&legacy), "a legacy (unchecksummed) keybag block");
+    assert!(!Keybag::looks_like_v1_block(&[0xABu8; BLOCK_SIZE]));
+    assert!(!Keybag::looks_like_v1_block(&zero_block()));
+    let mut junk_tail = legacy;
+    junk_tail[4000] = 1;
+    assert!(!Keybag::looks_like_v1_block(&junk_tail), "legacy layout needs a zero tail");
+
+    // Repair: a leaked plain data block is freed, not zeroed.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("leak.img");
+    crate::fuse_fs::mkfs(path.to_str().unwrap(), 3000).unwrap();
+    let leaked;
+    {
+        let (mut dev, mut sb, mut alloc) = open(&path);
+        leaked = alloc.alloc().unwrap();
+        dev.write_block(leaked, &[0xABu8; BLOCK_SIZE]).unwrap();
+        alloc.flush(&mut dev).unwrap();
+        crate::checkpoint::checkpoint_commit(&mut dev, &mut sb, &mut alloc).unwrap();
+    }
+    let (mut dev, mut sb, mut alloc) = open(&path);
+    let r = fsck_repair(&mut dev, &mut alloc, &mut sb).unwrap();
+    assert!(r.orphans_freed >= 1 && !alloc.is_used(leaked).unwrap(), "fixture: the block must leak and be freed");
+    dev.sync().unwrap();
+    let mut raw = zero_block();
+    BlockDevice::open(&path).unwrap().read_block_raw(leaked, &mut raw).unwrap();
+    assert_eq!(raw[..], [0xABu8; BLOCK_SIZE][..], "repair zeroed a leaked block that holds no keybag");
 }

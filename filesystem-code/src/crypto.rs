@@ -380,6 +380,34 @@ impl Keybag {
         block
     }
 
+    /// A strict test for "this block holds a v1 keybag", for callers that
+    /// destroy what matches (fsck's orphan scrub, #18). `from_block` is
+    /// permissive by design, because its fallback parses any block for old
+    /// images, so it cannot serve here (Jim, re-check 2 of PR #10). True only
+    /// if a checksummed copy verifies and carries this version with sane
+    /// Argon2 parameters, or, for a legacy block without checksums, the first
+    /// copy carries this version with sane parameters and every byte after it
+    /// is zero, the layout the legacy writer produced.
+    pub fn looks_like_v1_block(block: &Block) -> bool {
+        let sane = |kb: &Keybag| kb.version == KEYBAG_VERSION
+            && kb.argon2_time > 0 && kb.argon2_time <= KDF_MAX_TIME
+            && kb.argon2_mem > 0 && kb.argon2_mem <= KDF_MAX_MEM_KIB
+            && kb.argon2_par > 0 && kb.argon2_par <= KDF_MAX_PAR;
+        for &off in &KEYBAG_COPY_OFFSETS {
+            let end = off + KEYBAG_SERIALIZED_SIZE;
+            let stored = u32::from_le_bytes([block[end], block[end + 1], block[end + 2], block[end + 3]]);
+            if stored != 0 && crate::checksum::crc32c(&block[off..end]) == stored {
+                if let Ok(kb) = Self::from_bytes(&block[off..end]) {
+                    if sane(&kb) {
+                        return true;
+                    }
+                }
+            }
+        }
+        block[KEYBAG_SERIALIZED_SIZE..].iter().all(|&b| b == 0)
+            && Self::from_bytes(&block[..KEYBAG_SERIALIZED_SIZE]).map_or(false, |kb| sane(&kb))
+    }
+
     /// Deserialize a keybag from its block, preferring an intact copy.
     ///
     /// Falls back to a bare parse of the first copy for images written before

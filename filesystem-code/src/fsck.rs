@@ -3593,7 +3593,9 @@ fn scrub_orphan_keybag(dev: &BlockDevice, addr: u64) -> Result<(), String> {
     if dev.read_block_raw(addr, &mut raw).is_err() {
         return Ok(());
     }
-    if crate::crypto::Keybag::from_block(&raw).is_ok() {
+    // The strict test: `Keybag::from_block` accepts any block, and zeroing
+    // every orphan destroys what rescue could still carve from it.
+    if crate::crypto::Keybag::looks_like_v1_block(&raw) {
         dev.write_block_plain(addr, &crate::block::zero_block())
             .map_err(|e| format!("repair: zero orphaned v1 keybag at block {}: {}", addr, e))?;
     }
